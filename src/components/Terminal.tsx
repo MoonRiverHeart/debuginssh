@@ -342,7 +342,7 @@ export function TerminalView({
         </span>
         <button
           type="button"
-          className={`icon-btn ${showHistory ? 'on' : ''}`}
+          className={`icon-btn term-history-btn ${showHistory ? 'on' : ''}`}
           title="命令历史"
           aria-label="命令历史"
           aria-pressed={showHistory}

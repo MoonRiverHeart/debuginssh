@@ -5033,3 +5033,11 @@ input[type='range'] {
     margin-left: auto;
   }
 }
+
+
+@media (max-width: 720px) {
+  .term-head .icon-btn.term-history-btn {
+    display: grid;
+    margin-left: auto;
+  }
+}
