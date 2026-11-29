@@ -37,39 +37,32 @@ jobs:
         with:
           name: web
           path: DebugInSSH-web.zip
-      - uses: actions/configure-pages@v5
-        if: github.ref == 'refs/heads/main'
-        # A brand-new repository has no Pages site yet, and the workflow token
-        # cannot create one (it needs the admin "Pages: write" permission).
-        # deploy-pages can create it on its first artifact deployment, so don't
-        # fail the whole web job when this enablement probe is refused.
-        continue-on-error: true
-        with:
-          enablement: true
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: dist
   deploy:
     name: Deploy web
     if: github.ref == 'refs/heads/main'
     needs: web
     runs-on: ubuntu-latest
     steps:
-      - name: Check that GitHub Pages is enabled
-        id: pages
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Push dist to gh-pages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if curl -sf -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/${{ github.repository }}/pages" > /dev/null; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=GitHub Pages is off::Turn it on in Settings → Pages → Build and deployment → Source: GitHub Actions. The web build is attached to releases as DebugInSSH-web.zip."
-          fi
-      - id: deployment
-        if: steps.pages.outputs.enabled == 'true'
-        uses: actions/deploy-pages@v4
+          cd dist
+          touch .nojekyll
+          git init -q
+          git config user.name "DebugInSSH"
+          git config user.email "noreply@debuginssh.local"
+          git checkout -q -b gh-pages
+          git add -A
+          git commit -q -m "Publish ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
 
   desktop:
     name: Desktop installers (${{ matrix.os }})
