@@ -1,0 +1,53 @@
+# DebugInSSH
+
+一个专注于 **SSH 连接管理、终端日志、命令历史与文件传输** 的轻量工作台。界面为深色桌面风格，同一套 React 前端可以：
+
+- 作为**网页版**直接打开，也可以安装为 Windows / Linux 上的 **PWA 桌面应用**；
+- 通过 Tauri 打包为 Windows（MSI/EXE）与 Linux（AppImage/DEB/RPM）安装包。
+
+## 功能
+
+- **连接管理器**：按分组管理 SSH/SFTP、Telnet、FTP 连接，支持搜索、编辑、删除与一键打开会话。
+- **终端**：格式化日志视图（时间、级别、来源、消息），错误详情可展开；支持文本 / 正则过滤、按级别筛选、匹配高亮与导出过滤结果。
+- **命令历史**：自动记录在终端输入的命令，显示主机、退出码、耗时，可搜索、复制、重新填入。
+- **命令管理器**：按分类保存常用命令模板，一键发送到当前会话。
+- **文件传输**：本地 / 远端双栏浏览，文本、通配符、正则三种筛选模式，勾选后加入上传 / 下载队列，显示进度与断点状态。
+- **设置**：深色 / 浅色主题、主题色板、终端字号、命令历史保留策略等。
+
+演示版内置示例连接、日志和文件，所有数据只保存在浏览器 `localStorage`，不会向外部发送。
+
+## Web 开发
+
+```bash
+npm install
+npm run dev        # 本地开发（不会自动打开浏览器）
+npm run build      # 生成静态站点到 dist/
+npm run preview    # 预览 dist/
+```
+
+`dist/` 可以部署到任意静态托管（GitHub Pages、Netlify、Nginx 等）。
+
+## 安装为桌面应用（Windows / Linux）
+
+用 Chrome / Edge 打开部署后的网页，菜单 → **安装 DebugInSSH / 添加到桌面**。安装后从开始菜单或应用列表启动，拥有独立窗口与离线缓存。
+
+## Tauri 安装包
+
+需要 Rust 与对应平台的原生依赖。请在目标操作系统上构建（Tauri 不支持跨平台交叉打包）：
+
+```bash
+npm install
+npm run build
+npx @tauri-apps/cli@^2 build
+```
+
+- Windows：`src-tauri/target/release/bundle/msi/`、`nsis/`
+- Linux：`src-tauri/target/release/bundle/appimage/`、`deb/`、`rpm/`
+
+`src-tauri/tauri.conf.json` 已配置好窗口、CSP 与图标。推送到 GitHub 后，`.github/workflows/release.yml` 会自动构建网页版、两个平台的安装包，并在打 `v*` 标签时发布到 Releases。
+
+## 说明与边界
+
+- 浏览器无法直接发起裸 TCP/SSH 连接，所以网页版使用内置示例数据演示完整交互；真实 SSH/SFTP 需要 Tauri 桌面壳或一个 SSH WebSocket 网关。
+- 示例数据是虚构的，域名使用 `example.com` / 私有网段，不指向任何真实主机。
+- 本项目为独立重建版本，界面与交互参考同类 SSH 工作台的通用设计，未使用原应用的商标或素材。

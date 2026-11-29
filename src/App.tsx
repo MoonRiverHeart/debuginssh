@@ -1,0 +1,499 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Plus, RotateCw, Terminal, X } from 'lucide-react'
+import type { CommandTemplate, Connection, HistoryEntry, PageId, Tab } from './types'
+import { loadState, saveState } from './storage'
+import {
+  COMMAND_FOLDERS,
+  COMMAND_TEMPLATES,
+  CONNECTIONS,
+  GROUPS,
+  HISTORY,
+  PROXIES,
+  BACKGROUND_SESSIONS,
+  SSH_KEYS,
+} from './data'
+import { TopBar } from './components/TopBar'
+import { Sidebar } from './components/Sidebar'
+import { TabBar } from './components/TabBar'
+import { Home } from './components/Home'
+import { Connections } from './components/Connections'
+import { ConnectionDialog } from './components/ConnectionDialog'
+import { TerminalView } from './components/Terminal'
+import { TransferView } from './components/Transfer'
+import { Commands, CommandDialog } from './components/Commands'
+import { Settings } from './components/Settings'
+import { Keys, Proxies, Sessions } from './components/Misc'
+import { Toast } from './components/ui'
+
+const LOCAL_CONNECTION: Connection = {
+  id: 'local-terminal',
+  name: '本地终端',
+  host: 'localhost',
+  port: 22,
+  username: 'dev',
+  type: 'SSH/SFTP',
+  group: '本地',
+  note: '本机 Shell（演示）',
+  remotePath: '~',
+  auth: 'key',
+  status: 'online',
+  latency: 1,
+  lastUsed: '刚刚',
+  color: '#34d399',
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => loadState('theme', 'dark' as const))
+  const [page, setPage] = useState<PageId>('home')
+  const [collapsed, setCollapsed] = useState(false)
+  const [closed, setClosed] = useState(false)
+  const [mobileNav, setMobileNav] = useState(false)
+  const [tabs, setTabs] = useState<Tab[]>([{ id: 'home-1', kind: 'home', title: '新建标签' }])
+  const [activeId, setActiveId] = useState('home-1')
+  const [connections, setConnections] = useState<Connection[]>(() => loadState('connections', CONNECTIONS))
+  const [history, setHistory] = useState<HistoryEntry[]>(() => loadState('history', HISTORY))
+  const [commands, setCommands] = useState<CommandTemplate[]>(() => loadState('commands', COMMAND_TEMPLATES))
+  const [editingConnection, setEditingConnection] = useState<Connection | null | undefined>(undefined)
+  const [editingCommand, setEditingCommand] = useState<CommandTemplate | null | undefined>(undefined)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [fontSize, setFontSize] = useState<number>(() => loadState('fontSize', 13))
+  const [toast, setToast] = useState<{ id: number; text: string } | null>(null)
+  const toastTimer = useRef<number | null>(null)
+  const [installPrompt, setInstallPrompt] = useState<Event | null>(null)
+  const connectingTimers = useRef<Record<string, number>>({})
+
+  const activeTab = tabs.find((t) => t.id === activeId) ?? tabs[0]
+
+  const showToast = useCallback((text: string) => {
+    setToast({ id: Date.now(), text })
+    if (toastTimer.current) window.clearTimeout(toastTimer.current)
+    toastTimer.current = window.setTimeout(() => setToast(null), 2800)
+  }, [])
+
+  useEffect(() => {
+    function onPrompt(event: Event) {
+      event.preventDefault()
+      setInstallPrompt(event)
+    }
+    window.addEventListener('beforeinstallprompt', onPrompt)
+    return () => window.removeEventListener('beforeinstallprompt', onPrompt)
+  }, [])
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    saveState('theme', theme)
+  }, [theme])
+
+  useEffect(() => {
+    document.documentElement.style.setProperty('--term-font', `${fontSize}px`)
+    saveState('fontSize', fontSize)
+  }, [fontSize])
+
+  useEffect(() => {
+    return () => {
+      Object.values(connectingTimers.current).forEach((t) => window.clearTimeout(t))
+      if (toastTimer.current) window.clearTimeout(toastTimer.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    saveState('connections', connections)
+  }, [connections])
+
+  useEffect(() => {
+    saveState('history', history)
+  }, [history])
+
+  useEffect(() => {
+    saveState('commands', commands)
+  }, [commands])
+
+  const ensureHome = useCallback(() => {
+    const home = tabs.find((t) => t.kind === 'home')
+    if (home) {
+      setActiveId(home.id)
+      return
+    }
+    const tab: Tab = { id: `home-${Date.now()}`, kind: 'home', title: '新建标签' }
+    setTabs((t) => [...t, tab])
+    setActiveId(tab.id)
+  }, [tabs])
+
+  const navigate = useCallback(
+    (p: PageId) => {
+      setMobileNav(false)
+      if (p === 'settings') {
+        setSettingsOpen(true)
+        return
+      }
+      setPage(p)
+      ensureHome()
+    },
+    [ensureHome],
+  )
+
+  const openTerminal = useCallback(
+    (conn: Connection) => {
+      const existing = tabs.find((t) => t.kind === 'terminal' && t.connectionId === conn.id && t.status !== 'closed')
+      if (existing) {
+        setActiveId(existing.id)
+        return
+      }
+      const id = `term-${conn.id}-${Date.now()}`
+      const tab: Tab = { id, kind: 'terminal', title: conn.name, connectionId: conn.id, status: 'connecting' }
+      setTabs((t) => [...t, tab])
+      setActiveId(id)
+      const timer = window.setTimeout(() => {
+        setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, status: 'online' } : t)))
+        delete connectingTimers.current[id]
+      }, 850)
+      connectingTimers.current[id] = timer
+    },
+    [tabs],
+  )
+
+  const openLocalTerminal = useCallback(() => {
+    openTerminal({ ...LOCAL_CONNECTION, id: `local-${Date.now()}` })
+  }, [openTerminal])
+
+  const openTransfer = useCallback(() => {
+    const existing = tabs.find((t) => t.kind === 'transfer')
+    if (existing) {
+      setActiveId(existing.id)
+      return
+    }
+    const tab: Tab = { id: `transfer-${Date.now()}`, kind: 'transfer', title: '文件传输' }
+    setTabs((t) => [...t, tab])
+    setActiveId(tab.id)
+  }, [tabs])
+
+  const addTab = useCallback(() => {
+    const tab: Tab = { id: `home-${Date.now()}`, kind: 'home', title: '新建标签' }
+    setTabs((t) => [...t, tab])
+    setActiveId(tab.id)
+    setPage('home')
+  }, [])
+
+  const closeTab = useCallback(
+    (id: string) => {
+      const timer = connectingTimers.current[id]
+      if (timer) window.clearTimeout(timer)
+      delete connectingTimers.current[id]
+      setTabs((prev) => {
+        if (prev.length === 1) {
+          const fresh: Tab = { id: `home-${Date.now()}`, kind: 'home', title: '新建标签' }
+          setActiveId(fresh.id)
+          setPage('home')
+          return [fresh]
+        }
+        const index = prev.findIndex((t) => t.id === id)
+        const next = prev.filter((t) => t.id !== id)
+        if (id === activeId) {
+          const neighbour = next[Math.max(0, index - 1)] ?? next[0]
+          setActiveId(neighbour.id)
+        }
+        return next
+      })
+    },
+    [activeId],
+  )
+
+  const saveConnection = useCallback(
+    (conn: Connection) => {
+      setConnections((prev) => {
+        const exists = prev.some((c) => c.id === conn.id)
+        return exists ? prev.map((c) => (c.id === conn.id ? conn : c)) : [conn, ...prev]
+      })
+      setEditingConnection(undefined)
+      showToast(editingConnection ? '连接已更新' : '连接已保存')
+    },
+    [editingConnection, showToast],
+  )
+
+  const deleteConnection = useCallback(
+    (id: string) => {
+      setConnections((prev) => prev.filter((c) => c.id !== id))
+      setTabs((prev) => prev.filter((t) => !(t.kind === 'terminal' && t.connectionId === id)))
+      showToast('连接已删除')
+    },
+    [showToast],
+  )
+
+  const saveCommand = useCallback(
+    (cmd: CommandTemplate) => {
+      setCommands((prev) => {
+        const exists = prev.some((c) => c.id === cmd.id)
+        return exists ? prev.map((c) => (c.id === cmd.id ? cmd : c)) : [cmd, ...prev]
+      })
+      setEditingCommand(undefined)
+      showToast(editingCommand ? '快捷命令已更新' : '快捷命令已保存')
+    },
+    [editingCommand, showToast],
+  )
+
+  const sendCommand = useCallback(
+    (cmd: CommandTemplate) => {
+      const target = connections.find((c) => c.status === 'online') ?? connections[0]
+      if (!target) {
+        showToast('请先创建一个连接')
+        return
+      }
+      openTerminal(target)
+      setHistory((prev) => [
+        {
+          id: `h-${Date.now()}`,
+          command: cmd.command,
+          time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          date: '今天',
+          host: `${target.username}@${target.host.split('.')[0]}`,
+          exitCode: 0,
+          duration: '0.06s',
+        },
+        ...prev,
+      ])
+      showToast(`已发送到 ${target.name} · 并记录到命令历史`)
+    },
+    [connections, openTerminal, showToast],
+  )
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      const meta = e.ctrlKey || e.metaKey
+      const tag = (e.target as HTMLElement)?.tagName
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+      if (meta && e.key.toLowerCase() === 'n') {
+        e.preventDefault()
+        setEditingConnection(null)
+      } else if (meta && e.key.toLowerCase() === 't') {
+        e.preventDefault()
+        addTab()
+      } else if (meta && e.key.toLowerCase() === 'w') {
+        e.preventDefault()
+        closeTab(activeId)
+      } else if (meta && e.key.toLowerCase() === 'b') {
+        e.preventDefault()
+        setCollapsed((c) => !c)
+      } else if (meta && e.key === ',') {
+        e.preventDefault()
+        setSettingsOpen(true)
+      } else if (meta && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        navigate('commands')
+      } else if (e.key === 'Escape') {
+        if (settingsOpen) setSettingsOpen(false)
+        else if (editingConnection !== undefined) setEditingConnection(undefined)
+        else if (editingCommand !== undefined) setEditingCommand(undefined)
+      } else if (typing) {
+        return
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [activeId, addTab, closeTab, editingCommand, editingConnection, navigate, settingsOpen])
+
+  const installApp = useCallback(async () => {
+    const prompt = installPrompt as (Event & { prompt?: () => Promise<void>; userChoice?: Promise<unknown> }) | null
+    if (prompt?.prompt) {
+      await prompt.prompt()
+      setInstallPrompt(null)
+      showToast('已打开安装窗口')
+      return
+    }
+    showToast('请在浏览器菜单中选择“安装 DebugInSSH / 添加到桌面”')
+  }, [installPrompt, showToast])
+
+  const pageContent = useMemo(() => {
+    switch (page) {
+      case 'connections':
+        return (
+          <Connections
+            connections={connections}
+            groups={GROUPS}
+            onConnect={openTerminal}
+            onEdit={(c) => setEditingConnection(c)}
+            onDelete={deleteConnection}
+            onNew={() => setEditingConnection(null)}
+            onToast={showToast}
+          />
+        )
+      case 'commands':
+        return (
+          <Commands
+            commands={commands}
+            onNew={() => setEditingCommand(null)}
+            onEdit={(c) => setEditingCommand(c)}
+            onDelete={(id) => {
+              setCommands((prev) => prev.filter((c) => c.id !== id))
+              showToast('快捷命令已删除')
+            }}
+            onSend={sendCommand}
+            onToast={showToast}
+          />
+        )
+      case 'proxies':
+        return <Proxies proxies={PROXIES} onToast={showToast} />
+      case 'keys':
+        return <Keys keys={SSH_KEYS} onToast={showToast} />
+      case 'sessions':
+        return <Sessions sessions={BACKGROUND_SESSIONS} onToast={showToast} />
+      default:
+        return (
+          <Home
+            connections={connections}
+            onNewConnection={() => setEditingConnection(null)}
+            onNavigate={(p) => navigate(p)}
+            onConnect={openTerminal}
+            onOpenTransfer={openTransfer}
+            onLocalTerminal={openLocalTerminal}
+            onToast={showToast}
+          />
+        )
+    }
+  }, [commands, connections, deleteConnection, navigate, openLocalTerminal, openTerminal, openTransfer, page, sendCommand, showToast])
+
+  const tabContent = (() => {
+    if (!activeTab) return pageContent
+    if (activeTab.kind === 'home') return pageContent
+    if (activeTab.kind === 'transfer') return <TransferView connections={connections} onToast={showToast} />
+    if (activeTab.kind === 'terminal') {
+      const conn =
+        connections.find((c) => c.id === activeTab.connectionId) ??
+        (activeTab.connectionId?.startsWith('local-') ? LOCAL_CONNECTION : null)
+      if (!conn) {
+        return (
+          <div className="terminal-empty" style={{ height: '100%' }}>
+            <Terminal size={26} />
+            <div>连接已不存在</div>
+            <button type="button" className="btn btn-ghost" onClick={() => closeTab(activeTab.id)}>
+              关闭标签页
+            </button>
+          </div>
+        )
+      }
+      return (
+        <TerminalView
+          connection={conn}
+          status={activeTab.status ?? 'online'}
+          history={history}
+          templates={commands}
+          onRecord={(entry) => setHistory((prev) => [entry, ...prev])}
+          onToast={showToast}
+        />
+      )
+    }
+    return pageContent
+  })()
+
+  if (closed) {
+    return (
+      <div className="app">
+        <div className="closed-screen">
+          <div className="closed-card">
+            <div className="brand-logo" style={{ width: 44, height: 44, borderRadius: 12, margin: '0 auto 16px' }}>
+              <Terminal size={24} />
+            </div>
+            <h2>窗口已关闭</h2>
+            <p>网页演示版会保留本地状态。重新打开后会回到刚才的工作区。</p>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 22 }}>
+              <button type="button" className="btn btn-primary" onClick={() => setClosed(false)}>
+                <RotateCw size={15} /> 重新打开
+              </button>
+              <button type="button" className="btn btn-ghost" onClick={() => window.location.reload()}>
+                刷新页面
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className={`app ${collapsed ? 'sidebar-collapsed' : ''}`}>
+      <TopBar
+        theme={theme}
+        collapsed={collapsed}
+        onToggleSidebar={() => setCollapsed((c) => !c)}
+        onNewConnection={() => setEditingConnection(null)}
+        onOpenTransfer={openTransfer}
+        onOpenCommands={() => navigate('commands')}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+        onAddTab={addTab}
+        onCloseTab={() => closeTab(activeId)}
+        onMinimize={() => showToast('网页版已最小化到后台（演示）')}
+        onMaximize={() => {
+          if (document.fullscreenElement) document.exitFullscreen().catch(() => undefined)
+          else document.documentElement.requestFullscreen().catch(() => showToast('浏览器不允许自动全屏'))
+        }}
+        onClose={() => setClosed(true)}
+        onInstall={installApp}
+        onToggleMobileNav={() => setMobileNav((v) => !v)}
+        onToast={showToast}
+      />
+      <div className="body">
+        {mobileNav ? <button type="button" className="nav-backdrop" aria-label="关闭导航" onClick={() => setMobileNav(false)} /> : null}
+        <Sidebar
+          active={activeTab?.kind === 'transfer' ? 'transfer' : page}
+          onNavigate={navigate}
+          onOpenTransfer={() => { setMobileNav(false); openTransfer() }}
+          onOpenSettings={() => { setMobileNav(false); setSettingsOpen(true) }}
+          onToast={showToast}
+          sessionCount={BACKGROUND_SESSIONS.length}
+          mobileOpen={mobileNav}
+        />
+        <main className="workarea">
+          <TabBar
+            tabs={tabs}
+            activeId={activeId}
+            collapsed={collapsed}
+            onSelect={setActiveId}
+            onClose={closeTab}
+            onAdd={addTab}
+            onToggleSidebar={() => setCollapsed((c) => !c)}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onToast={showToast}
+          />
+          <div className="tab-content">{tabContent}</div>
+        </main>
+      </div>
+
+      {editingConnection !== undefined ? (
+        <ConnectionDialog
+          initial={editingConnection}
+          groups={[{ id: 'prod', name: '生产环境' }, { id: 'test', name: '测试环境' }, { id: 'net', name: '网络设备' }, { id: 'default', name: '默认分组' }]}
+          onSave={saveConnection}
+          onClose={() => setEditingConnection(undefined)}
+          onToast={showToast}
+        />
+      ) : null}
+
+      {editingCommand !== undefined ? (
+        <CommandDialog
+          initial={editingCommand}
+          folders={COMMAND_FOLDERS.filter((f) => f.id !== 'all').map((f) => f.name)}
+          onSave={saveCommand}
+          onClose={() => setEditingCommand(undefined)}
+        />
+      ) : null}
+
+      {settingsOpen ? (
+        <Settings
+          theme={theme}
+          onTheme={setTheme}
+          fontSize={fontSize}
+          onFontSize={setFontSize}
+          onClose={() => setSettingsOpen(false)}
+          onClearHistory={() => setHistory([])}
+          onToast={showToast}
+        />
+      ) : null}
+
+      {toast ? (
+        <div className="toast-wrap">
+          <Toast key={toast.id} text={toast.text} />
+        </div>
+      ) : null}
+    </div>
+  )
+}

@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.npm-cache/
+src-tauri/target/
+*.log
+.DS_Store
+
+*.tsbuildinfo
