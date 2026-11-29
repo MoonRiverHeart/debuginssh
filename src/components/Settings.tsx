@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import {
   Check,
   ChevronDown,
+  Lock,
   Moon,
   Pencil,
   Settings2,
@@ -14,6 +15,7 @@ import {
   clampTerminalFont,
   COMMAND_HISTORY_LIMIT,
   COMMAND_HISTORY_UI_LIMIT,
+  IDLE_LOCK_MINUTES_ALLOWED,
   KEEPALIVE_INTERVAL_DEFAULT,
   KEEPALIVE_MAX_MISSES_DEFAULT,
   normalizePort,
@@ -134,6 +136,9 @@ export function Settings({
   onTheme,
   fontSize,
   onFontSize,
+  idleLockMinutes,
+  onIdleLockMinutes,
+  onLockNow,
   onClose,
   onClearHistory,
   onToast,
@@ -142,6 +147,9 @@ export function Settings({
   onTheme: (t: 'dark' | 'light') => void
   fontSize: number
   onFontSize: (n: number) => void
+  idleLockMinutes: number
+  onIdleLockMinutes: (minutes: number) => void
+  onLockNow: () => void
   onClose: () => void
   onClearHistory: () => void
   onToast: (text: string) => void
@@ -631,6 +639,51 @@ export function Settings({
 
           <section className="setting-group">
             <div className="setting-group-head">
+              <h3>安全</h3>
+              <span>空闲自动锁定</span>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>自动锁定</span>
+                <small>无操作达到所选时间后锁定工作区 · 0 = 关闭</small>
+              </div>
+              <div className="setting-inline-value">
+                <select
+                  aria-label="空闲自动锁定时间"
+                  value={idleLockMinutes}
+                  onChange={(event) => {
+                    const next = Number(event.target.value)
+                    onIdleLockMinutes(next)
+                    onToast(next === 0 ? '已关闭空闲自动锁定' : `已设为空闲 ${next} 分钟自动锁定`)
+                  }}
+                >
+                  {IDLE_LOCK_MINUTES_ALLOWED.map((minutes) => (
+                    <option key={minutes} value={minutes}>
+                      {minutes === 0 ? '关闭' : `${minutes} 分钟`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>立即锁定</span>
+                <small>测试锁屏效果，不会断开演示标签页</small>
+              </div>
+              <div className="setting-inline-value">
+                <button type="button" className="btn btn-ghost tiny" onClick={onLockNow}>
+                  <Lock size={12} /> 锁定工作区
+                </button>
+              </div>
+            </div>
+            <div className="setting-note">
+              <Lock size={12} /> 原版只接受 0 / 1 / 2 / 3 / 5 / 10 / 20 / 30 / 60 / 90 / 120 / 150 / 180
+              分钟，其他值归一为 0；锁屏密码至少 8 位并校验大小写字母。网页演示版不保存系统密码。
+            </div>
+          </section>
+
+          <section className="setting-group">
+            <div className="setting-group-head">
               <h3>命令历史</h3>
               <span>自动记录</span>
             </div>
@@ -709,6 +762,10 @@ export function Settings({
                       ? `${reconnect.maxAttempts} 次 · ${formatDelay(reconnect.initialDelayMs)} → ${formatDelay(reconnect.maxDelayMs)}`
                       : '关闭（none）'}
                   </b>
+                </div>
+                <div>
+                  <span>空闲自动锁定</span>
+                  <b>{idleLockMinutes ? `${idleLockMinutes} 分钟` : '关闭（0）'}</b>
                 </div>
                 <div>
                   <span>构建版本</span>

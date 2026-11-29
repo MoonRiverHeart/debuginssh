@@ -37,6 +37,10 @@ export interface Connection {
   lastUsed?: string
   color: string
   favorite?: boolean
+  /** ProxyJump hops, at most MAX_JUMP_HOSTS (8). */
+  jumpHosts?: string[]
+  /** Proxy rule this connection is bound to. */
+  proxyId?: string
 }
 
 export interface Group {

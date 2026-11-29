@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Plus, RotateCw, Terminal, X } from 'lucide-react'
-import type { CommandTemplate, Connection, HistoryEntry, PageId, Tab } from './types'
+import type { CommandTemplate, Connection, HistoryEntry, PageId, ProxyRule, Tab } from './types'
 import { loadState, saveState } from './storage'
 import {
   appendCommandHistory,
   clampTerminalFont,
+  IDLE_LOCK_DEFAULT_MINUTES,
   normalizeCommandHistory,
+  normalizeIdleLockMinutes,
   TERMINAL_FONT_DEFAULT,
 } from './mechanics'
 import {
@@ -65,9 +67,14 @@ export default function App() {
     normalizeCommandHistory(loadState('history', HISTORY)),
   )
   const [commands, setCommands] = useState<CommandTemplate[]>(() => loadState('commands', COMMAND_TEMPLATES))
+  const [proxies, setProxies] = useState<ProxyRule[]>(() => loadState('proxies', PROXIES))
   const [editingConnection, setEditingConnection] = useState<Connection | null | undefined>(undefined)
   const [editingCommand, setEditingCommand] = useState<CommandTemplate | null | undefined>(undefined)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [idleLockMinutes, setIdleLockMinutes] = useState<number>(() =>
+    normalizeIdleLockMinutes(loadState('idleLockMinutes', IDLE_LOCK_DEFAULT_MINUTES)),
+  )
+  const [locked, setLocked] = useState(false)
   const [fontSize, setFontSize] = useState<number>(() =>
     clampTerminalFont(loadState('fontSize', TERMINAL_FONT_DEFAULT)),
   )
@@ -121,6 +128,28 @@ export default function App() {
   }, [fontSize])
 
   useEffect(() => {
+    saveState('idleLockMinutes', idleLockMinutes)
+  }, [idleLockMinutes])
+
+  // Idle auto-lock: the value is one of the original's supported minute values,
+  // 0 means off. Pointer/key/wheel activity resets the countdown.
+  useEffect(() => {
+    if (!idleLockMinutes || locked) return
+    const delay = idleLockMinutes * 60_000
+    let timer = window.setTimeout(() => setLocked(true), delay)
+    const reset = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => setLocked(true), delay)
+    }
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'wheel', 'touchstart']
+    events.forEach((event) => window.addEventListener(event, reset, { passive: true }))
+    return () => {
+      window.clearTimeout(timer)
+      events.forEach((event) => window.removeEventListener(event, reset))
+    }
+  }, [idleLockMinutes, locked])
+
+  useEffect(() => {
     return () => {
       Object.values(connectingTimers.current).forEach((t) => window.clearTimeout(t))
       if (toastTimer.current) window.clearTimeout(toastTimer.current)
@@ -138,6 +167,10 @@ export default function App() {
   useEffect(() => {
     saveState('commands', commands)
   }, [commands])
+
+  useEffect(() => {
+    saveState('proxies', proxies)
+  }, [proxies])
 
   const ensureHome = useCallback(() => {
     const home = tabs.find((t) => t.kind === 'home')
@@ -363,7 +396,14 @@ export default function App() {
           />
         )
       case 'proxies':
-        return <Proxies proxies={PROXIES} onToast={showToast} />
+        return (
+          <Proxies
+            proxies={proxies}
+            connections={connections}
+            onDelete={(id) => setProxies((prev) => prev.filter((proxy) => proxy.id !== id))}
+            onToast={showToast}
+          />
+        )
       case 'keys':
         return <Keys keys={SSH_KEYS} onToast={showToast} />
       case 'sessions':
@@ -485,6 +525,7 @@ export default function App() {
         <ConnectionDialog
           initial={editingConnection}
           groups={[{ id: 'prod', name: '生产环境' }, { id: 'test', name: '测试环境' }, { id: 'net', name: '网络设备' }, { id: 'default', name: '默认分组' }]}
+          proxies={proxies}
           onSave={saveConnection}
           onClose={() => setEditingConnection(undefined)}
           onToast={showToast}
@@ -506,10 +547,49 @@ export default function App() {
           onTheme={setTheme}
           fontSize={fontSize}
           onFontSize={(n) => setFontSize(clampTerminalFont(n))}
+          idleLockMinutes={idleLockMinutes}
+          onIdleLockMinutes={(minutes) => setIdleLockMinutes(normalizeIdleLockMinutes(minutes))}
+          onLockNow={() => {
+            setSettingsOpen(false)
+            setLocked(true)
+          }}
           onClose={() => setSettingsOpen(false)}
           onClearHistory={() => setHistory([])}
           onToast={showToast}
         />
+      ) : null}
+
+      {locked ? (
+        <div className="lock-screen" role="dialog" aria-modal="true" aria-label="工作区已锁定">
+          <div className="closed-card lock-card">
+            <div className="brand-logo" style={{ width: 44, height: 44, borderRadius: 12, margin: '0 auto 16px' }}>
+              <Terminal size={24} />
+            </div>
+            <h2>工作区已锁定</h2>
+            <p>
+              {idleLockMinutes
+                ? `已按「空闲 ${idleLockMinutes} 分钟」设置自动锁定。`
+                : '已手动锁定工作区。'}
+              <br />
+              网页演示版不保存系统锁屏密码，点击下方按钮继续。
+            </p>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 22 }}>
+              <button type="button" className="btn btn-primary" onClick={() => setLocked(false)}>
+                解锁并继续
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  setLocked(false)
+                  setSettingsOpen(true)
+                }}
+              >
+                锁定设置
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
 
       {toast ? (

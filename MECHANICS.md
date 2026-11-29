@@ -53,6 +53,18 @@ unrelocated PIE image.
 | `0x19edab0` | `app_set_command_send_preferences` | 200 selected tabs, send-scope values |
 | `0x1a1ed70` | `<SshConnectionDefaults>::default` | default monitoring metric order |
 | `0x19f1e90` | `resolve_profile_with_connection_defaults` | which keys are injected into a profile and the JSON types |
+| `0x2789ca0` | `ssh_config::resolve_route_into` | route builder; **at most 8 Jump Hosts**, cycle rejection |
+| `0x27892b0` | `ssh_config::resolve_route` | thin wrapper over `resolve_route_into` |
+| `0x2789500` | `ssh_config::parse_jump_spec` | `ssh://`, `user@`, `host:port`, `[ipv6]:port` grammar |
+| `0x2786770` | `ssh_config::parse_port` | decimal u16 port; leading `+`/`-` rejected |
+| `0x2965250` | `proxies::proxy_usage_info` | map of proxy name → number of referencing connections |
+| `0x19ffd30` | `security::is_supported_idle_lock_minutes` | exact idle-lock minute set (jump table + bit mask) |
+| `0x19ffa80` | `security::normalize_config` | unsupported idle-lock values normalise to 0 |
+| `0x19fe740` | `security::read_config_at` | absent security config defaults to 0 / lock off |
+| `0x19e7350` | `app_get_security_settings` | stored security config → IPC settings shape |
+| `0x19e7770` | `app_set_security_settings` | validates/normalises the incoming security config |
+| `0x292fe50` | `backup_crypto::validate_password` | lock password: ≥ 8 chars, upper + lower case |
+| `0x2170c20` | `profile_ops::create_command_template` | quick-command JSON shape and defaults |
 
 ---
 
@@ -438,7 +450,165 @@ per-profile and defaulted at connection-resolution time, not a global toggle.
 
 ---
 
-## 9. What was **not** recovered
+## 9. SSH routes: Jump Hosts and jump specs
+
+### At most 8 Jump Hosts
+
+`fileterm_lib::services::ssh_config::resolve_route_into` at **`0x2789ca0`**
+builds the ProxyJump route. Two independent guards enforce the same ceiling:
+
+```
+0x278a21c  mov  rax, [rsp+0x38]
+0x278a221  cmp  qword ptr [rax+0x10], 8   ; current hop count
+0x278a226  jbe  0x278a2cf                 ; <= 8 → keep going
+0x278a22c  ...                            ; else → error
+
+0x278a4dc  cmp  r12, 7                    ; index that would receive the next hop
+0x278a4e0  jg   0x278a22c                 ; index 8 → too many
+```
+
+So hop indices 0–7 are accepted: **at most 8 Jump Hosts**. The 9th hop is an
+error, not a clamp. The format string is at **`0x3d4961`**
+(`SSH route supports at most … Jump Hosts`) and the number is formatted at run
+time. A repeated host is rejected separately with
+`SSH config ProxyJump contains a cycle at '…'` (**`0x3d6216`**).
+
+### Jump spec grammar (`parse_jump_spec`, `0x2789500`)
+
+1. optional `ssh://` prefix (compared as six bytes);
+2. optional `user@` — everything before the last `@`;
+3. host as either `[ipv6]` with optional `:port`, or `host` with optional
+   `:port`;
+4. the port goes through `parse_port` (**`0x2786770`**), which trims the text,
+   rejects a leading `+` or `-`, requires decimal digits and checks that the
+   value fits a **u16** (0–65535).
+
+An empty host or empty user part is invalid.
+
+### Applied in this rebuild
+
+`mechanics.ts` exports `MAX_JUMP_HOSTS = 8`, `parseJumpHosts()` and
+`normalizeJumpHost()` (optional `ssh://`, `user@`, bracketed IPv6, optional
+port 0–65535). `ConnectionDialog` has a **跳板机（ProxyJump）** field in 更多设置,
+shows `最多 8 跳 · 当前 n / 8`, names any unparsable entry, and blocks saving
+when the list is invalid or longer than 8. Jump hosts are stored per connection
+(`Connection.jumpHosts`).
+
+---
+
+## 10. Proxy deletion is refused while in use
+
+`fileterm_lib::services::proxies::proxy_usage_info` at **`0x2965250`** walks the
+saved profiles and builds a `HashMap<String, u32>` keyed by proxy name — the
+number of connections referencing each proxy. The native refusal text at
+**`0x3ccbbc`** is:
+
+```
+该代理正在被以下 {n} 个连接使用，请先解绑再删除；
+```
+
+A proxy with `n > 0` therefore **cannot be deleted**; the user has to unbind it
+from those connections first. There is no cascade delete.
+
+### Applied in this rebuild
+
+`mechanics.ts` exports `proxyUsageCount()` and `proxyInUseMessage(n)` with the
+exact wording. `Proxies` counts usage from the live connection list instead of a
+static field, refuses the delete with that message, and only removes the proxy
+when nothing references it. `ConnectionDialog` now has a proxy selector that
+writes `Connection.proxyId`, so the count and the guard are real.
+
+---
+
+## 11. Idle auto-lock and security settings
+
+This section is new in this decompilation pass. Security settings live in their
+own config, separate from `UiPreferences`; `app_get_security_settings`
+(**`0x19e7350`**) reads that config and returns `lockEnabled`,
+`idleLockMinutes`, `hasLockPassword` and `hasBackupPassword` (the two password
+values themselves are never returned).
+
+### Default: auto-lock is off
+
+`read_config_at` (**`0x19fe740`**) has a no-file branch that writes:
+
+```
+[r14]      = -1        ; "no password" marker
+[r14+0x18] = -1        ; "no backup password" marker
+[r14+0x30] = 0 (dword) ; idleLockMinutes = 0
+[r14+0x34] = 0 (byte)  ; lockEnabled = false
+[r14+0x38] = 0 (byte)  ; dirty flag
+```
+
+So a fresh security config has **`idleLockMinutes = 0`, lock disabled**. The
+same 0 is reached when a stored value is not supported.
+
+### Allowed minutes: the exact 13 values
+
+`is_supported_idle_lock_minutes` at **`0x19ffd30`** is a two-part test:
+
+```
+0x19ffd32  cmp edi, 0x5a                 ; value <= 90?
+0x19ffd39  lea rdx, [0x3fab7c]           ; 90-entry relative jump table
+0x19ffd40  movsxd rcx, [rdx+rcx*4]
+0x19ffd44  add rcx, rdx
+0x19ffd47  jmp rcx
+...
+0x19ffd4a  add edi, -0x78                ; value >= 120 -> index = value - 120
+0x19ffd4d  cmp edi, 0x3c                 ; up to 180
+0x19ffd52  mov rcx, 0x1000000040000001
+0x19ffd5c  bt rcx, rdi                   ; bits 0, 30, 60
+```
+
+Decoding the jump table at `0x3fab7c` (entries `0x016051e6` → accept,
+`0x016051cd` → reject, added to the table base) gives **0, 1, 2, 3, 5, 10, 20,
+30, 60, 90**; the 61-value bit mask adds **120, 150, 180**. The complete
+supported set is therefore:
+
+```
+0  1  2  3  5  10  20  30  60  90  120  150  180   (minutes)
+```
+
+There is no nearest-value clamp. `normalize_config` (**`0x19ffa80`**) takes any
+other number, writes **0** into the `idleLockMinutes` field and returns a
+"changed" flag. The native error code when a caller submits an unsupported
+value is `SECURITY_IDLE_LOCK_MINUTES_INVALID` (`0x13fc980`).
+
+### Lock password rule
+
+`backup_crypto::validate_password` (**`0x292fe50`**) is shared by the lock and
+backup passwords. It returns:
+
+- `1` when the password is shorter than **8 characters** (the length is counted
+  in Unicode scalars, not bytes);
+- after that it walks the scalars twice: one pass looks for `A`–`Z`
+  (`esi += -0x41; cmp <= 0x19`) and one for `a`–`z`
+  (`esi += -0x61; cmp <= 0x19`), then a third class check; a password missing
+  either case class is rejected;
+- `0xff` (valid) only when every check passes.
+
+The user-facing format string at `0x3deca3` is `锁屏密码至少需要 {n} 个字符。`,
+and the invalid-password marker is `SECURITY_LOCK_PASSWORD_REQUIRED`
+(`0x13fc980`). Password values are stored under `security/lock-password` and
+`security/backup-password`, separately from the JSON config.
+
+### Applied in this rebuild
+
+`mechanics.ts` exports `IDLE_LOCK_MINUTES_ALLOWED` (the 13 values above) and
+`IDLE_LOCK_DEFAULT_MINUTES = 0`, and `normalizeIdleLockMinutes()` mirrors
+`normalize_config`: anything outside the set becomes 0, never the nearest value.
+
+Settings → **安全** offers exactly those 13 choices (关闭 / 1 / 2 / 3 / 5 / 10 /
+20 / 30 / 60 / 90 / 120 / 150 / 180 分钟), persists the pick, shows the native
+password rule, and has a **立即锁定** action. App runs an idle timer: after the
+chosen number of minutes without pointer/key/wheel/touch activity it shows the
+lock screen; 0 disables the timer. The web build has no system password store,
+so the lock screen says so and unlocks with a button instead of pretending to
+verify a password.
+
+---
+
+## 12. What was **not** recovered
 
 These remain UI/demo decisions and are **not** claimed as original rules:
 
@@ -459,14 +629,24 @@ These remain UI/demo decisions and are **not** claimed as original rules:
 
 ---
 
-## 10. Changes made for this pass
+## 13. Changes made for this pass
 
 | File | Change |
 |---|---|
+| `src/mechanics.ts` | added `IDLE_LOCK_MINUTES_ALLOWED` (the 13 native values), `IDLE_LOCK_DEFAULT_MINUTES = 0` and `normalizeIdleLockMinutes()` mirroring `normalize_config` |
+| `src/components/Settings.tsx` | new 安全 section: exact 13-value auto-lock picker, 立即锁定 action, native password rule |
+| `src/App.tsx` | persists `idleLockMinutes`, runs the idle countdown, shows the lock screen after the chosen idle time |
+| `src/styles.css` | lock-screen overlay styling |
+| `dist/` | rebuilt with `npm run build` |
 | `src/mechanics.ts` | added the reconnect policy, `reconnectDelayMs()` / `reconnectBackoff()`, `normalizePort()`, `PORT_*`, `TRANSFER_HISTORY_PRUNE_AT` and `SEND_SCOPES`; keepalive/zoom/font helpers now share one clamp |
 | `src/components/Settings.tsx` | new 自动重连 block (off by default, attempts, initial/max delay presets + custom, computed backoff chips); default-port field validates through `normalizePort`; advanced info shows the reconnect range and current policy |
 | `src/components/ConnectionDialog.tsx` | port saving uses `normalizePort`; advanced section states auto-reconnect defaults to `none` |
 | `src/styles.css` | styles for the backoff preview chips |
+| `src/types.ts` | `Connection.jumpHosts` and `Connection.proxyId` |
+| `src/data.ts` | demo connections bound to proxies (2 / 1 / 1) and two 1-hop routes |
+| `src/components/ConnectionDialog.tsx` | 跳板机 field with 8-hop validation; proxy selector |
+| `src/components/Misc.tsx` | proxy usage counted from live connections; delete refused while in use |
+| `src/styles.css` | `select` shares the connection-field styling |
 | `dist/` | rebuilt with `npm run build` |
 
 Verification: `npm run build` (tsc + Vite) exits 0 and emits

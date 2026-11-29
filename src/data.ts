@@ -28,6 +28,8 @@ export const CONNECTIONS: Connection[] = [
     lastUsed: '刚刚',
     color: '#34d399',
     favorite: true,
+    jumpHosts: ['ops@203.0.113.7:2222'],
+    proxyId: 'p1',
   },
   {
     id: 'c-db-primary',
@@ -46,6 +48,8 @@ export const CONNECTIONS: Connection[] = [
     lastUsed: '5 分钟前',
     color: '#38bdf8',
     favorite: true,
+    jumpHosts: ['dba@203.0.113.7:2222'],
+    proxyId: 'p3',
   },
   {
     id: 'c-log-node',
@@ -96,6 +100,7 @@ export const CONNECTIONS: Connection[] = [
     latency: 62,
     lastUsed: '昨天',
     color: '#8bbfff',
+    proxyId: 'p2',
   },
   {
     id: 'c-backup',
@@ -113,6 +118,7 @@ export const CONNECTIONS: Connection[] = [
     latency: undefined,
     lastUsed: '3 天前',
     color: '#9b9b9b',
+    proxyId: 'p1',
   },
   {
     id: 'c-old-telnet',

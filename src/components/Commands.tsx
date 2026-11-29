@@ -2,9 +2,11 @@ import { useMemo, useState } from 'react'
 import {
   Folder,
   FolderPlus,
+  History,
   Pencil,
   Play,
   Plus,
+  RotateCcw,
   Search,
   SquareTerminal,
   Star,
@@ -12,7 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import type { CommandTemplate } from '../types'
-import { EmptyState, SearchField, Toggle } from './ui'
+import { EmptyState, Toggle } from './ui'
 
 export function Commands({
   commands,
@@ -31,7 +33,8 @@ export function Commands({
 }) {
   const [query, setQuery] = useState('')
   const [folder, setFolder] = useState('all')
-  const [fabOpen, setFabOpen] = useState(false)
+  const [mode, setMode] = useState<'all' | 'favorites'>('all')
+
   const folders = useMemo(() => {
     const map = new Map<string, number>()
     commands.forEach((c) => map.set(c.folder, (map.get(c.folder) ?? 0) + 1))
@@ -41,119 +44,201 @@ export function Commands({
     ]
   }, [commands])
 
+  const favoriteCount = commands.filter((c) => c.favorite).length
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return commands.filter((c) => {
       const inFolder = folder === 'all' || c.folder === folder
+      const inMode = mode === 'all' || c.favorite
       const hit =
         !q ||
         c.name.toLowerCase().includes(q) ||
         c.command.toLowerCase().includes(q) ||
         c.description.toLowerCase().includes(q)
-      return inFolder && hit
+      return inFolder && inMode && hit
     })
-  }, [commands, folder, query])
+  }, [commands, folder, mode, query])
+
+  const activeFilters = (folder !== 'all' ? 1 : 0) + (mode !== 'all' ? 1 : 0) + (query.trim() ? 1 : 0)
+  const currentFolder = folders.find((f) => f.id === folder)?.name ?? '全部命令'
+
+  function clearFilters() {
+    setQuery('')
+    setFolder('all')
+    setMode('all')
+  }
 
   return (
-    <div className="page" style={{ position: 'relative' }}>
-      <header className="page-header">
+    <div className="page connections-page tools-page">
+      <header className="page-header conn-header">
         <div className="page-heading">
           <span className="page-heading-icon">
             <SquareTerminal size={31} strokeWidth={1.6} />
           </span>
           <div>
             <h1>命令管理器</h1>
+            <p className="page-heading-sub">保存常用命令，双击卡片直接发送到当前终端。</p>
           </div>
         </div>
-        <SearchField value={query} onChange={setQuery} placeholder="筛选命令..." shortcut="⌘K" />
+        <div className="conn-header-actions">
+          <label className="search-field conn-search">
+            <Search size={17} strokeWidth={1.8} />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索名称、命令或说明..."
+              aria-label="筛选命令"
+            />
+            {query ? (
+              <button type="button" className="mini-btn" aria-label="清空" onClick={() => setQuery('')}>
+                <X size={14} />
+              </button>
+            ) : null}
+          </label>
+          <button
+            type="button"
+            className="icon-btn conn-tool"
+            title="新建分类"
+            aria-label="新建分类"
+            onClick={() => onToast('新建命令分类：演示版已内置 4 个分类')}
+          >
+            <FolderPlus size={16} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn conn-tool"
+            title="从历史生成"
+            aria-label="从历史生成"
+            onClick={() => onToast('已导入 0 条命令（演示）')}
+          >
+            <History size={16} />
+          </button>
+          <button type="button" className="btn btn-primary conn-new" onClick={onNew}>
+            <Plus size={16} />
+            新建命令
+          </button>
+        </div>
       </header>
 
-      <div className="split-card">
-        <aside className="group-panel">
+      <section className="conn-toolbar" aria-label="命令过滤器">
+        <div className="conn-group-row" role="group" aria-label="按分类筛选">
           {folders.map((g) => (
             <button
               type="button"
               key={g.id}
-              className={`group-item ${folder === g.id ? 'active' : ''}`}
+              className={`conn-chip ${folder === g.id ? 'active' : ''}`}
               onClick={() => setFolder(g.id)}
             >
-              <Folder size={18} strokeWidth={1.7} />
               {g.name}
-              <span className="group-count">{g.count}</span>
+              <span className="conn-chip-count">{g.count}</span>
             </button>
           ))}
-          <button
-            type="button"
-            className="group-item"
-            style={{ color: 'var(--text-3)', marginTop: 4 }}
-            onClick={() => onToast('新建命令分类：演示版已内置 4 个分类')}
-          >
-            <FolderPlus size={18} strokeWidth={1.7} />
-            新建分类
-          </button>
-        </aside>
+        </div>
 
-        <section className="table-panel">
-          {filtered.length === 0 ? (
-            <EmptyState
-              icon={<SquareTerminal size={24} />}
-              title={query ? '没有匹配的命令' : '当前分类下还没有命令'}
-              hint={query ? '试试更换关键词' : '点击右下角的 + 新建快捷命令'}
-            />
-          ) : (
-            <table className="data-table">
-              <colgroup>
-                <col style={{ width: '22%' }} />
-                <col style={{ width: '37%' }} />
-                <col style={{ width: '19%' }} />
-                <col style={{ width: '10%' }} />
-                <col style={{ width: '12%' }} />
-              </colgroup>
-              <thead>
-                <tr>
-                  <th>名称</th>
-                  <th>命令内容</th>
-                  <th>说明</th>
-                  <th>使用</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((c) => (
-                  <tr key={c.id} onDoubleClick={() => onSend(c)}>
-                    <td className="cell-name">
-                      <div className="name-row">
-                        {c.favorite ? <Star size={13} fill="var(--warning)" color="var(--warning)" /> : null}
-                        <span className="name-text">{c.name}</span>
-                      </div>
-                      <div className="name-meta">{c.folder}</div>
-                    </td>
-                    <td>
-                      <code className="command-code" title={c.command}>
-                        {c.command}
-                      </code>
-                    </td>
-                    <td style={{ color: 'var(--text-3)' }}>{c.description}</td>
-                    <td style={{ color: 'var(--text-3)' }}>{c.uses} 次</td>
-                    <td>
-                      <div className="row-actions">
-                        <button type="button" className="row-action" title="发送到终端" aria-label={`发送 ${c.name}`} onClick={() => onSend(c)}>
-                          <Play size={14} />
-                        </button>
-                        <button type="button" className="row-action" title="编辑" aria-label={`编辑 ${c.name}`} onClick={() => onEdit(c)}>
-                          <Pencil size={14} />
-                        </button>
-                        <button type="button" className="row-action danger" title="删除" aria-label={`删除 ${c.name}`} onClick={() => onDelete(c.id)}>
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </section>
+        <div className="conn-tool-row">
+          <div className="conn-seg" role="group" aria-label="按收藏筛选">
+            <button type="button" className={mode === 'all' ? 'active' : ''} onClick={() => setMode('all')}>
+              全部
+            </button>
+            <button
+              type="button"
+              className={mode === 'favorites' ? 'active' : ''}
+              onClick={() => setMode('favorites')}
+            >
+              收藏 {favoriteCount}
+            </button>
+          </div>
+
+          <span className="conn-result">
+            {activeFilters > 0 ? (
+              <>
+                显示 <b>{filtered.length}</b> / {commands.length} 条命令
+                <button type="button" className="conn-clear" onClick={clearFilters}>
+                  <RotateCcw size={12} /> 清除筛选
+                </button>
+              </>
+            ) : (
+              <>
+                共 <b>{commands.length}</b> 条命令 · {currentFolder}
+              </>
+            )}
+          </span>
+        </div>
+      </section>
+
+      <div className="conn-scroll">
+        {filtered.length === 0 ? (
+          <EmptyState
+            icon={<SquareTerminal size={24} />}
+            title={query ? '没有匹配的命令' : '当前分类下还没有命令'}
+            hint={query ? '试试更换关键词，或放宽分类与收藏筛选。' : '点击右上角的新建命令添加一条。'}
+            action={
+              <button type="button" className="btn btn-ghost" onClick={clearFilters}>
+                <RotateCcw size={14} /> 清除全部筛选
+              </button>
+            }
+          />
+        ) : (
+          <div className="conn-grid tools-grid">
+            {filtered.map((c) => (
+              <article
+                key={c.id}
+                className="conn-card tool-card"
+                onDoubleClick={() => onSend(c)}
+                aria-label={`${c.name}，${c.folder}`}
+              >
+                <div className="conn-card-top">
+                  <span className="conn-avatar tool-avatar">
+                    <SquareTerminal size={17} strokeWidth={1.8} />
+                  </span>
+                  <div className="conn-identity">
+                    <div className="conn-name">
+                      <span>{c.name}</span>
+                      {c.favorite ? <Star size={12} className="conn-favorite" fill="currentColor" /> : null}
+                    </div>
+                    <div className="conn-group">
+                      <Folder size={11} /> {c.folder}
+                    </div>
+                  </div>
+                  <span className="tool-uses">{c.uses} 次</span>
+                </div>
+
+                <code className="tool-code" title={c.command}>
+                  {c.command}
+                </code>
+
+                <p className="conn-note">{c.description}</p>
+
+                <div className="conn-card-foot">
+                  <button
+                    type="button"
+                    className="conn-connect"
+                    onClick={() => onSend(c)}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <Play size={13} fill="currentColor" />
+                    发送
+                  </button>
+                  <div className="conn-card-actions" onDoubleClick={(e) => e.stopPropagation()}>
+                    <button type="button" title="编辑" aria-label={`编辑 ${c.name}`} onClick={() => onEdit(c)}>
+                      <Pencil size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="danger"
+                      title="删除"
+                      aria-label={`删除 ${c.name}`}
+                      onClick={() => onDelete(c.id)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
       </div>
 
       <footer className="page-footer">
@@ -165,31 +250,9 @@ export function Commands({
           <span>
             <b>{folders.length - 1}</b> 个分类
           </span>
-          <span>{folder === 'all' ? '全部命令' : folder}</span>
+          <span>{currentFolder}</span>
         </div>
       </footer>
-
-      <button
-        type="button"
-        className={`fab ${fabOpen ? 'open' : ''}`}
-        aria-label="更多操作"
-        onClick={() => setFabOpen(!fabOpen)}
-      >
-        <Plus size={26} strokeWidth={1.8} />
-      </button>
-      {fabOpen ? (
-        <div className="fab-menu">
-          <button type="button" onClick={() => { setFabOpen(false); onNew() }}>
-            <Plus size={15} /> 新建命令
-          </button>
-          <button type="button" onClick={() => { setFabOpen(false); onToast('新建命令分类：演示版已内置 4 个分类') }}>
-            <FolderPlus size={15} /> 新建分类
-          </button>
-          <button type="button" onClick={() => { setFabOpen(false); onToast('已导入 0 条命令（演示）') }}>
-            <Search size={15} /> 从历史生成
-          </button>
-        </div>
-      ) : null}
     </div>
   )
 }

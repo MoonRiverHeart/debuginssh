@@ -9,8 +9,14 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react'
-import type { Connection } from '../types'
-import { normalizePort, RECONNECT_MODE_DEFAULT } from '../mechanics'
+import type { Connection, ProxyRule } from '../types'
+import {
+  MAX_JUMP_HOSTS,
+  normalizeJumpHost,
+  normalizePort,
+  parseJumpHosts,
+  RECONNECT_MODE_DEFAULT,
+} from '../mechanics'
 import { TypeBadge } from './ui'
 
 const KEY_OPTIONS = ['deploy_ed25519', 'ops_ed25519', 'admin_ed25519', 'backup_ed25519']
@@ -44,12 +50,14 @@ function makeInitial(initial: Connection | null): Connection {
 export function ConnectionDialog({
   initial,
   groups,
+  proxies,
   onSave,
   onClose,
   onToast,
 }: {
   initial: Connection | null
   groups: { id: string; name: string }[]
+  proxies: ProxyRule[]
   onSave: (c: Connection) => void
   onClose: () => void
   onToast: (text: string) => void
@@ -58,11 +66,13 @@ export function ConnectionDialog({
   const [advanced, setAdvanced] = useState(false)
   const [testing, setTesting] = useState(false)
   const [password, setPassword] = useState('')
+  const [jumpText, setJumpText] = useState('')
 
   useEffect(() => {
     setForm(makeInitial(initial))
     setAdvanced(false)
     setPassword('')
+    setJumpText((initial?.jumpHosts ?? []).join(', '))
   }, [initial])
 
   const set = <K extends keyof Connection>(key: K, value: Connection[K]) =>
@@ -81,11 +91,23 @@ export function ConnectionDialog({
     })
   }
 
+  const jumpEntries = parseJumpHosts(jumpText)
+  const invalidJumpHosts = jumpEntries.filter((entry) => normalizeJumpHost(entry) === null)
+  const jumpError = invalidJumpHosts.length
+    ? `无法识别的跳板：${invalidJumpHosts.join('、')}`
+    : jumpEntries.length > MAX_JUMP_HOSTS
+      ? `最多 ${MAX_JUMP_HOSTS} 跳，当前 ${jumpEntries.length} 跳`
+      : ''
+
   function save() {
+    if (jumpError) return
     const name = form.name.trim() || form.host.trim() || '未命名连接'
     const host = form.host.trim() || 'example.com'
     const port = normalizePort(Number(form.port), 22)
-    onSave({ ...form, name, host, port })
+    const jumpHosts = jumpEntries
+      .map((entry) => normalizeJumpHost(entry))
+      .filter((entry): entry is string => entry !== null)
+    onSave({ ...form, name, host, port, jumpHosts, proxyId: form.proxyId || undefined })
   }
 
   function test() {
@@ -100,7 +122,7 @@ export function ConnectionDialog({
     }, 700)
   }
 
-  const canSave = Boolean(form.host.trim())
+  const canSave = Boolean(form.host.trim()) && !jumpError
 
   return (
     <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}>
@@ -290,6 +312,34 @@ export function ConnectionDialog({
             </button>
             {advanced ? (
               <div className="conn-advanced">
+                <label className="conn-field" style={{ gridColumn: '1 / -1' }}>
+                  <span>跳板机（ProxyJump）</span>
+                  <input
+                    value={jumpText}
+                    placeholder="user@jump.example.com:22, user@jump2:2222"
+                    onChange={(e) => setJumpText(e.target.value)}
+                  />
+                  <small
+                    className="conn-foot-hint"
+                    style={jumpError ? { color: 'var(--danger)' } : undefined}
+                  >
+                    {jumpError || `最多 ${MAX_JUMP_HOSTS} 跳 · 当前 ${jumpEntries.length} / ${MAX_JUMP_HOSTS}`}
+                  </small>
+                </label>
+                <label className="conn-field" style={{ gridColumn: '1 / -1' }}>
+                  <span>代理</span>
+                  <select
+                    value={form.proxyId ?? ''}
+                    onChange={(e) => set('proxyId', e.target.value || undefined)}
+                  >
+                    <option value="">不使用代理</option>
+                    {proxies.map((proxy) => (
+                      <option key={proxy.id} value={proxy.id}>
+                        {proxy.name} · {proxy.kind} · {proxy.host}:{proxy.port}
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <label className="conn-field">
                   <span>远程路径</span>
                   <input

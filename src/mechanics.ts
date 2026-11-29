@@ -54,6 +54,88 @@ export const RECONNECT_ATTEMPTS_UI_MAX = 99
 export const PORT_MIN = 1
 export const PORT_MAX = 65535
 
+/* ── SSH routes and jump hosts (0x2789ca0) ────────────────────────────────── */
+
+/**
+ * At most 8 Jump Hosts. `resolve_route_into` at 0x2789ca0 rejects a route whose
+ * hop vector already holds more than 8 entries
+ * (`0x278a221  cmp qword ptr [rax+0x10], 8` / `jbe`) and rejects a push that
+ * would land at index 8 or beyond (`0x278a4dc  cmp r12, 7` / `jg`). The error
+ * text "SSH route supports at most … Jump Hosts" lives at 0x3d4961.
+ */
+export const MAX_JUMP_HOSTS = 8
+
+/** Split the jump-host field on commas and whitespace, dropping empties. */
+export function parseJumpHosts(text: string): string[] {
+  return text
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+}
+
+/**
+ * Mirrors `parse_jump_spec` at 0x2789500: an optional `ssh://` prefix, an
+ * optional `user@` part, then either `host[:port]` or `[ipv6][:port]`.
+ * `parse_port` at 0x2786770 trims, rejects a leading `+`/`-`, and parses a
+ * decimal that must fit a u16. Returns null when the spec is not accepted.
+ */
+export function normalizeJumpHost(spec: string): string | null {
+  let value = spec.trim()
+  if (!value) return null
+  if (value.toLowerCase().startsWith('ssh://')) value = value.slice(6)
+  const at = value.lastIndexOf('@')
+  if (at >= 0) {
+    const user = value.slice(0, at)
+    value = value.slice(at + 1)
+    if (!user || /\s/.test(user)) return null
+  }
+  let host = value
+  let portText: string | null = null
+  if (value.startsWith('[')) {
+    const close = value.indexOf(']')
+    if (close < 1) return null
+    host = value.slice(1, close)
+    const rest = value.slice(close + 1)
+    if (rest) {
+      if (!rest.startsWith(':')) return null
+      portText = rest.slice(1)
+    }
+  } else {
+    const colon = value.lastIndexOf(':')
+    if (colon >= 0) {
+      if (value.indexOf(':') !== colon) return null // bare IPv6 needs brackets
+      host = value.slice(0, colon)
+      portText = value.slice(colon + 1)
+    }
+  }
+  if (!host || /[\s/]/.test(host)) return null
+  if (portText !== null) {
+    if (!/^\d{1,5}$/.test(portText)) return null
+    const port = Number(portText)
+    if (port < 0 || port > 65535) return null
+    return `${value.slice(0, value.length - portText.length)}${port}`
+  }
+  return value
+}
+
+/* ── Proxy usage guard (0x2965250, message 0x3ccbbc) ──────────────────────── */
+
+/** How many saved connections still point at this proxy (proxy_usage_info). */
+export function proxyUsageCount(
+  connections: readonly { proxyId?: string }[],
+  proxyId: string,
+): number {
+  return connections.filter((connection) => connection.proxyId === proxyId).length
+}
+
+/**
+ * The native refusal at 0x3ccbbc: "该代理正在被以下 N 个连接使用，请先解绑再删除；".
+ * A proxy that is still referenced cannot be deleted.
+ */
+export function proxyInUseMessage(count: number): string {
+  return `该代理正在被以下 ${count} 个连接使用，请先解绑再删除；`
+}
+
 /* ── Interface preferences ────────────────────────────────────────────────── */
 
 export const UI_ZOOM_DEFAULT = 100
@@ -99,6 +181,29 @@ export function normalizeCommandHistory<T extends { command: string }>(entries: 
 /** Prepend a freshly sent command and re-apply the history rules. */
 export function appendCommandHistory<T extends { command: string }>(entries: readonly T[], entry: T): T[] {
   return normalizeCommandHistory([entry, ...entries])
+}
+
+/* ── Security: idle auto-lock (0x19ffd30 / 0x19ffa80 / 0x19fe740) ─────────── */
+
+/**
+ * The exact `idleLockMinutes` values the original accepts, decoded from the
+ * 90-entry relative jump table at 0x3fab7c (values 0–89 → true at 0,1,2,3,5,
+ * 10,20,30,60,90) plus the bit mask `0x1000000040000001` tested for 120–180
+ * (true at 120,150,180). Everything else is invalid.
+ */
+export const IDLE_LOCK_MINUTES_ALLOWED = [0, 1, 2, 3, 5, 10, 20, 30, 60, 90, 120, 150, 180] as const
+/** An absent security config reads as idleLockMinutes = 0 (lock off) at 0x19fe740. */
+export const IDLE_LOCK_DEFAULT_MINUTES = 0
+
+/**
+ * Mirrors `normalize_config` at 0x19ffa80: a value outside the supported set is
+ * rewritten to 0 rather than clamped to the nearest option.
+ */
+export function normalizeIdleLockMinutes(value: number): number {
+  const minutes = Math.round(finiteOr(value, IDLE_LOCK_DEFAULT_MINUTES))
+  return (IDLE_LOCK_MINUTES_ALLOWED as readonly number[]).includes(minutes)
+    ? minutes
+    : IDLE_LOCK_DEFAULT_MINUTES
 }
 
 /* ── Transfer journal rules ───────────────────────────────────────────────── */
