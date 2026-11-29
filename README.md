@@ -86,9 +86,14 @@ npx @tauri-apps/cli@^2 build
 
 ## 发布状态
 
-- **网页版**：`npm run build` 生成 `dist/`；仓库的 GitHub Actions 会在推送到 `main` 时部署到 GitHub Pages。`vite.config.ts` 的 `base: './'` 让资源在子路径下也能加载。
-- **本地服务（网页版真实 SSH）**：`v*` 标签会构建 `DebugInSSH-local-service-windows-x86_64.zip` 与 `DebugInSSH-local-service-linux-x86_64.tar.gz`，网页上的下载按钮直接指向它们。
+- **v1.0.0 已发布**：<https://github.com/MoonRiverHeart/debuginssh/releases/tag/v1.0.0>
+  - Windows：`DebugInSSH_1.0.0_x64-setup.exe`、`DebugInSSH_1.0.0_x64_en-US.msi`
+  - Linux：`DebugInSSH_1.0.0_amd64.AppImage`、`.deb`、`.rpm`
+  - 网页版：`DebugInSSH-web.zip`（解压后运行本地服务即可在浏览器使用）
+  - 本地服务：`DebugInSSH-local-service-windows-x86_64.zip`、`...-linux-x86_64.tar.gz`
+- **网页版**：`npm run build` 生成 `dist/`，也保存在仓库的 `gh-pages` 分支。`.github/workflows/release.yml` 会在推送到 `main` 时部署到 GitHub Pages；`vite.config.ts` 的 `base: './'` 让资源在子路径下也能加载。
+  - 在线站点还需要仓库所有者做一次设置：**Settings → Pages → Build and deployment → Source 选「GitHub Actions」**。当前发布令牌只有 Contents / Workflows / Administration 权限，没有 Pages 写权限，所以 API 无法代为开启；开启后重新运行工作流即可发布到 <https://moonriverheart.github.io/debuginssh/>。
+- **本地服务（网页版真实 SSH）**：`v*` 标签会构建两个平台的本地服务包，网页上的下载按钮直接指向 Releases。
 - **Windows / Linux 安装包**：同一工作流用 Windows 与 Ubuntu 运行器分别构建 MSI/EXE 与 DEB/RPM/AppImage，并发布到 Releases。
-- **便携版**：`release/` 下保留了本机构建的 Windows / Linux 免安装包；它们与安装包功能相同。
 
 本地服务与桌面版都只用本机回环地址，不会把连接信息上传到任何服务器。
