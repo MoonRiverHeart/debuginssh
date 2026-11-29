@@ -54,9 +54,6 @@ jobs:
     if: github.ref == 'refs/heads/main'
     needs: web
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Check that GitHub Pages is enabled
         id: pages
