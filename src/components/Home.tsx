@@ -4,6 +4,7 @@ import {
   FolderSync,
   History,
   Layers,
+  PlugZap,
   Plus,
   Server,
   SquareTerminal,
@@ -15,6 +16,7 @@ import {
   type MonitoringSettings,
 } from '../mechanics'
 import { StatusDot, TypeBadge } from './ui'
+import type { BridgeState } from './BridgeDialog'
 
 export function Home({
   connections,
@@ -25,6 +27,8 @@ export function Home({
   onConnect,
   onOpenTransfer,
   onLocalTerminal,
+  onOpenBridge,
+  bridge,
 }: {
   connections: Connection[]
   historyCount: number
@@ -34,6 +38,8 @@ export function Home({
   onConnect: (c: Connection) => void
   onOpenTransfer: () => void
   onLocalTerminal: (showHistory?: boolean) => void
+  onOpenBridge: () => void
+  bridge: BridgeState | null
   onToast: (text: string) => void
 }) {
   const recent = connections.slice(0, 4)
@@ -59,6 +65,27 @@ export function Home({
               文件传输
             </button>
           </div>
+          {bridge ? (
+            <button type="button" className={`home-bridge ${bridge}`} onClick={onOpenBridge}>
+              <span className="home-bridge-dot" />
+              <PlugZap size={16} />
+              <span className="home-bridge-copy">
+                <b>
+                  {bridge === 'online'
+                    ? '本地连接服务已就绪'
+                    : bridge === 'checking'
+                      ? '正在检测本地连接服务…'
+                      : '网页版需要本地连接服务'}
+                </b>
+                <small>
+                  {bridge === 'online'
+                    ? '现在可以登录真实服务器、执行命令和传文件'
+                    : '浏览器不能直接打开 SSH，启动本机小程序后即可真实连接'}
+                </small>
+              </span>
+              <ArrowRight size={15} className="home-bridge-arrow" />
+            </button>
+          ) : null}
           <div className="home-stats-row">
             <div className="home-stat">
               <span className="home-stat-icon"><Server size={18} /></span>
@@ -120,6 +147,11 @@ export function Home({
             </button>
           </div>
           <div className="recent-grid">
+            {recent.length === 0 ? (
+              <div className="recent-empty">
+                还没有连接。点击上方「新建连接」添加第一台服务器。
+              </div>
+            ) : null}
             {recent.map((c) => (
               <button
                 type="button"

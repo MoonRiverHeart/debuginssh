@@ -21,9 +21,8 @@ import {
   parseJumpHosts,
   RECONNECT_MODE_DEFAULT,
 } from '../mechanics'
+import { backend, canConnect, errorText } from '../api'
 import { TypeBadge } from './ui'
-
-const KEY_OPTIONS = ['deploy_ed25519', 'ops_ed25519', 'admin_ed25519', 'backup_ed25519']
 
 const TYPE_OPTIONS: { value: Connection['type']; label: string; desc: string; icon: typeof Server }[] = [
   { value: 'SSH/SFTP', label: 'SSH / SFTP', desc: '安全终端与文件传输', icon: ShieldCheck },
@@ -44,7 +43,7 @@ function makeInitial(initial: Connection | null): Connection {
       note: '',
       remotePath: '~',
       auth: 'key',
-      keyName: KEY_OPTIONS[0],
+      keyPath: '~/.ssh/id_ed25519',
       status: 'idle',
       color: '#34d399',
     }
@@ -122,16 +121,37 @@ export function ConnectionDialog({
     onSave({ ...form, name, host, port, jumpHosts, proxyId: form.proxyId || undefined })
   }
 
-  function test() {
+  async function test() {
     if (!form.host.trim()) {
       onToast('请先填写主机地址')
       return
     }
+    if (!canConnect()) {
+      onToast('网页版需要先启动本地连接服务，再测试连接。')
+      return
+    }
+    if (form.auth === 'password' && !password) {
+      onToast('请先输入测试用的密码')
+      return
+    }
     setTesting(true)
-    window.setTimeout(() => {
+    try {
+      const info = await backend.test({
+        id: `test-${Date.now()}`,
+        host: form.host.trim(),
+        port: Number(form.port) || 22,
+        username: form.username.trim(),
+        auth:
+          form.auth === 'password'
+            ? { kind: 'password', password }
+            : { kind: 'key', keyPath: form.keyPath || '~/.ssh/id_ed25519' },
+      })
+      onToast(`连接成功 · ${info.latency_ms}ms · ${info.fingerprint}`)
+    } catch (error) {
+      onToast(errorText(error))
+    } finally {
       setTesting(false)
-      onToast(`连接测试成功 · ${Math.max(12, form.port % 40)}ms`)
-    }, 700)
+    }
   }
 
   const canSave = Boolean(form.host.trim()) && !jumpError
@@ -274,29 +294,22 @@ export function ConnectionDialog({
                 <span className="conn-tile-icon"><LockKeyhole size={16} /></span>
                 <span className="conn-tile-copy">
                   <b>密码</b>
-                  <small>网页演示版不会保存密码</small>
+                  <small>密码只在连接时输入，不写入配置</small>
                 </span>
                 {form.auth === 'password' ? <Check size={13} className="conn-tile-check" /> : null}
               </button>
             </div>
 
             {form.auth === 'key' ? (
-              <div className="conn-field" style={{ marginTop: 13 }}>
-                <span>使用哪个密钥</span>
-                <div className="conn-group-chips">
-                  {KEY_OPTIONS.map((key) => (
-                    <button
-                      type="button"
-                      key={key}
-                      className={`conn-group-chip mono ${form.keyName === key ? 'on' : ''}`}
-                      onClick={() => set('keyName', key)}
-                    >
-                      {key}
-                      {form.keyName === key ? <Check size={11} /> : null}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <label className="conn-field" style={{ marginTop: 13 }}>
+                <span>私钥文件</span>
+                <input
+                  className="mono"
+                  value={form.keyPath ?? '~/.ssh/id_ed25519'}
+                  placeholder="~/.ssh/id_ed25519"
+                  onChange={(e) => set('keyPath', e.target.value)}
+                />
+              </label>
             ) : (
               <label className="conn-field" style={{ marginTop: 13 }}>
                 <span>密码</span>
@@ -304,7 +317,7 @@ export function ConnectionDialog({
                   type="password"
                   autoComplete="new-password"
                   value={password}
-                  placeholder="••••••••"
+                  placeholder="仅用于本次测试连接"
                   onChange={(e) => setPassword(e.target.value)}
                 />
               </label>

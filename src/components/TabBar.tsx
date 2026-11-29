@@ -1,4 +1,4 @@
-import { Plus, Settings, Sparkles, X } from 'lucide-react'
+import { Plus, Settings, X } from 'lucide-react'
 import type { Tab } from '../types'
 import { IconButton } from './ui'
 
@@ -9,7 +9,6 @@ export function TabBar({
   onClose,
   onAdd,
   onOpenSettings,
-  onToast,
 }: {
   tabs: Tab[]
   activeId: string
@@ -17,7 +16,6 @@ export function TabBar({
   onClose: (id: string) => void
   onAdd: () => void
   onOpenSettings: () => void
-  onToast: (text: string) => void
 }) {
   return (
     <div className="tabbar">
@@ -64,9 +62,6 @@ export function TabBar({
       </div>
 
       <div className="tabbar-actions">
-        <IconButton label="AI Copilot" onClick={() => onToast('AI Copilot 不在本演示版本中开放')}>
-          <Sparkles size={17} strokeWidth={1.7} />
-        </IconButton>
         <IconButton label="设置" onClick={onOpenSettings}>
           <Settings size={18} strokeWidth={1.7} />
         </IconButton>

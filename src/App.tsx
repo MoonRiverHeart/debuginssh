@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Plus, RotateCw, Terminal, X } from 'lucide-react'
+import { RotateCw, Terminal } from 'lucide-react'
 import type { CommandTemplate, Connection, HistoryEntry, PageId, ProxyRule, Tab } from './types'
 import { loadState, saveState } from './storage'
 import {
@@ -16,42 +16,35 @@ import {
   TERMINAL_FONT_WEIGHT_DEFAULT,
   type MonitoringSettings,
 } from './mechanics'
-import {
-  COMMAND_FOLDERS,
-  COMMAND_TEMPLATES,
-  CONNECTIONS,
-  GROUPS,
-  HISTORY,
-  PROXIES,
-  BACKGROUND_SESSIONS,
-  SSH_KEYS,
-} from './data'
+import { COMMAND_FOLDERS, COMMAND_TEMPLATES } from './data'
+import { backend, canConnect, isDesktop, probeBridge, bridgeAddress, type AuthInput } from './api'
 import { TopBar } from './components/TopBar'
 import { TabBar } from './components/TabBar'
 import { Home } from './components/Home'
 import { Connections } from './components/Connections'
 import { ConnectionDialog } from './components/ConnectionDialog'
+import { CredentialDialog } from './components/CredentialDialog'
 import { TerminalView } from './components/Terminal'
 import { TransferView } from './components/Transfer'
 import { Commands, CommandDialog } from './components/Commands'
 import { Settings } from './components/Settings'
 import { Keys, Proxies, Sessions } from './components/Misc'
 import { Toast } from './components/ui'
+import { BridgeDialog, type BridgeState } from './components/BridgeDialog'
 
 const LOCAL_CONNECTION: Connection = {
-  id: 'local-terminal',
+  id: 'local',
   name: '本地终端',
   host: 'localhost',
-  port: 22,
-  username: 'dev',
+  port: 0,
+  username: 'local',
   type: 'SSH/SFTP',
   group: '本地',
-  note: '本机 Shell（演示）',
+  note: '本机 Shell',
   remotePath: '~',
   auth: 'key',
   status: 'online',
   latency: 1,
-  lastUsed: '刚刚',
   color: '#34d399',
 }
 
@@ -68,15 +61,20 @@ export default function App() {
   const [closed, setClosed] = useState(false)
   const [tabs, setTabs] = useState<Tab[]>([{ id: 'home-1', kind: 'home', title: '新建标签' }])
   const [activeId, setActiveId] = useState('home-1')
-  const [connections, setConnections] = useState<Connection[]>(() => loadState('connections', CONNECTIONS))
+  const [connections, setConnections] = useState<Connection[]>(() => loadState('connections', []))
   const [history, setHistory] = useState<HistoryEntry[]>(() =>
-    normalizeCommandHistory(loadState('history', HISTORY)),
+    normalizeCommandHistory(loadState('history', [])),
   )
-  const [commands, setCommands] = useState<CommandTemplate[]>(() => loadState('commands', COMMAND_TEMPLATES))
-  const [proxies, setProxies] = useState<ProxyRule[]>(() => loadState('proxies', PROXIES))
+  const [commands, setCommands] = useState<CommandTemplate[]>(() =>
+    loadState('commands', COMMAND_TEMPLATES),
+  )
+  const [proxies, setProxies] = useState<ProxyRule[]>(() => loadState('proxies', []))
   const [editingConnection, setEditingConnection] = useState<Connection | null | undefined>(undefined)
   const [editingCommand, setEditingCommand] = useState<CommandTemplate | null | undefined>(undefined)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [bridge, setBridge] = useState<BridgeState>(isDesktop ? 'online' : 'checking')
+  const [bridgeOpen, setBridgeOpen] = useState(false)
+  const bridgeWasOnline = useRef(false)
   const [idleLockMinutes, setIdleLockMinutes] = useState<number>(() =>
     normalizeIdleLockMinutes(loadState('idleLockMinutes', IDLE_LOCK_DEFAULT_MINUTES)),
   )
@@ -102,7 +100,12 @@ export default function App() {
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null)
   const [seed, setSeed] = useState<{ tabId: string; command: string } | null>(null)
   const [historySeed, setHistorySeed] = useState<string | null>(null)
-  const connectingTimers = useRef<Record<string, number>>({})
+  const [credential, setCredential] = useState<{
+    connection: Connection
+    resolve: (auth: AuthInput | null) => void
+  } | null>(null)
+  const authRef = useRef<Record<string, AuthInput>>({})
+  const connectionsFileRef = useRef<HTMLInputElement>(null)
 
   const activeTab = tabs.find((t) => t.id === activeId) ?? tabs[0]
 
@@ -114,6 +117,15 @@ export default function App() {
         ? 'connections'
         : page
 
+  const groups = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const connection of connections) {
+      const name = connection.group || '默认分组'
+      counts.set(name, (counts.get(name) ?? 0) + 1)
+    }
+    return Array.from(counts.entries()).map(([name, count]) => ({ id: name, name, count }))
+  }, [connections])
+
   const showToast = useCallback((text: string) => {
     setToast({ id: Date.now(), text })
     if (toastTimer.current) window.clearTimeout(toastTimer.current)
@@ -121,70 +133,38 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    function onPrompt(event: Event) {
-      event.preventDefault()
-      setInstallPrompt(event)
+    if (isDesktop) return
+    let alive = true
+    async function check(force: boolean) {
+      const ok = await probeBridge(force)
+      if (!alive) return
+      setBridge(ok ? 'online' : 'offline')
+      if (ok && bridgeWasOnline.current === false) {
+        showToast('本地连接服务已就绪，现在可以真实连接服务器了')
+      } else if (!ok && bridgeWasOnline.current) {
+        showToast('本地连接服务已断开，网页版暂时无法登录服务器')
+      }
+      bridgeWasOnline.current = ok
     }
-    window.addEventListener('beforeinstallprompt', onPrompt)
-    return () => window.removeEventListener('beforeinstallprompt', onPrompt)
+    void check(false)
+    const timer = window.setInterval(() => { void check(true) }, 7000)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [showToast])
+
+  const retryBridge = useCallback(async (address?: string) => {
+    const ok = await probeBridge(true, address)
+    setBridge(ok ? 'online' : 'offline')
+    bridgeWasOnline.current = ok
+    return ok
   }, [])
 
   useEffect(() => {
-    const url = new URL(window.location.href)
-    if (page === 'home') url.searchParams.delete('page')
-    else url.searchParams.set('page', page)
-    window.history.replaceState(null, '', url)
-  }, [page])
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme
     saveState('theme', theme)
+    document.documentElement.dataset.theme = theme
   }, [theme])
-
-  useEffect(() => {
-    document.documentElement.style.setProperty('--term-font', `${fontSize}px`)
-    saveState('fontSize', fontSize)
-  }, [fontSize])
-
-  useEffect(() => {
-    document.documentElement.style.setProperty('--term-weight', String(fontWeight))
-    saveState('termFontWeight', fontWeight)
-  }, [fontWeight])
-
-  useEffect(() => {
-    saveState('monitoringEnabled', monitoring.enabled)
-    saveState('monitoringIntervalSeconds', monitoring.intervalSeconds)
-    saveState('monitoringMetrics', monitoring.metrics)
-  }, [monitoring])
-
-  useEffect(() => {
-    saveState('idleLockMinutes', idleLockMinutes)
-  }, [idleLockMinutes])
-
-  // Idle auto-lock: the value is one of the original's supported minute values,
-  // 0 means off. Pointer/key/wheel activity resets the countdown.
-  useEffect(() => {
-    if (!idleLockMinutes || locked) return
-    const delay = idleLockMinutes * 60_000
-    let timer = window.setTimeout(() => setLocked(true), delay)
-    const reset = () => {
-      window.clearTimeout(timer)
-      timer = window.setTimeout(() => setLocked(true), delay)
-    }
-    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'wheel', 'touchstart']
-    events.forEach((event) => window.addEventListener(event, reset, { passive: true }))
-    return () => {
-      window.clearTimeout(timer)
-      events.forEach((event) => window.removeEventListener(event, reset))
-    }
-  }, [idleLockMinutes, locked])
-
-  useEffect(() => {
-    return () => {
-      Object.values(connectingTimers.current).forEach((t) => window.clearTimeout(t))
-      if (toastTimer.current) window.clearTimeout(toastTimer.current)
-    }
-  }, [])
 
   useEffect(() => {
     saveState('connections', connections)
@@ -201,6 +181,48 @@ export default function App() {
   useEffect(() => {
     saveState('proxies', proxies)
   }, [proxies])
+
+  useEffect(() => {
+    saveState('idleLockMinutes', idleLockMinutes)
+  }, [idleLockMinutes])
+
+  useEffect(() => {
+    saveState('fontSize', fontSize)
+  }, [fontSize])
+
+  useEffect(() => {
+    saveState('termFontWeight', fontWeight)
+  }, [fontWeight])
+
+  useEffect(() => {
+    saveState('monitoringEnabled', monitoring.enabled)
+    saveState('monitoringIntervalSeconds', monitoring.intervalSeconds)
+    saveState('monitoringMetrics', monitoring.metrics)
+  }, [monitoring])
+
+  useEffect(() => {
+    function onInstall(event: Event) {
+      event.preventDefault()
+      setInstallPrompt(event)
+    }
+    window.addEventListener('beforeinstallprompt', onInstall)
+    return () => window.removeEventListener('beforeinstallprompt', onInstall)
+  }, [])
+
+  useEffect(() => {
+    if (!idleLockMinutes || locked) return
+    let timer = window.setTimeout(() => setLocked(true), idleLockMinutes * 60_000)
+    function reset() {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => setLocked(true), idleLockMinutes * 60_000)
+    }
+    const events: (keyof WindowEventMap)[] = ['pointerdown', 'keydown', 'wheel', 'touchstart']
+    events.forEach((name) => window.addEventListener(name, reset, { passive: true }))
+    return () => {
+      window.clearTimeout(timer)
+      events.forEach((name) => window.removeEventListener(name, reset))
+    }
+  }, [idleLockMinutes, locked])
 
   const ensureHome = useCallback(() => {
     const home = tabs.find((t) => t.kind === 'home')
@@ -225,33 +247,65 @@ export default function App() {
     [ensureHome],
   )
 
+  const requestAuth = useCallback(
+    (connection: Connection) => {
+      if (!canConnect()) {
+        setBridgeOpen(true)
+        return Promise.resolve<AuthInput | null>(null)
+      }
+      return new Promise<AuthInput | null>((resolve) => {
+        setCredential({ connection, resolve })
+      })
+    },
+    [showToast],
+  )
+
   const openTerminal = useCallback(
-    (conn: Connection) => {
-      const existing = tabs.find((t) => t.kind === 'terminal' && t.connectionId === conn.id && t.status !== 'closed')
+    async (conn: Connection): Promise<string | undefined> => {
+      const existing = tabs.find(
+        (t) => t.kind === 'terminal' && t.connectionId === conn.id && t.status !== 'closed',
+      )
       if (existing) {
         setActiveId(existing.id)
         return existing.id
       }
+      const auth = await requestAuth(conn)
+      if (!auth) return undefined
       const id = `term-${conn.id}-${Date.now()}`
-      const tab: Tab = { id, kind: 'terminal', title: conn.name, connectionId: conn.id, status: 'connecting' }
+      authRef.current[id] = auth
+      const tab: Tab = {
+        id,
+        kind: 'terminal',
+        title: conn.name,
+        connectionId: conn.id,
+        status: 'connecting',
+      }
       setTabs((t) => [...t, tab])
       setActiveId(id)
-      const timer = window.setTimeout(() => {
-        setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, status: 'online' } : t)))
-        delete connectingTimers.current[id]
-      }, 850)
-      connectingTimers.current[id] = timer
       return id
     },
-    [tabs],
+    [requestAuth, tabs],
   )
 
   const openLocalTerminal = useCallback(
     (showHistory = false) => {
-      const id = openTerminal({ ...LOCAL_CONNECTION, id: `local-${Date.now()}` })
+      if (!canConnect()) {
+        setBridgeOpen(true)
+        return
+      }
+      const id = `term-local-${Date.now()}`
+      const tab: Tab = {
+        id,
+        kind: 'terminal',
+        title: '本地终端',
+        connectionId: LOCAL_CONNECTION.id,
+        status: 'connecting',
+      }
+      setTabs((t) => [...t, tab])
+      setActiveId(id)
       if (showHistory) setHistorySeed(id)
     },
-    [openTerminal],
+    [showToast],
   )
 
   const openTransfer = useCallback(() => {
@@ -274,9 +328,12 @@ export default function App() {
 
   const closeTab = useCallback(
     (id: string) => {
-      const timer = connectingTimers.current[id]
-      if (timer) window.clearTimeout(timer)
-      delete connectingTimers.current[id]
+      const closing = tabs.find((t) => t.id === id)
+      if (closing?.kind === 'terminal' && canConnect()) {
+        const sessionId = closing.id
+        backend.disconnect(sessionId).catch(() => undefined)
+      }
+      delete authRef.current[id]
       setTabs((prev) => {
         if (prev.length === 1) {
           const fresh: Tab = { id: `home-${Date.now()}`, kind: 'home', title: '新建标签' }
@@ -293,7 +350,56 @@ export default function App() {
         return next
       })
     },
-    [activeId],
+    [activeId, tabs],
+  )
+
+  const mergeImportedConnections = useCallback(
+    (imported: Connection[]) => {
+      setConnections((prev) => {
+        const ids = new Set(prev.map((c) => c.id))
+        const added = imported.map((c) =>
+          ids.has(c.id) ? { ...c, id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` } : c,
+        )
+        return [...added, ...prev]
+      })
+      showToast(`已导入 ${imported.length} 个连接`)
+    },
+    [showToast],
+  )
+
+  const exportConnections = useCallback(() => {
+    const blob = new Blob([JSON.stringify(connections, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `debuginssh-connections-${new Date().toISOString().slice(0, 10)}.json`
+    link.click()
+    URL.revokeObjectURL(url)
+    showToast(`已导出 ${connections.length} 个连接`)
+  }, [connections, showToast])
+
+  const importConnectionsFile = useCallback(
+    (file: File) => {
+      const reader = new FileReader()
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(String(reader.result))
+          if (!Array.isArray(parsed)) throw new Error('文件不是连接列表')
+          const valid = parsed.filter(
+            (item): item is Connection =>
+              item && typeof item.id === 'string' && typeof item.host === 'string' && typeof item.username === 'string',
+          )
+          if (!valid.length) throw new Error('没有可导入的连接')
+          mergeImportedConnections(valid)
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : '导入失败')
+        } finally {
+          if (connectionsFileRef.current) connectionsFileRef.current.value = ''
+        }
+      }
+      reader.readAsText(file)
+    },
+    [mergeImportedConnections, showToast],
   )
 
   const saveConnection = useCallback(
@@ -330,26 +436,16 @@ export default function App() {
   )
 
   const sendCommand = useCallback(
-    (cmd: CommandTemplate) => {
+    async (cmd: CommandTemplate) => {
       const target = connections.find((c) => c.status === 'online') ?? connections[0]
       if (!target) {
         showToast('请先创建一个连接')
         return
       }
-      const tabId = openTerminal(target)
+      const tabId = await openTerminal(target)
+      if (!tabId) return
       setSeed({ tabId, command: cmd.command })
-      setHistory((prev) =>
-        appendCommandHistory(prev, {
-          id: `h-${Date.now()}`,
-          command: cmd.command,
-          time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-          date: '今天',
-          host: `${target.username}@${target.host.split('.')[0]}`,
-          exitCode: 0,
-          duration: '0.06s',
-        }),
-      )
-      showToast(`已填入 ${target.name} 的终端输入框 · 并记录到命令历史`)
+      showToast(`已填入 ${target.name} 的终端输入框，回车后执行`)
     },
     [connections, openTerminal, showToast],
   )
@@ -403,11 +499,12 @@ export default function App() {
         return (
           <Connections
             connections={connections}
-            groups={GROUPS}
+            groups={groups}
             onConnect={openTerminal}
             onEdit={(c) => setEditingConnection(c)}
             onDelete={deleteConnection}
             onNew={() => setEditingConnection(null)}
+            onImport={mergeImportedConnections}
             onToast={showToast}
           />
         )
@@ -435,9 +532,9 @@ export default function App() {
           />
         )
       case 'keys':
-        return <Keys keys={SSH_KEYS} onToast={showToast} />
+        return <Keys keys={[]} onToast={showToast} />
       case 'sessions':
-        return <Sessions sessions={BACKGROUND_SESSIONS} onToast={showToast} />
+        return <Sessions sessions={[]} onToast={showToast} />
       default:
         return (
           <Home
@@ -449,48 +546,67 @@ export default function App() {
             onConnect={openTerminal}
             onOpenTransfer={openTransfer}
             onLocalTerminal={openLocalTerminal}
+            onOpenBridge={() => setBridgeOpen(true)}
+            bridge={isDesktop ? null : bridge}
             onToast={showToast}
           />
         )
     }
-  }, [commands, connections, deleteConnection, monitoring, navigate, openLocalTerminal, openTerminal, openTransfer, page, sendCommand, showToast])
+  }, [bridge, commands, connections, deleteConnection, groups, history.length, monitoring, navigate, openLocalTerminal, openTerminal, openTransfer, page, proxies, sendCommand, showToast])
 
-  const tabContent = (() => {
-    if (!activeTab) return pageContent
-    if (activeTab.kind === 'home') return pageContent
-    if (activeTab.kind === 'transfer') return <TransferView connections={connections} onToast={showToast} />
-    if (activeTab.kind === 'terminal') {
-      const conn =
-        connections.find((c) => c.id === activeTab.connectionId) ??
-        (activeTab.connectionId?.startsWith('local-') ? LOCAL_CONNECTION : null)
-      if (!conn) {
-        return (
-          <div className="terminal-empty" style={{ height: '100%' }}>
-            <Terminal size={26} />
-            <div>连接已不存在</div>
-            <button type="button" className="btn btn-ghost" onClick={() => closeTab(activeTab.id)}>
-              关闭标签页
-            </button>
-          </div>
-        )
-      }
+  function renderTerminal(tab: Tab) {
+    const local = tab.connectionId === LOCAL_CONNECTION.id
+    const conn = local ? LOCAL_CONNECTION : connections.find((c) => c.id === tab.connectionId) ?? null
+    if (!conn) {
       return (
-        <TerminalView
-          connection={conn}
-          status={activeTab.status ?? 'online'}
-          history={history}
-          templates={commands}
-          seedCommand={seed?.tabId === activeTab.id ? seed.command : undefined}
-          onSeedUsed={() => setSeed(null)}
-          historySeed={historySeed === activeTab.id}
-          onHistorySeedUsed={() => setHistorySeed(null)}
-          onRecord={(entry) => setHistory((prev) => appendCommandHistory(prev, entry))}
-          onToast={showToast}
-        />
+        <div className="terminal-empty" style={{ height: '100%' }}>
+          <Terminal size={26} />
+          <div>连接已不存在</div>
+          <button type="button" className="btn btn-ghost" onClick={() => closeTab(tab.id)}>
+            关闭标签页
+          </button>
+        </div>
       )
     }
-    return pageContent
-  })()
+    return (
+      <TerminalView
+        key={tab.id}
+        sessionId={tab.id}
+        connection={conn}
+        local={local}
+        auth={authRef.current[tab.id]}
+        status={tab.status ?? 'online'}
+        onStatus={(status) => {
+          setTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, status } : t)))
+          if (!local && conn) {
+            setConnections((prev) =>
+              prev.map((c) =>
+                c.id === conn.id
+                  ? {
+                      ...c,
+                      status: status === 'online' ? 'online' : status === 'closed' ? 'offline' : c.status,
+                      lastUsed: status === 'online' ? '刚刚' : c.lastUsed,
+                    }
+                  : c,
+              ),
+            )
+          }
+        }}
+        history={history}
+        templates={commands}
+        seedCommand={seed?.tabId === tab.id ? seed.command : undefined}
+        onSeedUsed={() => setSeed(null)}
+        historySeed={historySeed === tab.id}
+        onHistorySeedUsed={() => setHistorySeed(null)}
+        onRecord={(entry) => setHistory((prev) => appendCommandHistory(prev, entry))}
+        onToast={showToast}
+      />
+    )
+  }
+
+  const terminalTabs = tabs.filter((t) => t.kind === 'terminal')
+  const hasTransfer = tabs.some((t) => t.kind === 'transfer')
+  const showPage = !activeTab || activeTab.kind === 'home'
 
   if (closed) {
     return (
@@ -501,7 +617,7 @@ export default function App() {
               <Terminal size={24} />
             </div>
             <h2>窗口已关闭</h2>
-            <p>网页演示版会保留本地状态。重新打开后会回到刚才的工作区。</p>
+            <p>工作区仍在后台保留。重新打开后会回到刚才的工作区。</p>
             <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 22 }}>
               <button type="button" className="btn btn-primary" onClick={() => setClosed(false)}>
                 <RotateCw size={15} /> 重新打开
@@ -520,22 +636,36 @@ export default function App() {
     <div className="app">
       <TopBar
         active={navActive}
-        sessionCount={BACKGROUND_SESSIONS.length}
+        sessionCount={tabs.filter((t) => t.kind === 'terminal').length}
         theme={theme}
         onNavigate={navigate}
         onOpenTransfer={openTransfer}
         onNewConnection={() => setEditingConnection(null)}
+        onOpenBridge={() => setBridgeOpen(true)}
+        bridge={isDesktop ? null : bridge}
         onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
         onAddTab={addTab}
         onCloseTab={() => closeTab(activeId)}
-        onMinimize={() => showToast('网页版已最小化到后台（演示）')}
+        onMinimize={() => showToast('请使用窗口标题栏的最小化按钮')}
         onMaximize={() => {
           if (document.fullscreenElement) document.exitFullscreen().catch(() => undefined)
           else document.documentElement.requestFullscreen().catch(() => showToast('浏览器不允许自动全屏'))
         }}
         onClose={() => setClosed(true)}
         onInstall={installApp}
+        onImportConnections={() => connectionsFileRef.current?.click()}
+        onExportConnections={exportConnections}
         onToast={showToast}
+      />
+      <input
+        ref={connectionsFileRef}
+        type="file"
+        accept="application/json,.json"
+        style={{ display: 'none' }}
+        onChange={(event) => {
+          const file = event.target.files?.[0]
+          if (file) importConnectionsFile(file)
+        }}
       />
       <div className="body">
         <main className="workarea">
@@ -546,16 +676,34 @@ export default function App() {
             onClose={closeTab}
             onAdd={addTab}
             onOpenSettings={() => setSettingsOpen(true)}
-            onToast={showToast}
           />
-          <div className="tab-content">{tabContent}</div>
+          <div className="tab-content">
+            {showPage ? pageContent : null}
+            {hasTransfer ? (
+              <div
+                className="tab-pane"
+                style={{ display: activeTab?.kind === 'transfer' ? 'flex' : 'none' }}
+              >
+                <TransferView connections={connections} onToast={showToast} requestAuth={requestAuth} />
+              </div>
+            ) : null}
+            {terminalTabs.map((tab) => (
+              <div
+                key={tab.id}
+                className="tab-pane"
+                style={{ display: tab.id === activeId ? 'flex' : 'none' }}
+              >
+                {renderTerminal(tab)}
+              </div>
+            ))}
+          </div>
         </main>
       </div>
 
       {editingConnection !== undefined ? (
         <ConnectionDialog
           initial={editingConnection}
-          groups={[{ id: 'prod', name: '生产环境' }, { id: 'test', name: '测试环境' }, { id: 'net', name: '网络设备' }, { id: 'default', name: '默认分组' }]}
+          groups={groups.length ? groups : [{ id: 'default', name: '默认分组', count: 0 }]}
           proxies={proxies}
           onSave={saveConnection}
           onClose={() => setEditingConnection(undefined)}
@@ -569,6 +717,36 @@ export default function App() {
           folders={COMMAND_FOLDERS.filter((f) => f.id !== 'all').map((f) => f.name)}
           onSave={saveCommand}
           onClose={() => setEditingCommand(undefined)}
+        />
+      ) : null}
+
+      {credential ? (
+        <CredentialDialog
+          connection={credential.connection}
+          onCancel={() => {
+            credential.resolve(null)
+            setCredential(null)
+          }}
+          onSubmit={(auth, keyPath) => {
+            if (keyPath && credential.connection.auth === 'key' && keyPath !== credential.connection.keyPath) {
+              const id = credential.connection.id
+              setConnections((prev) =>
+                prev.map((c) => (c.id === id ? { ...c, keyPath } : c)),
+              )
+            }
+            credential.resolve(auth)
+            setCredential(null)
+          }}
+        />
+      ) : null}
+
+      {bridgeOpen ? (
+        <BridgeDialog
+          state={bridge}
+          address={bridgeAddress()}
+          onClose={() => setBridgeOpen(false)}
+          onRetry={retryBridge}
+          onToast={showToast}
         />
       ) : null}
 
@@ -612,7 +790,7 @@ export default function App() {
                 ? `已按「空闲 ${idleLockMinutes} 分钟」设置自动锁定。`
                 : '已手动锁定工作区。'}
               <br />
-              网页演示版不保存系统锁屏密码，点击下方按钮继续。
+              锁屏只隐藏界面，不会断开正在运行的 SSH 会话。
             </p>
             <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 22 }}>
               <button type="button" className="btn btn-primary" onClick={() => setLocked(false)}>

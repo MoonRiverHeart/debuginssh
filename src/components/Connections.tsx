@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   Download,
@@ -40,6 +40,7 @@ export function Connections({
   onEdit,
   onDelete,
   onNew,
+  onImport,
   onToast,
 }: {
   connections: Connection[]
@@ -48,6 +49,7 @@ export function Connections({
   onEdit: (c: Connection) => void
   onDelete: (id: string) => void
   onNew: () => void
+  onImport: (connections: Connection[]) => void
   onToast: (text: string) => void
 }) {
   const [query, setQuery] = useState('')
@@ -55,6 +57,39 @@ export function Connections({
   const [type, setType] = useState<TypeFilter>('all')
   const [status, setStatus] = useState<StatusFilter>('all')
   const [confirm, setConfirm] = useState<Connection | null>(null)
+  const importRef = useRef<HTMLInputElement>(null)
+
+  function exportConnections() {
+    const blob = new Blob([JSON.stringify(connections, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `debuginssh-connections-${new Date().toISOString().slice(0, 10)}.json`
+    link.click()
+    URL.revokeObjectURL(url)
+    onToast(`已导出 ${connections.length} 个连接`)
+  }
+
+  function importConnections(file: File) {
+    const reader = new FileReader()
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result))
+        if (!Array.isArray(parsed)) throw new Error('文件不是连接列表')
+        const valid = parsed.filter(
+          (item): item is Connection =>
+            item && typeof item.id === 'string' && typeof item.host === 'string' && typeof item.username === 'string',
+        )
+        if (!valid.length) throw new Error('没有可导入的连接')
+        onImport(valid)
+      } catch (error) {
+        onToast(error instanceof Error ? error.message : '导入失败')
+      } finally {
+        if (importRef.current) importRef.current.value = ''
+      }
+    }
+    reader.readAsText(file)
+  }
 
   const groupFilters = useMemo(
     () =>
@@ -131,16 +166,26 @@ export function Connections({
             className="icon-btn conn-tool"
             title="导入连接"
             aria-label="导入连接"
-            onClick={() => onToast('导入连接：网页演示版使用内置示例数据')}
+            onClick={() => importRef.current?.click()}
           >
             <Download size={16} />
           </button>
+          <input
+            ref={importRef}
+            type="file"
+            accept="application/json,.json"
+            style={{ display: 'none' }}
+            onChange={(event) => {
+              const file = event.target.files?.[0]
+              if (file) importConnections(file)
+            }}
+          />
           <button
             type="button"
             className="icon-btn conn-tool"
             title="导出连接"
             aria-label="导出连接"
-            onClick={() => onToast(`已导出 ${connections.length} 个连接（演示）`)}
+            onClick={exportConnections}
           >
             <Upload size={16} />
           </button>

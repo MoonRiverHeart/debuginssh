@@ -107,14 +107,6 @@ export function Proxies({
               </button>
             ) : null}
           </label>
-          <button
-            type="button"
-            className="btn btn-primary conn-new"
-            onClick={() => onToast('新建代理或隧道（演示）')}
-          >
-            <Plus size={16} />
-            新建代理
-          </button>
         </div>
       </header>
 
@@ -216,23 +208,10 @@ export function Proxies({
                 </div>
 
                 <div className="conn-card-foot">
-                  <button
-                    type="button"
-                    className="conn-connect"
-                    onClick={() => onToast(`代理「${p.name}」连通性正常（演示）`)}
-                  >
-                    <Play size={13} fill="currentColor" />
-                    测试
-                  </button>
+                  <span className="conn-meta">
+                    <span>关联 {usage(p.id)} 个连接</span>
+                  </span>
                   <div className="conn-card-actions">
-                    <button
-                      type="button"
-                      title="编辑"
-                      aria-label={`编辑 ${p.name}`}
-                      onClick={() => onToast('代理配置编辑器（演示）')}
-                    >
-                      <Pencil size={14} />
-                    </button>
                     <button
                       type="button"
                       className="danger"
@@ -325,14 +304,6 @@ export function Keys({ keys, onToast }: { keys: SshKey[]; onToast: (t: string) =
               </button>
             ) : null}
           </label>
-          <button
-            type="button"
-            className="btn btn-primary conn-new"
-            onClick={() => onToast('生成新密钥：演示版不会写入本机密钥库')}
-          >
-            <Plus size={16} />
-            生成密钥
-          </button>
         </div>
       </header>
 
@@ -435,17 +406,6 @@ export function Keys({ keys, onToast }: { keys: SshKey[]; onToast: (t: string) =
                     <Copy size={13} />
                     复制指纹
                   </button>
-                  <div className="conn-card-actions">
-                    <button
-                      type="button"
-                      className="danger"
-                      title="删除"
-                      aria-label={`删除 ${k.name}`}
-                      onClick={() => onToast('密钥已从本机密钥库移除（演示）')}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
                 </div>
               </article>
             ))}
@@ -635,27 +595,7 @@ export function Sessions({ sessions, onToast }: { sessions: BackgroundSession[];
                   <span>{s.status === 'running' ? '运行中' : '空闲'}</span>
                 </div>
 
-                <div className="conn-card-foot">
-                  <button
-                    type="button"
-                    className="conn-connect"
-                    onClick={() => onToast('后台输出：最近 200 行已载入（演示）')}
-                  >
-                    <Play size={13} fill="currentColor" />
-                    查看输出
-                  </button>
-                  <div className="conn-card-actions">
-                    <button
-                      type="button"
-                      className="danger"
-                      title="停止"
-                      aria-label={`停止 ${s.name}`}
-                      onClick={() => onToast('后台会话已停止（演示）')}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                </div>
+
               </article>
             ))}
           </div>

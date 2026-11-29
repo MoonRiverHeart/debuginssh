@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
-  ArrowUpFromLine,
   Check,
   ChevronDown,
   Download,
@@ -13,15 +12,15 @@ import {
   Folder,
   FolderPlus,
   Link2,
-  Pause,
-  Play,
+  Loader2,
   RefreshCw,
   Search,
   Upload,
   X,
 } from 'lucide-react'
+import type { AuthInput, FileItem } from '../api'
+import { backend, canConnect, errorText } from '../api'
 import type { Connection, FileEntry, TransferTask } from '../types'
-import { LOCAL_FILES, REMOTE_FILES, TRANSFER_TASKS } from '../data'
 import { retainTransferHistory, TRANSFER_HISTORY_LIMIT } from '../mechanics'
 import { FilterMode } from './ui'
 
@@ -44,71 +43,67 @@ function matchName(name: string, query: string, mode: 'text' | 'glob' | 'regex')
   }
 }
 
-const TREE: Record<string, FileEntry[]> = {
-  '~/projects/app': LOCAL_FILES,
-  '~/projects/app/logs': [
-    { name: 'app-2026-11-29.log', kind: 'file', size: '18.4 MB', modified: '11-29 14:31', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'app-2026-11-28.log', kind: 'file', size: '44.1 MB', modified: '11-28 23:59', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'error.log', kind: 'file', size: '2.8 MB', modified: '11-29 14:30', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'access.log', kind: 'file', size: '126 MB', modified: '11-29 14:31', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'archive', kind: 'dir', size: '—', modified: '11-01 00:00', permission: 'drwxr-xr-x', owner: 'deploy' },
-  ],
-  '~/projects/app/config': [
-    { name: 'nginx', kind: 'dir', size: '—', modified: '11-27 11:04', permission: 'drwxr-xr-x', owner: 'deploy' },
-    { name: 'app.env', kind: 'file', size: '1.2 KB', modified: '11-29 08:15', permission: '-rw-------', owner: 'deploy' },
-    { name: 'logging.yaml', kind: 'file', size: '2.4 KB', modified: '11-25 19:48', permission: '-rw-r--r--', owner: 'deploy' },
-  ],
-  '~/projects/app/deploy': [
-    { name: 'release.sh', kind: 'file', size: '3.1 KB', modified: '11-27 11:02', permission: '-rwxr-xr-x', owner: 'deploy' },
-    { name: 'rollback.sh', kind: 'file', size: '1.8 KB', modified: '11-20 16:31', permission: '-rwxr-xr-x', owner: 'deploy' },
-    { name: 'healthcheck.sh', kind: 'file', size: '812 B', modified: '11-20 16:31', permission: '-rwxr-xr-x', owner: 'deploy' },
-  ],
-  '/var/www/app': REMOTE_FILES,
-  '/var/www/app/logs': [
-    { name: 'app.log', kind: 'file', size: '18.4 MB', modified: '11-29 14:31', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'error.log', kind: 'file', size: '2.8 MB', modified: '11-29 14:30', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'access.log', kind: 'file', size: '126 MB', modified: '11-29 14:31', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'worker.log', kind: 'file', size: '6.1 MB', modified: '11-29 14:29', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'archive', kind: 'dir', size: '—', modified: '11-01 00:00', permission: 'drwxr-xr-x', owner: 'deploy' },
-  ],
-  '/var/www/app/releases': [
-    { name: '20261129-1421', kind: 'dir', size: '—', modified: '11-29 14:21', permission: 'drwxr-xr-x', owner: 'deploy' },
-    { name: '20261128-0932', kind: 'dir', size: '—', modified: '11-28 09:32', permission: 'drwxr-xr-x', owner: 'deploy' },
-    { name: '20261127-2205', kind: 'dir', size: '—', modified: '11-27 22:05', permission: 'drwxr-xr-x', owner: 'deploy' },
-    { name: '20261120-1611', kind: 'dir', size: '—', modified: '11-20 16:11', permission: 'drwxr-xr-x', owner: 'deploy' },
-  ],
-  '/var/www/app/shared': [
-    { name: 'uploads', kind: 'dir', size: '—', modified: '11-29 12:08', permission: 'drwxr-xr-x', owner: 'deploy' },
-    { name: 'storage', kind: 'dir', size: '—', modified: '11-29 03:00', permission: 'drwxr-xr-x', owner: 'deploy' },
-    { name: 'config', kind: 'dir', size: '—', modified: '11-27 11:04', permission: 'drwxr-xr-x', owner: 'deploy' },
-  ],
-  '/var/www/app/public': [
-    { name: 'assets', kind: 'dir', size: '—', modified: '11-29 14:21', permission: 'drwxr-xr-x', owner: 'deploy' },
-    { name: 'index.html', kind: 'file', size: '1.1 KB', modified: '11-29 14:21', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'favicon.svg', kind: 'file', size: '2.4 KB', modified: '11-20 16:31', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'robots.txt', kind: 'file', size: '92 B', modified: '11-20 16:31', permission: '-rw-r--r--', owner: 'deploy' },
-  ],
+function formatSize(bytes: number, kind: FileEntry['kind']): string {
+  if (kind === 'dir') return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`
 }
 
-function filesFor(path: string) {
-  if (TREE[path]) return TREE[path]
-  return [
-    { name: '..', kind: 'dir' as const, size: '—', modified: '', permission: 'drwxr-xr-x', owner: '' },
-    { name: 'app.log', kind: 'file' as const, size: '18.4 MB', modified: '11-29 14:31', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'config.json', kind: 'file' as const, size: '4.2 KB', modified: '11-29 09:12', permission: '-rw-r--r--', owner: 'deploy' },
-    { name: 'backup.tar.gz', kind: 'file' as const, size: '86.2 MB', modified: '11-29 03:00', permission: '-rw-r--r--', owner: 'deploy' },
-  ]
+function formatTime(ms: number): string {
+  if (!ms) return '—'
+  const date = new Date(ms)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function toEntry(item: FileItem): FileEntry {
+  return {
+    name: item.name,
+    kind: item.kind,
+    size: formatSize(item.size, item.kind),
+    modified: formatTime(item.modified_ms),
+    permission: item.permission,
+    owner: item.owner,
+    path: item.path,
+  }
+}
+
+function joinPath(base: string, name: string): string {
+  const separator = base.includes('\\') && !base.includes('/') ? '\\' : '/'
+  return `${base.replace(/[\\/]+$/, '')}${separator}${name}`
+}
+
+function parentPath(path: string): string {
+  const separator = path.includes('\\') && !path.includes('/') ? '\\' : '/'
+  const trimmed = path.replace(/[\\/]+$/, '')
+  const index = trimmed.lastIndexOf(separator)
+  if (index <= 0) return separator
+  const parent = trimmed.slice(0, index)
+  return /^[A-Za-z]:$/.test(parent) ? `${parent}${separator}` : parent
+}
+
+function uniqueName(path: string, existing: FileEntry[]): string {
+  const separatorIndex = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  const dir = path.slice(0, separatorIndex + 1)
+  const file = path.slice(separatorIndex + 1)
+  const dot = file.lastIndexOf('.')
+  const stem = dot > 0 ? file.slice(0, dot) : file
+  const ext = dot > 0 ? file.slice(dot) : ''
+  let index = 1
+  let candidate = file
+  while (existing.some((entry) => entry.name === candidate)) {
+    candidate = `${stem}-${index}${ext}`
+    index += 1
+  }
+  return `${dir}${candidate}`
 }
 
 function fileIcon(kind: FileEntry['kind'], name: string) {
   if (kind === 'dir')
     return (
-      <Folder
-        size={15}
-        fill="rgba(22,135,232,.18)"
-        color="var(--accent-2)"
-        strokeWidth={1.7}
-      />
+      <Folder size={15} fill="rgba(22,135,232,.18)" color="var(--accent-2)" strokeWidth={1.7} />
     )
   if (kind === 'link') return <Link2 size={15} color="var(--info)" />
   if (/\.(tar\.gz|zip|gz|7z)$/i.test(name)) return <FileArchive size={15} color="var(--ftp)" />
@@ -119,15 +114,21 @@ function fileIcon(kind: FileEntry['kind'], name: string) {
 export function TransferView({
   connections,
   onToast,
+  requestAuth,
 }: {
   connections: Connection[]
   onToast: (text: string) => void
+  requestAuth: (connection: Connection) => Promise<AuthInput | null>
 }) {
-  const remoteConns = connections.filter((c) => c.type === 'SSH/SFTP')
-  const [leftSource, setLeftSource] = useState<PaneSource>('local')
-  const [rightSource, setRightSource] = useState<PaneSource>(remoteConns[0]?.id ?? 'local')
-  const [leftPath, setLeftPath] = useState('~/projects/app')
-  const [rightPath, setRightPath] = useState('/var/www/app')
+  const remoteConns = useMemo(
+    () => connections.filter((c) => c.type === 'SSH/SFTP'),
+    [connections],
+  )
+  const [leftPath, setLeftPath] = useState('~')
+  const [rightPath, setRightPath] = useState('~')
+  const [leftEntries, setLeftEntries] = useState<FileEntry[]>([])
+  const [rightEntries, setRightEntries] = useState<FileEntry[]>([])
+  const [rightSource, setRightSource] = useState<string>('local')
   const [localQuery, setLocalQuery] = useState('')
   const [remoteQuery, setRemoteQuery] = useState('')
   const [localMode, setLocalMode] = useState<'text' | 'glob' | 'regex'>('text')
@@ -135,74 +136,239 @@ export function TransferView({
   const [localSel, setLocalSel] = useState<Set<string>>(new Set())
   const [remoteSel, setRemoteSel] = useState<Set<string>>(new Set())
   const [focus, setFocus] = useState<'left' | 'right'>('left')
-  const [tasks, setTasks] = useState<TransferTask[]>(() => retainTransferHistory(TRANSFER_TASKS))
+  const [tasks, setTasks] = useState<TransferTask[]>([])
   const [conflict, setConflict] = useState('skip')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const sessions = useRef<Record<string, string>>({})
 
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      setTasks((prev) =>
-        prev.map((t) =>
-          t.status === 'running' && t.progress < 100
-            ? { ...t, progress: Math.min(100, t.progress + 1), speed: t.speed, status: t.progress + 1 >= 100 ? 'done' : 'running' }
-            : t,
-        ),
-      )
-    }, 1400)
-    return () => window.clearInterval(id)
-  }, [])
+  const connectedTo = rightSource === 'local' ? null : connections.find((c) => c.id === rightSource) ?? null
 
   const leftFiles = useMemo(
-    () => filesFor(leftPath).filter((f) => matchName(f.name, localQuery, localMode)),
-    [leftPath, localMode, localQuery],
+    () => leftEntries.filter((f) => matchName(f.name, localQuery, localMode)),
+    [leftEntries, localMode, localQuery],
   )
   const rightFiles = useMemo(
-    () => filesFor(rightPath).filter((f) => matchName(f.name, remoteQuery, remoteMode)),
-    [rightPath, remoteMode, remoteQuery],
+    () => rightEntries.filter((f) => matchName(f.name, remoteQuery, remoteMode)),
+    [rightEntries, remoteMode, remoteQuery],
   )
 
-  const leftLabel = leftSource === 'local' ? '本地' : connections.find((c) => c.id === leftSource)?.name ?? '本地'
-  const rightLabel = rightSource === 'local' ? '本地' : connections.find((c) => c.id === rightSource)?.name ?? '远端'
+  const loadLocal = useCallback(async (path: string) => {
+    if (!canConnect()) {
+      setError('网页版需要先启动本地连接服务：点顶部的「启动本地服务」。')
+      return
+    }
+    try {
+      const listing = await backend.listLocal(path)
+      setLeftPath(listing.path)
+      setLeftEntries(listing.entries.map(toEntry))
+      setError('')
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }, [])
 
-  function openDir(side: 'left' | 'right', entry: FileEntry) {
-    if (entry.kind !== 'dir') {
-      if (entry.kind === 'file') onToast(`双击文件可预览 · ${entry.name}`)
+  const ensureRemote = useCallback(
+    async (connection: Connection): Promise<string | null> => {
+      const existing = sessions.current[connection.id]
+      if (existing) return existing
+      const auth = await requestAuth(connection)
+      if (!auth) return null
+      const sessionId = `transfer-${connection.id}`
+      await backend.connect({
+        id: sessionId,
+        host: connection.host,
+        port: connection.port,
+        username: connection.username,
+        auth,
+      })
+      sessions.current[connection.id] = sessionId
+      return sessionId
+    },
+    [requestAuth],
+  )
+
+  const loadRemote = useCallback(
+    async (connection: Connection, path: string) => {
+      if (!canConnect()) {
+        setError('网页版需要先启动本地连接服务：点顶部的「启动本地服务」。')
+        return
+      }
+      try {
+        const sessionId = await ensureRemote(connection)
+        if (!sessionId) return
+        const listing = await backend.listRemote(sessionId, path)
+        setRightPath(listing.path)
+        setRightEntries(listing.entries.map(toEntry))
+        setError('')
+      } catch (err) {
+        delete sessions.current[connection.id]
+        setError(errorText(err))
+      }
+    },
+    [ensureRemote],
+  )
+
+  useEffect(() => {
+    void loadLocal(leftPath)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    if (!connectedTo) {
+      setRightEntries([])
       return
     }
-    if (entry.name === '..') {
-      const path = side === 'left' ? leftPath : rightPath
-      const next = path.split('/').slice(0, -1).join('/') || '/'
-      if (side === 'left') setLeftPath(next)
-      else setRightPath(next)
-      return
+    void loadRemote(connectedTo, rightPath)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rightSource])
+
+  useEffect(() => {
+    return () => {
+      Object.values(sessions.current).forEach((id) => {
+        backend.disconnect(id).catch(() => undefined)
+      })
+      sessions.current = {}
     }
-    const base = side === 'left' ? leftPath : rightPath
-    const next = `${base}/${entry.name}`.replace('//', '/')
-    if (side === 'left') setLeftPath(next)
-    else setRightPath(next)
+  }, [])
+
+  function changeRemote(id: string) {
+    setRightSource(id)
+    setRightPath('~')
+    setRemoteSel(new Set())
+    setRightEntries([])
   }
 
-  function copySelection() {
-    const fromLeft = focus === 'left'
-    const sel = fromLeft ? localSel : remoteSel
-    const names = (fromLeft ? leftFiles : rightFiles).filter((f) => sel.has(f.name))
-    if (names.length === 0) {
-      onToast('请先选择要复制的文件')
+  function openDir(side: 'left' | 'right', entry: FileEntry) {
+    if (entry.kind !== 'dir') return
+    const current = side === 'left' ? leftPath : rightPath
+    if (entry.name === '..') {
+      const next = parentPath(current)
+      if (side === 'left') {
+        setLeftPath(next)
+        void loadLocal(next)
+      } else if (connectedTo) {
+        setRightPath(next)
+        void loadRemote(connectedTo, next)
+      }
       return
     }
-    const dir = fromLeft ? 'upload' : 'download'
-    const task: TransferTask = {
-      id: `t-${Date.now()}`,
-      name: names.length === 1 ? names[0].name : `${names.length} 个文件`,
-      direction: dir,
-      size: names.length === 1 ? names[0].size : `${(names.length * 1.8).toFixed(1)} MB`,
-      progress: 4,
-      speed: '准备中',
-      status: 'running',
+    const next = entry.path || joinPath(current, entry.name)
+    if (side === 'left') {
+      setLeftPath(next)
+      void loadLocal(next)
+    } else if (connectedTo) {
+      setRightPath(next)
+      void loadRemote(connectedTo, next)
     }
-    setTasks((t) => retainTransferHistory([task, ...t]))
-    onToast(`${fromLeft ? '已加入上传队列' : '已加入下载队列'} · ${names.length} 个文件`)
-    if (fromLeft) setLocalSel(new Set())
-    else setRemoteSel(new Set())
+  }
+
+  async function makeFolder(side: 'left' | 'right') {
+    const name = window.prompt('新建文件夹名称')
+    if (!name?.trim()) return
+    try {
+      if (side === 'left') {
+        await backend.mkdirLocal(joinPath(leftPath, name.trim()))
+        await loadLocal(leftPath)
+      } else if (connectedTo) {
+        const sessionId = await ensureRemote(connectedTo)
+        if (!sessionId) return
+        await backend.mkdirRemote(sessionId, joinPath(rightPath, name.trim()))
+        await loadRemote(connectedTo, rightPath)
+      }
+      onToast('文件夹已创建')
+    } catch (err) {
+      onToast(errorText(err))
+    }
+  }
+
+  async function copySelection() {
+    if (busy) return
+    const fromLeft = focus === 'left'
+    const selected = fromLeft ? localSel : remoteSel
+    const sourceEntries = (fromLeft ? leftEntries : rightEntries).filter((f) => selected.has(f.name))
+    if (!selected.size) {
+      onToast('请先勾选要传输的文件或文件夹')
+      return
+    }
+    if (!canConnect()) {
+      onToast('网页版需要先启动本地连接服务，再传输文件。')
+      return
+    }
+    if (fromLeft && !connectedTo) {
+      onToast('请先在右侧选择一个 SSH 连接')
+      return
+    }
+    if (!fromLeft && !connectedTo) {
+      onToast('右侧尚未连接远端')
+      return
+    }
+    setBusy(true)
+    try {
+      let sessionId: string | null = null
+      if (connectedTo) sessionId = await ensureRemote(connectedTo)
+      if (!sessionId) return
+      for (const entry of sourceEntries) {
+        const targetDir = fromLeft ? rightPath : leftPath
+        const targetEntries = fromLeft ? rightEntries : leftEntries
+        if (targetEntries.some((item) => item.name === entry.name) && conflict === 'skip') {
+          onToast(`已跳过同名项：${entry.name}`)
+          continue
+        }
+        const targetPath =
+          conflict === 'rename'
+            ? uniqueName(joinPath(targetDir, entry.name), targetEntries)
+            : joinPath(targetDir, entry.name)
+        const task: TransferTask = {
+          id: `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: entry.name,
+          direction: fromLeft ? 'upload' : 'download',
+          size: entry.size,
+          progress: 5,
+          speed: '传输中',
+          status: 'running',
+        }
+        setTasks((current) => retainTransferHistory([task, ...current]))
+        try {
+          const bytes =
+            fromLeft && sessionId
+              ? await backend.upload(sessionId, entry.path ?? joinPath(leftPath, entry.name), targetPath)
+              : await backend.download(sessionId!, entry.path ?? joinPath(rightPath, entry.name), targetPath)
+          setTasks((current) =>
+            current.map((item) =>
+              item.id === task.id
+                ? {
+                    ...item,
+                    progress: 100,
+                    status: 'done',
+                    size: formatSize(bytes, 'file'),
+                    speed: '完成',
+                  }
+                : item,
+            ),
+          )
+        } catch (err) {
+          setTasks((current) =>
+            current.map((item) =>
+              item.id === task.id ? { ...item, status: 'paused', speed: errorText(err) } : item,
+            ),
+          )
+          onToast(errorText(err))
+        }
+      }
+      if (fromLeft) {
+        setLocalSel(new Set())
+        if (connectedTo) await loadRemote(connectedTo, rightPath)
+      } else {
+        setRemoteSel(new Set())
+        await loadLocal(leftPath)
+      }
+      onToast('传输完成')
+    } catch (err) {
+      onToast(errorText(err))
+    } finally {
+      setBusy(false)
+    }
   }
 
   return (
@@ -210,7 +376,7 @@ export function TransferView({
       <div className="transfer-head">
         <div className="transfer-title">
           <h2>文件传输</h2>
-          <p>服务器间复制通过本机中转。双击目录进入，勾选文件后点击复制；网页演示版不会写入真实文件。</p>
+          <p>在本机与远端之间传输。双击目录进入，勾选文件后点击复制；所有读写都直接发生在真实文件系统上。</p>
         </div>
         <div className="transfer-tools">
           <div style={{ position: 'relative' }}>
@@ -221,23 +387,31 @@ export function TransferView({
             </select>
             <ChevronDown size={13} style={selectChevron} />
           </div>
-          <button type="button" className="btn btn-primary" style={{ height: 38 }} onClick={copySelection}>
-            <ArrowRight size={15} />
-            复制
+          <button type="button" className="btn btn-primary" style={{ height: 38 }} onClick={() => void copySelection()} disabled={busy}>
+            {busy ? <Loader2 size={15} className="spin" /> : <ArrowRight size={15} />}
+            {busy ? '传输中' : '复制'}
           </button>
         </div>
       </div>
 
+      {error ? (
+        <div className="transfer-error" role="alert">
+          <span>{error}</span>
+          <button type="button" className="mini-btn" onClick={() => setError('')} aria-label="关闭提示">
+            <X size={13} />
+          </button>
+        </div>
+      ) : null}
+
       <div className="panes">
         <FilePane
           side="left"
-          label={leftLabel}
+          label="本地"
           path={leftPath}
-          onPath={setLeftPath}
-          source={leftSource}
-          onSource={setLeftSource}
+          onPath={(path) => { setLeftPath(path); void loadLocal(path) }}
+          source="local"
+          connections={[]}
           local
-          connections={connections}
           query={localQuery}
           onQuery={setLocalQuery}
           mode={localMode}
@@ -249,16 +423,17 @@ export function TransferView({
           focused={focus === 'left'}
           onOpen={(entry) => openDir('left', entry)}
           onToast={onToast}
-          onRefresh={() => onToast('目录已刷新')}
+          onRefresh={() => void loadLocal(leftPath)}
+          onNewFolder={() => void makeFolder('left')}
         />
         <FilePane
           side="right"
-          label={rightLabel}
+          label={connectedTo?.name ?? '远端'}
           path={rightPath}
-          onPath={setRightPath}
+          onPath={(path) => { setRightPath(path); if (connectedTo) void loadRemote(connectedTo, path) }}
           source={rightSource}
-          onSource={setRightSource}
-          connections={connections}
+          onSource={changeRemote}
+          connections={remoteConns}
           query={remoteQuery}
           onQuery={setRemoteQuery}
           mode={remoteMode}
@@ -270,7 +445,13 @@ export function TransferView({
           focused={focus === 'right'}
           onOpen={(entry) => openDir('right', entry)}
           onToast={onToast}
-          onRefresh={() => onToast('远端目录已刷新')}
+          onRefresh={() => { if (connectedTo) void loadRemote(connectedTo, rightPath) }}
+          onNewFolder={() => void makeFolder('right')}
+          emptyHint={
+            remoteConns.length === 0
+              ? '还没有 SSH 连接，请先在「连接管理」中创建'
+              : '选择上方的 SSH 连接后即可浏览远端目录'
+          }
         />
       </div>
 
@@ -298,19 +479,9 @@ export function TransferView({
                 {t.direction === 'upload' ? <Upload size={12} color="var(--accent-2)" /> : <Download size={12} color="var(--success)" />}
                 <span className="task-name">{t.name}</span>
                 <span style={{ color: t.status === 'done' ? 'var(--success)' : 'var(--text-3)', fontSize: 10 }}>
-                  {t.status === 'done' ? '完成' : t.status === 'paused' ? '已暂停' : `${t.progress}%`}
+                  {t.status === 'done' ? '完成' : t.status === 'paused' ? '失败' : `${t.progress}%`}
                 </span>
-                {t.status === 'running' ? (
-                  <button type="button" className="mini-btn" aria-label="暂停" onClick={() => setTasks((prev) => prev.map((x) => (x.id === t.id ? { ...x, status: 'paused' } : x)))}>
-                    <Pause size={11} />
-                  </button>
-                ) : t.status === 'paused' ? (
-                  <button type="button" className="mini-btn" aria-label="继续" onClick={() => setTasks((prev) => prev.map((x) => (x.id === t.id ? { ...x, status: 'running' } : x)))}>
-                    <Play size={11} />
-                  </button>
-                ) : (
-                  <Check size={11} color="var(--success)" />
-                )}
+                {t.status === 'done' ? <Check size={11} color="var(--success)" /> : null}
               </div>
               <div className={`progress ${t.status === 'done' ? 'done' : t.status === 'paused' ? 'paused' : ''}`}>
                 <i style={{ width: `${t.progress}%` }} />
@@ -324,10 +495,13 @@ export function TransferView({
               </div>
             </div>
           ))}
+          {tasks.length === 0 ? (
+            <div className="transfer-empty">勾选文件并点击「复制」，传输会立即开始并记录在这里。</div>
+          ) : null}
         </div>
       </div>
       <div className="transfer-hint">
-        选中文件后复制到另一侧，也可以拖拽；双击目录进入，路径栏可直接输入。 · 请选择不同的来源和目标
+        左侧始终是本机目录；右侧选择 SSH 连接后浏览远端。目录也可以递归上传或下载。
       </div>
     </div>
   )
@@ -354,13 +528,15 @@ function FilePane({
   onOpen,
   onToast,
   onRefresh,
+  onNewFolder,
+  emptyHint,
 }: {
   side: 'left' | 'right'
   label: string
   path: string
   onPath: (p: string) => void
   source: PaneSource
-  onSource: (s: PaneSource) => void
+  onSource?: (s: PaneSource) => void
   local?: boolean
   connections: Connection[]
   query: string
@@ -375,7 +551,15 @@ function FilePane({
   onOpen: (entry: FileEntry) => void
   onToast: (text: string) => void
   onRefresh: () => void
+  onNewFolder: () => void
+  emptyHint?: string
 }) {
+  const [draft, setDraft] = useState(path)
+  useEffect(() => setDraft(path), [path])
+  const showParent = path !== '/' && path !== '~'
+  const rows = showParent
+    ? [{ name: '..', kind: 'dir' as const, size: '—', modified: '', permission: '', owner: '' }, ...entries]
+    : entries
   return (
     <section
       className="pane"
@@ -384,31 +568,30 @@ function FilePane({
     >
       <div className="pane-head">
         <span style={{ color: 'var(--text-3)', display: 'grid', placeItems: 'center' }}>
-          {local ? <Folder size={16} /> : <Folder size={16} />}
+          <Folder size={16} />
         </span>
         <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
           <select
             className="select"
             value={source}
-            onChange={(e) => onSource(e.target.value)}
+            onChange={(e) => onSource?.(e.target.value)}
             aria-label={`${side === 'left' ? '左侧' : '右侧'}连接`}
             style={{ width: '100%' }}
+            disabled={local}
           >
             <option value="local">本地</option>
-            {connections
-              .filter((c) => c.type === 'SSH/SFTP')
-              .map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} · {c.host}
-                </option>
-              ))}
+            {connections.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name} · {c.host}
+              </option>
+            ))}
           </select>
           <ChevronDown size={13} style={selectChevron} />
         </div>
         <button type="button" className="icon-btn" title="刷新" aria-label="刷新" onClick={onRefresh}>
           <RefreshCw size={15} />
         </button>
-        <button type="button" className="icon-btn" title="新建文件夹" aria-label="新建文件夹" onClick={() => onToast('新建文件夹（演示）')}>
+        <button type="button" className="icon-btn" title="新建文件夹" aria-label="新建文件夹" onClick={onNewFolder}>
           <FolderPlus size={15} />
         </button>
         {local ? (
@@ -425,15 +608,21 @@ function FilePane({
       <div className="pane-path">
         <span className="path-label">路径</span>
         <input
-          value={path}
-          onChange={(e) => onPath(e.target.value)}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+            if (e.key === 'Enter') {
+              onPath(draft)
+              ;(e.target as HTMLInputElement).blur()
+            }
+          }}
+          onBlur={() => {
+            if (draft !== path) onPath(draft)
           }}
           aria-label="当前路径"
           spellCheck={false}
         />
-        <button type="button" className="mini-btn" aria-label="返回上一级" onClick={() => onPath(path.split('/').slice(0, -1).join('/') || '/')}>
+        <button type="button" className="mini-btn" aria-label="返回上一级" onClick={() => onPath(parentPath(path))}>
           <ArrowLeft size={12} />
         </button>
       </div>
@@ -482,13 +671,14 @@ function FilePane({
             </tr>
           </thead>
           <tbody>
-            {entries.map((f) => (
+            {rows.map((f) => (
               <tr
                 key={f.name}
                 className={selected.has(f.name) ? 'sel' : ''}
                 onDoubleClick={() => onOpen(f)}
                 onClick={() => {
                   onFocus()
+                  if (f.name === '..') return
                   const next = new Set(selected)
                   if (next.has(f.name)) next.delete(f.name)
                   else next.add(f.name)
@@ -526,8 +716,8 @@ function FilePane({
         </table>
         {entries.length === 0 ? (
           <div className="empty-state" style={{ minHeight: 160 }}>
-            <Search size={20} />
-            <div>没有匹配的文件</div>
+            <Folder size={20} />
+            <div>{emptyHint ?? '目录为空'}</div>
           </div>
         ) : null}
       </div>

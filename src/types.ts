@@ -31,7 +31,7 @@ export interface Connection {
   note: string
   remotePath: string
   auth: 'password' | 'key'
-  keyName?: string
+  keyPath?: string
   status: ConnectionStatus
   latency?: number
   lastUsed?: string
@@ -89,6 +89,8 @@ export interface FileEntry {
   modified: string
   permission: string
   owner: string
+  /** Absolute path reported by the backend. */
+  path?: string
 }
 
 export interface TransferTask {

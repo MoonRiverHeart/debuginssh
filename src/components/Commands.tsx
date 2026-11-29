@@ -1,8 +1,6 @@
 import { useMemo, useState } from 'react'
 import {
   Folder,
-  FolderPlus,
-  History,
   Pencil,
   Play,
   Plus,
@@ -96,24 +94,6 @@ export function Commands({
               </button>
             ) : null}
           </label>
-          <button
-            type="button"
-            className="icon-btn conn-tool"
-            title="新建分类"
-            aria-label="新建分类"
-            onClick={() => onToast('新建命令分类：演示版已内置 4 个分类')}
-          >
-            <FolderPlus size={16} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn conn-tool"
-            title="从历史生成"
-            aria-label="从历史生成"
-            onClick={() => onToast('已导入 0 条命令（演示）')}
-          >
-            <History size={16} />
-          </button>
           <button type="button" className="btn btn-primary conn-new" onClick={onNew}>
             <Plus size={16} />
             新建命令

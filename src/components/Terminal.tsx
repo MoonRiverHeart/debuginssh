@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
 import {
   ArrowDownToLine,
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Copy,
   CornerDownLeft,
   Filter,
@@ -19,12 +19,14 @@ import {
   X,
 } from 'lucide-react'
 import type { CommandTemplate, Connection, HistoryEntry, LogLevel, LogLine } from '../types'
-import { LOG_LINES, LOG_LEVEL_COLORS } from '../data'
+import { LOG_LEVEL_COLORS } from '../data'
 import { COMMAND_HISTORY_LIMIT, COMMAND_HISTORY_UI_LIMIT, LOG_LEVELS } from '../mechanics'
 import { CommandText, RichText } from '../format'
-import { Toast } from './ui'
+import { backend, errorText, type AuthInput, type ConnectInfo } from '../api'
+import { loadState, saveState } from '../storage'
 
 const ALL_LEVELS: LogLevel[] = [...LOG_LEVELS]
+const MAX_TERMINAL_LINES = 4000
 
 function countByLevel(lines: LogLine[]): Record<LogLevel, number> {
   const counts = { TRACE: 0, DEBUG: 0, INFO: 0, WARN: 0, ERROR: 0 } as Record<LogLevel, number>
@@ -32,9 +34,42 @@ function countByLevel(lines: LogLine[]): Record<LogLevel, number> {
   return counts
 }
 
+function clock(): string {
+  const now = new Date()
+  return (
+    now.toLocaleTimeString('zh-CN', { hour12: false }) +
+    '.' +
+    String(now.getMilliseconds()).padStart(3, '0')
+  )
+}
+
+function inferLevel(text: string, error: boolean): LogLevel {
+  if (error || /\b(error|failed|failure|exception|fatal|panic)\b/i.test(text)) return 'ERROR'
+  if (/\bwarn(ing)?\b/i.test(text)) return 'WARN'
+  return 'INFO'
+}
+
+function MarkMatch({ text, query }: { text: string; query: string }) {
+  const needle = query.trim()
+  if (!needle) return <>{text}</>
+  const index = text.toLowerCase().indexOf(needle.toLowerCase())
+  if (index < 0) return <>{text}</>
+  return (
+    <>
+      {text.slice(0, index)}
+      <mark>{text.slice(index, index + needle.length)}</mark>
+      {text.slice(index + needle.length)}
+    </>
+  )
+}
+
 export function TerminalView({
+  sessionId,
   connection,
+  local = false,
+  auth,
   status,
+  onStatus,
   history,
   templates,
   seedCommand,
@@ -44,8 +79,12 @@ export function TerminalView({
   onRecord,
   onToast,
 }: {
+  sessionId: string
   connection: Connection
+  local?: boolean
+  auth?: AuthInput
   status: 'connecting' | 'online' | 'closed'
+  onStatus: (status: 'connecting' | 'online' | 'closed') => void
   history: HistoryEntry[]
   templates: CommandTemplate[]
   seedCommand?: string
@@ -55,20 +94,23 @@ export function TerminalView({
   onRecord: (entry: HistoryEntry) => void
   onToast: (text: string) => void
 }) {
-  const [lines, setLines] = useState<LogLine[]>(LOG_LINES)
+  const [lines, setLines] = useState<LogLine[]>([])
+  const [info, setInfo] = useState<ConnectInfo | null>(null)
   const [query, setQuery] = useState('')
   const [mode, setMode] = useState<'text' | 'regex'>('text')
   const [levels, setLevels] = useState<Set<LogLevel>>(new Set(ALL_LEVELS))
   const [levelsOpen, setLevelsOpen] = useState(false)
-  // Panels stay out of the way until asked for: the log is the canvas.
   const [showHistory, setShowHistory] = useState(false)
+  const [historyPinned, setHistoryPinned] = useState(() => loadState('historyPinned', false))
+  const [suggestIndex, setSuggestIndex] = useState(0)
+  const [suggestDismissed, setSuggestDismissed] = useState(false)
   const [showTemplates, setShowTemplates] = useState(false)
   const [input, setInput] = useState('')
-  const [expanded, setExpanded] = useState<Set<string>>(
-    new Set(LOG_LINES.filter((l) => l.level === 'ERROR').map((l) => l.id)),
-  )
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [historyQuery, setHistoryQuery] = useState('')
   const [paused, setPaused] = useState(false)
+  const [running, setRunning] = useState(false)
+  const [booted, setBooted] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -77,9 +119,14 @@ export function TerminalView({
   const templateButtonRef = useRef<HTMLButtonElement>(null)
   const templatePopRef = useRef<HTMLDivElement>(null)
   const stickToBottom = useRef(true)
+  const lineId = useRef(0)
 
   const allOn = levels.size === ALL_LEVELS.length
   const levelCounts = useMemo(() => countByLevel(lines), [lines])
+
+  useEffect(() => {
+    saveState('historyPinned', historyPinned)
+  }, [historyPinned])
 
   const regexError = useMemo(() => {
     if (mode !== 'regex' || !query) return ''
@@ -111,11 +158,92 @@ export function TerminalView({
     })
   }, [lines, levels, mode, query, regexError])
 
+  function appendSystem(text: string, level: LogLevel = 'INFO') {
+    lineId.current += 1
+    const line: LogLine = {
+      id: `sys-${Date.now()}-${lineId.current}`,
+      time: clock(),
+      level,
+      source: local ? 'local' : 'ssh',
+      message: text,
+      raw: text,
+    }
+    setLines((prev) => [...prev, line].slice(-MAX_TERMINAL_LINES))
+  }
+
+  function appendOutput(text: string, stderr: boolean) {
+    const parts = text.replace(/\r\n?/g, '\n').split('\n')
+    if (parts.length && parts[parts.length - 1] === '') parts.pop()
+    if (!parts.length) return
+    const stamp = clock()
+    const additions: LogLine[] = parts.map((part) => {
+      lineId.current += 1
+      const level = inferLevel(part, stderr)
+      return {
+        id: `out-${Date.now()}-${lineId.current}`,
+        time: stamp,
+        level,
+        source: stderr ? 'stderr' : 'shell',
+        message: part || ' ',
+        raw: part,
+      }
+    })
+    setLines((prev) => [...prev, ...additions].slice(-MAX_TERMINAL_LINES))
+  }
+
   useEffect(() => {
-    if (stickToBottom.current) {
+    let cancelled = false
+    async function start() {
+      onStatus('connecting')
+      try {
+        if (local) {
+          const home = await backend.home()
+          if (cancelled) return
+          setInfo({ fingerprint: '本机进程', banner: '本地 Shell', latency_ms: 0, home })
+          setBooted(true)
+          onStatus('online')
+          appendSystem(`本地 Shell 已就绪 · 命令由本机 ${navigator.platform || '系统'} 执行`)
+          return
+        }
+        if (!auth) {
+          throw new Error('缺少登录凭据，请关闭标签页后重新连接。')
+        }
+        const result = await backend.connect({
+          id: sessionId,
+          host: connection.host,
+          port: connection.port,
+          username: connection.username,
+          auth,
+        })
+        if (cancelled) return
+        setInfo(result)
+        setBooted(true)
+        onStatus('online')
+        appendSystem(
+          `已连接到 ${connection.host}:${connection.port} · ${result.banner || 'SSH'} · ${result.latency_ms}ms`,
+        )
+        appendSystem(`主机密钥指纹 ${result.fingerprint}
+输入命令并按回车执行。`)
+      } catch (error) {
+        if (cancelled) return
+        onStatus('closed')
+        appendSystem(errorText(error), 'ERROR')
+      }
+    }
+    void start()
+    return () => {
+      cancelled = true
+      if (!local) backend.disconnect(sessionId).catch(() => undefined)
+    }
+    // The tab owns this session for its whole lifetime.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId])
+
+  useEffect(() => {
+    if (stickToBottom.current && !paused) {
       bottomRef.current?.scrollIntoView({ block: 'end' })
     }
-  }, [filtered.length, status])
+  }, [filtered.length, status, paused])
 
   useEffect(() => {
     inputRef.current?.focus()
@@ -134,7 +262,6 @@ export function TerminalView({
     onHistorySeedUsed?.()
   }, [historySeed, onHistorySeedUsed])
 
-  // Close the floating layer panels on Escape or a click outside.
   useEffect(() => {
     if (!levelsOpen && !showTemplates) return
     function onDown(event: PointerEvent) {
@@ -172,115 +299,67 @@ export function TerminalView({
     setLevels((prev) => (prev.size === ALL_LEVELS.length ? new Set<LogLevel>() : new Set(ALL_LEVELS)))
   }
 
-  function submit() {
-    const command = input.trim()
-    if (!command) return
+  async function runCommand(raw: string) {
+    const command = raw.trim()
+    if (!command || running) return
+    if (!booted) {
+      onToast('连接尚未就绪')
+      return
+    }
     const now = new Date()
     const time = now.toLocaleTimeString('zh-CN', { hour12: false })
-    onRecord({
-      id: `h-${Date.now()}`,
-      command,
-      time,
-      date: '今天',
-      host: connection.host,
-      exitCode: 0,
-      duration: '0.06s',
-    })
     setInput('')
     setShowTemplates(false)
-    const stamp =
-      now.toLocaleTimeString('zh-CN', { hour12: false }) +
-      '.' +
-      String(now.getMilliseconds()).padStart(3, '0')
-    const additions: LogLine[] = [
-      {
-        id: `cmd-${Date.now()}-0`,
-        time: stamp,
-        level: 'INFO',
-        source: 'shell',
-        message: `${connection.username}@${connection.host}:~$ ${command}`,
-        raw: `${connection.username}@${connection.host.split('.')[0]}:~$ ${command}`,
-      },
-    ]
-    if (command.includes('docker compose ps')) {
-      additions.push(
+    setRunning(true)
+    const prompt = `${connection.username}@${connection.host}:~$ ${command}`
+    lineId.current += 1
+    setLines((prev) =>
+      [
+        ...prev,
         {
-          id: `cmd-${Date.now()}-1`,
-          time: stamp,
+          id: `cmd-${Date.now()}-${lineId.current}`,
+          time: clock(),
           level: 'INFO',
-          source: 'docker',
-          message: 'NAME                STATUS                   PORTS',
-          raw: 'NAME STATUS PORTS',
-        },
-        {
-          id: `cmd-${Date.now()}-2`,
-          time: stamp,
-          level: 'INFO',
-          source: 'docker',
-          message: 'app-api-1           Up 18 days (healthy)     127.0.0.1:3000->3000/tcp',
-          raw: 'app-api-1 Up 18 days',
-        },
-        {
-          id: `cmd-${Date.now()}-3`,
-          time: stamp,
-          level: 'INFO',
-          source: 'docker',
-          message: 'app-web-1           Up 18 days (healthy)     0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp',
-          raw: 'app-web-1 Up 18 days',
-        },
-      )
-    } else if (command.startsWith('df -h')) {
-      additions.push({
-        id: `cmd-${Date.now()}-4`,
-        time: stamp,
-        level: 'INFO',
-        source: 'shell',
-        message:
-          'Filesystem      Size  Used Avail Use% Mounted on\n/dev/vda1        50G   31G   19G  62% /\n/dev/vdb1       200G  156G   44G  78% /var/log',
-        raw: 'Filesystem Size Used Avail Use% Mounted on',
+          source: local ? 'local' : 'shell',
+          message: prompt,
+          raw: prompt,
+        } as LogLine,
+      ].slice(-MAX_TERMINAL_LINES),
+    )
+    try {
+      const result = local
+        ? await backend.localExec(command)
+        : await backend.exec(sessionId, command)
+      appendOutput(result.stdout, false)
+      appendOutput(result.stderr, true)
+      onRecord({
+        id: `h-${Date.now()}`,
+        command,
+        time,
+        date: '今天',
+        host: local ? 'localhost' : connection.host,
+        exitCode: result.exit_code,
+        duration: `${(result.duration_ms / 1000).toFixed(2)}s`,
       })
-    } else if (command.includes('systemctl status')) {
-      additions.push({
-        id: `cmd-${Date.now()}-5`,
-        time: stamp,
-        level: 'INFO',
-        source: 'systemd',
-        message:
-          '● api.service - DebugInSSH API server\n     Loaded: loaded (/etc/systemd/system/api.service; enabled)\n     Active: active (running) since Fri 2026-11-28 03:12:41 CST; 1 day 11h ago',
-        raw: 'api.service active running',
+    } catch (error) {
+      const message = errorText(error)
+      appendOutput(message, true)
+      onRecord({
+        id: `h-${Date.now()}`,
+        command,
+        time,
+        date: '今天',
+        host: local ? 'localhost' : connection.host,
+        exitCode: -1,
+        duration: '—',
       })
-    } else if (command.startsWith('tail')) {
-      additions.push(
-        {
-          id: `cmd-${Date.now()}-6`,
-          time: stamp,
-          level: 'INFO',
-          source: 'nginx',
-          message: '10.20.0.77 - - "GET /api/v1/orders HTTP/2.0" 200 198 "-" "Mozilla/5.0"',
-          raw: 'GET /api/v1/orders 200',
-        },
-        {
-          id: `cmd-${Date.now()}-7`,
-          time: stamp,
-          level: 'WARN',
-          source: 'nginx',
-          message:
-            'upstream response time 2.4s exceeds warn threshold 2.0s — uri=/api/v1/reports/daily',
-          raw: 'upstream response time 2.4s',
-        },
-      )
-    } else {
-      additions.push({
-        id: `cmd-${Date.now()}-8`,
-        time: stamp,
-        level: 'DEBUG',
-        source: 'shell',
-        message: `[演示] 命令已记录：${command}\n提示：网页演示版不会建立真实 SSH 连接，命令仅用于展示交互。`,
-        raw: `[demo] ${command}`,
-      })
+    } finally {
+      setRunning(false)
     }
-    stickToBottom.current = true
-    setLines((l) => [...l, ...additions])
+  }
+
+  function submit() {
+    void runCommand(input)
   }
 
   function exportLogs() {
@@ -293,6 +372,71 @@ export function TerminalView({
     a.click()
     URL.revokeObjectURL(url)
     onToast(`已导出 ${filtered.length} 行日志`)
+  }
+
+  type Suggestion = {
+    id: string
+    command: string
+    kind: 'history' | 'template'
+    meta: string
+  }
+
+  const suggestions = useMemo<Suggestion[]>(() => {
+    const query = input.trim().toLowerCase()
+    if (!query) return []
+    const rank = (command: string) => {
+      const value = command.toLowerCase()
+      if (value.startsWith(query)) return 0
+      if (value.includes(` ${query}`) || value.includes(`/${query}`) || value.includes(`-${query}`)) return 1
+      return 2
+    }
+    const seen = new Set<string>()
+    const historyMatches = history
+      .filter((entry) => entry.command.toLowerCase().includes(query))
+      .map((entry, index) => ({ entry, index, score: rank(entry.command) }))
+      .sort((a, b) => a.score - b.score || a.index - b.index)
+      .filter(({ entry }) => {
+        const key = entry.command.trim().toLowerCase()
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+      .map(({ entry }) => ({
+        id: entry.id,
+        command: entry.command,
+        kind: 'history' as const,
+        meta: `${entry.host} · exit ${entry.exitCode} · ${entry.time}`,
+      }))
+    const templateMatches = templates
+      .filter((template) => template.command.toLowerCase().includes(query))
+      .filter((template) => {
+        const key = template.command.trim().toLowerCase()
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+      .map((template) => ({
+        id: template.id,
+        command: template.command,
+        kind: 'template' as const,
+        meta: `快捷命令 · ${template.name}`,
+      }))
+    return [...historyMatches.slice(0, 6), ...templateMatches.slice(0, 2)].slice(0, 8)
+  }, [history, input, templates])
+
+  useEffect(() => {
+    setSuggestIndex(-1)
+    setSuggestDismissed(false)
+  }, [input])
+
+  const suggestOpen =
+    Boolean(input.trim()) && !suggestDismissed && suggestions.length > 0 && booted && !running
+  const suggestActive = suggestIndex >= 0 && suggestIndex < suggestions.length
+
+  function fillSuggestion(suggestion: Suggestion) {
+    setInput(suggestion.command)
+    setSuggestDismissed(true)
+    inputRef.current?.focus()
   }
 
   // 0x19ede90 persists up to 500 entries; the original dock renders the newest 40.
@@ -311,13 +455,129 @@ export function TerminalView({
         <div className="terminal-empty">
           <div className="term-spinner" />
           <div>
-            正在建立安全连接 · {connection.username}@{connection.host}:{connection.port}
+            {local
+              ? '正在启动本地 Shell…'
+              : `正在建立安全连接 · ${connection.username}@${connection.host}:${connection.port}`}
           </div>
-          <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>协商加密算法与主机密钥…</div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+            {local ? '准备本机命令执行环境' : '协商加密算法与主机密钥…'}
+          </div>
         </div>
       </div>
     )
   }
+
+  const historyPanel = showHistory ? (
+    <aside
+      className={`history-panel ${historyPinned ? 'pinned' : 'floating'}`}
+      role="dialog"
+      aria-label="命令历史"
+    >
+      <div className="history-head">
+        <History size={15} />
+        命令历史
+        {historyPinned ? <span className="history-pin-chip">已固定</span> : null}
+        <span className="history-head-count">
+          最近 {Math.min(history.length, COMMAND_HISTORY_UI_LIMIT)} / {history.length} 条
+        </span>
+        <button
+          type="button"
+          className={`mini-btn history-pin ${historyPinned ? 'on' : ''}`}
+          aria-label={historyPinned ? '取消固定在左侧' : '固定在左侧'}
+          aria-pressed={historyPinned}
+          title={historyPinned ? '取消固定在左侧' : '固定在左侧'}
+          onClick={() => setHistoryPinned((value) => !value)}
+        >
+          <Pin size={13} />
+        </button>
+        <button
+          type="button"
+          className="mini-btn"
+          aria-label="关闭命令历史"
+          onClick={() => setShowHistory(false)}
+        >
+          <X size={13} />
+        </button>
+      </div>
+      <div className="history-search">
+        <Search size={13} />
+        <input
+          value={historyQuery}
+          onChange={(e) => setHistoryQuery(e.target.value)}
+          placeholder="搜索命令或主机…"
+          aria-label="搜索命令历史"
+        />
+      </div>
+      <div className="history-list">
+        {dates.map((date) => (
+          <div key={date}>
+            <div className="history-date">{date}</div>
+            {visibleHistory
+              .filter((h) => h.date === date)
+              .map((h) => (
+                <div
+                  key={h.id}
+                  className="history-item"
+                  onClick={() => {
+                    setInput(h.command)
+                    setSuggestDismissed(true)
+                    inputRef.current?.focus()
+                  }}
+                  title="点击填入命令栏"
+                >
+                  <div className="history-cmd">
+                    <CommandText text={h.command} />
+                  </div>
+                  <div className="history-meta">
+                    <span>{h.time}</span>
+                    <span>·</span>
+                    <span>{h.host}</span>
+                    <span className={`exit-badge ${h.exitCode === 0 ? '' : 'fail'}`}>exit {h.exitCode}</span>
+                    <span style={{ marginLeft: 'auto' }}>{h.duration}</span>
+                    {h.pinned ? <Pin size={11} className="pin-dot" /> : null}
+                  </div>
+                  <div className="history-actions">
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      aria-label="复制命令"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        navigator.clipboard?.writeText(h.command).catch(() => undefined)
+                        onToast('命令已复制')
+                      }}
+                    >
+                      <Copy size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      aria-label="重新执行"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setInput(h.command)
+                        setSuggestDismissed(true)
+                        inputRef.current?.focus()
+                      }}
+                    >
+                      <CornerDownLeft size={12} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+          </div>
+        ))}
+        {visibleHistory.length === 0 ? (
+          <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-3)', fontSize: 11.5 }}>
+            没有匹配的命令
+          </div>
+        ) : null}
+      </div>
+      <div className="history-foot">
+        空白命令不保存 · 最多 {COMMAND_HISTORY_LIMIT} 条 · 同一命令只留最新
+      </div>
+    </aside>
+  ) : null
 
   return (
     <div className="terminal-view">
@@ -327,7 +587,7 @@ export function TerminalView({
             <span className={`status-dot ${status === 'closed' ? 'offline' : 'online'}`} />
             {connection.name}
             <span className="term-chip" style={{ height: 20, fontSize: 10 }}>
-              演示会话
+              {local ? '本机' : 'SSH'}
             </span>
           </div>
           <div className="term-host">
@@ -338,7 +598,7 @@ export function TerminalView({
         <span className="term-chip term-chip-quiet">UTF-8</span>
         <span className="term-chip term-chip-quiet">xterm-256color</span>
         <span className="term-chip" style={{ color: 'var(--success)' }}>
-          {connection.latency ?? 18} ms
+          {info ? `${info.latency_ms} ms` : '—'}
         </span>
         <button
           type="button"
@@ -362,11 +622,11 @@ export function TerminalView({
         <button
           type="button"
           className={`icon-btn ${paused ? 'on' : ''}`}
-          title={paused ? '继续接收输出' : '暂停接收输出'}
-          aria-label={paused ? '继续接收输出' : '暂停接收输出'}
+          title={paused ? '恢复自动滚动' : '暂停自动滚动'}
+          aria-label={paused ? '恢复自动滚动' : '暂停自动滚动'}
           onClick={() => {
             setPaused(!paused)
-            onToast(paused ? '已恢复接收终端输出' : '已暂停接收终端输出')
+            onToast(paused ? '已恢复自动滚动' : '已暂停自动滚动，输出仍会继续接收')
           }}
         >
           {paused ? <Play size={16} /> : <Pause size={16} />}
@@ -491,7 +751,8 @@ export function TerminalView({
 
       </div>
 
-      <div className="terminal-main">
+      <div className={`terminal-main ${showHistory && historyPinned ? 'with-pinned' : ''}`}>
+        {showHistory && historyPinned ? historyPanel : null}
         <div
           className="log-scroll"
           ref={scrollRef}
@@ -500,16 +761,6 @@ export function TerminalView({
             stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60
           }}
         >
-          <div className="term-boot">
-            <div>
-              <span style={{ color: 'var(--success)' }}>✓</span> 已连接到 {connection.host}:{connection.port} · OpenSSH_9.6p1 ·{' '}
-              {connection.latency ?? 18}ms
-            </div>
-            <div style={{ color: 'var(--text-3)' }}>Last login: Sat Nov 29 14:30:12 2026 from 10.20.0.77</div>
-            <div style={{ color: 'var(--text-3)' }}>
-              {connection.username}@{connection.host}:~$ tail -n 200 -f /var/log/app/app.log
-            </div>
-          </div>
 
           {filtered.map((line) => {
             const isOpen = expanded.has(line.id)
@@ -597,7 +848,7 @@ export function TerminalView({
           <div ref={bottomRef} />
         </div>
 
-        {showHistory ? (
+        {showHistory && !historyPinned ? (
           <>
             <button
               type="button"
@@ -605,98 +856,7 @@ export function TerminalView({
               aria-label="关闭命令历史"
               onClick={() => setShowHistory(false)}
             />
-            <aside className="history-panel floating" role="dialog" aria-label="命令历史">
-              <div className="history-head">
-                <History size={15} />
-                命令历史
-                <span style={{ marginLeft: 'auto', color: 'var(--text-3)', fontWeight: 400, fontSize: 11 }}>
-                  最近 {Math.min(history.length, COMMAND_HISTORY_UI_LIMIT)} / {history.length} 条
-                </span>
-                <button
-                  type="button"
-                  className="mini-btn"
-                  aria-label="关闭命令历史"
-                  onClick={() => setShowHistory(false)}
-                >
-                  <X size={13} />
-                </button>
-              </div>
-              <div className="history-search">
-                <Search size={13} />
-                <input
-                  value={historyQuery}
-                  onChange={(e) => setHistoryQuery(e.target.value)}
-                  placeholder="搜索命令或主机…"
-                  aria-label="搜索命令历史"
-                />
-              </div>
-              <div className="history-list">
-                {dates.map((date) => (
-                  <div key={date}>
-                    <div className="history-date">{date}</div>
-                    {visibleHistory
-                      .filter((h) => h.date === date)
-                      .map((h) => (
-                        <div
-                          key={h.id}
-                          className="history-item"
-                          onClick={() => {
-                            setInput(h.command)
-                            inputRef.current?.focus()
-                          }}
-                          title="点击填入命令栏"
-                        >
-                          <div className="history-cmd">
-                            <CommandText text={h.command} />
-                          </div>
-                          <div className="history-meta">
-                            <span>{h.time}</span>
-                            <span>·</span>
-                            <span>{h.host}</span>
-                            <span className={`exit-badge ${h.exitCode === 0 ? '' : 'fail'}`}>exit {h.exitCode}</span>
-                            <span style={{ marginLeft: 'auto' }}>{h.duration}</span>
-                            {h.pinned ? <Pin size={11} className="pin-dot" /> : null}
-                          </div>
-                          <div className="history-actions">
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              aria-label="复制命令"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                navigator.clipboard?.writeText(h.command).catch(() => undefined)
-                                onToast('命令已复制')
-                              }}
-                            >
-                              <Copy size={12} />
-                            </button>
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              aria-label="重新执行"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setInput(h.command)
-                                inputRef.current?.focus()
-                              }}
-                            >
-                              <CornerDownLeft size={12} />
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                  </div>
-                ))}
-                {visibleHistory.length === 0 ? (
-                  <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-3)', fontSize: 11.5 }}>
-                    没有匹配的命令
-                  </div>
-                ) : null}
-              </div>
-              <div className="history-foot">
-                空白命令不保存 · 最多 {COMMAND_HISTORY_LIMIT} 条 · 同一命令只留最新
-              </div>
-            </aside>
+            {historyPanel}
           </>
         ) : null}
       </div>
@@ -711,8 +871,46 @@ export function TerminalView({
           <input
             ref={inputRef}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              setInput(e.target.value)
+              setSuggestDismissed(false)
+            }}
             onKeyDown={(e) => {
+              if (suggestOpen) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault()
+                  setSuggestIndex((index) => (index < 0 ? 0 : (index + 1) % suggestions.length))
+                  return
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  setSuggestIndex((index) =>
+                    index < 0 ? suggestions.length - 1 : (index - 1 + suggestions.length) % suggestions.length,
+                  )
+                  return
+                }
+                if (e.key === 'Tab') {
+                  e.preventDefault()
+                  fillSuggestion(suggestions[suggestActive ? suggestIndex : 0])
+                  return
+                }
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  if (suggestActive) {
+                    const picked = suggestions[suggestIndex]
+                    setSuggestDismissed(true)
+                    void runCommand(picked.command)
+                  } else {
+                    submit()
+                  }
+                  return
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setSuggestDismissed(true)
+                  return
+                }
+              }
               if (e.key === 'Enter') submit()
               if (e.key === 'ArrowUp' && !input) {
                 e.preventDefault()
@@ -720,11 +918,21 @@ export function TerminalView({
                 if (last) setInput(last.command)
               }
             }}
-            placeholder="输入命令并回车，会自动记录到命令历史…"
+            aria-autocomplete="list"
+            aria-expanded={suggestOpen}
+            aria-controls={suggestOpen ? 'cmd-suggestions' : undefined}
+            placeholder={
+              running
+                ? '命令执行中，请稍候…'
+                : booted
+                  ? '输入命令并回车，会自动记录到命令历史…'
+                  : '连接尚未就绪…'
+            }
             aria-label="命令输入"
             spellCheck={false}
+            disabled={!booted || running}
           />
-          <span className="hint">↑ 上一条</span>
+          <span className="hint">{running ? '执行中…' : '↑ 上一条'}</span>
         </div>
         <button
           ref={templateButtonRef}
@@ -737,10 +945,58 @@ export function TerminalView({
         >
           <Sparkles size={17} />
         </button>
-        <button type="button" className="btn btn-primary" style={{ height: 38 }} onClick={submit}>
+        <button
+          type="button"
+          className="btn btn-primary"
+          style={{ height: 38 }}
+          onClick={() => void submit()}
+          disabled={!booted || running || !input.trim()}
+        >
           <Send size={14} />
-          发送
+          {running ? '执行中' : '发送'}
         </button>
+
+        {suggestOpen ? (
+          <div className="cmd-suggest" id="cmd-suggestions" role="listbox" aria-label="匹配的历史命令">
+            <div className="cmd-suggest-head">
+              <Search size={13} />
+              <b>匹配的历史命令</b>
+              <span className="cmd-suggest-count">{suggestions.length} 条</span>
+              <small>输入任意片段即可匹配</small>
+            </div>
+            <div className="cmd-suggest-list">
+              {suggestions.map((suggestion, index) => (
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={index === suggestIndex}
+                  key={`${suggestion.kind}-${suggestion.id}-${index}`}
+                  className={`cmd-suggest-item ${index === suggestIndex ? 'on' : ''} ${suggestion.kind}`}
+                  onMouseMove={() => setSuggestIndex(index)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => fillSuggestion(suggestion)}
+                >
+                  <span className="cmd-suggest-icon">
+                    {suggestion.kind === 'history' ? <History size={14} /> : <Sparkles size={14} />}
+                  </span>
+                  <span className="cmd-suggest-main">
+                    <code>
+                      <MarkMatch text={suggestion.command} query={input.trim()} />
+                    </code>
+                    <small>{suggestion.meta}</small>
+                  </span>
+                  <span className="cmd-suggest-kind">{suggestion.kind === 'history' ? '历史' : '快捷'}</span>
+                </button>
+              ))}
+            </div>
+            <div className="cmd-suggest-foot">
+              <span><ChevronUp size={11} /><ChevronDown size={11} /> 选择</span>
+              <span><CornerDownLeft size={11} /> 执行</span>
+              <span>Tab 填入</span>
+              <span className="cmd-suggest-foot-right">Esc 关闭</span>
+            </div>
+          </div>
+        ) : null}
 
         {showTemplates ? (
           <div className="template-pop" role="menu" ref={templatePopRef}>

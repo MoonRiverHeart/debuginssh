@@ -15,6 +15,7 @@ import {
   Minus,
   MonitorDown,
   Moon,
+  PlugZap,
   Plus,
   RefreshCw,
   RotateCw,
@@ -29,6 +30,7 @@ import {
   X,
 } from 'lucide-react'
 import type { PageId } from '../types'
+import type { BridgeState } from './BridgeDialog'
 import { MenuCheck } from './ui'
 
 type OpenKey = 'file' | 'view' | 'window' | 'help' | 'tools' | 'sheet' | null
@@ -47,6 +49,8 @@ export interface TopBarProps {
   onNavigate: (p: PageId) => void
   onOpenTransfer: () => void
   onNewConnection: () => void
+  onOpenBridge: () => void
+  bridge: BridgeState | null
   onToggleTheme: () => void
   onAddTab: () => void
   onCloseTab: () => void
@@ -54,6 +58,8 @@ export interface TopBarProps {
   onMaximize: () => void
   onClose: () => void
   onInstall: () => void
+  onImportConnections: () => void
+  onExportConnections: () => void
   onToast: (text: string) => void
 }
 
@@ -203,8 +209,8 @@ export function TopBar(props: TopBarProps) {
             {item('打开文件传输', <FolderSync size={14} />, props.onOpenTransfer, 'Ctrl ⇧ F')}
             {item('新建快捷命令', <Terminal size={14} />, () => props.onNavigate('commands'), 'Ctrl K')}
             <div className="menu-sep" />
-            {item('导入连接…', <Download size={14} />, () => props.onToast('导入连接：网页演示版使用内置示例数据'))}
-            {item('导出连接…', <Upload size={14} />, () => props.onToast('已导出 8 个连接（演示）'))}
+            {item('导入连接…', <Download size={14} />, props.onImportConnections)}
+            {item('导出连接…', <Upload size={14} />, props.onExportConnections)}
             <div className="menu-sep" />
             {item('安装到桌面', <MonitorDown size={14} />, props.onInstall)}
             {item('设置', <Settings size={14} />, () => props.onNavigate('settings'), 'Ctrl ,')}
@@ -291,6 +297,25 @@ export function TopBar(props: TopBarProps) {
 
       <div className="titlebar-drag" />
 
+      {props.bridge ? (
+        <button
+          type="button"
+          className={`bridge-pill ${props.bridge}`}
+          onClick={props.onOpenBridge}
+          title="网页版通过本机的小程序连接真实服务器"
+        >
+          <span className="bridge-pill-dot" />
+          <PlugZap size={13} />
+          <span className="bridge-pill-label">
+            {props.bridge === 'online'
+              ? '本地服务已连接'
+              : props.bridge === 'checking'
+                ? '检测本地服务'
+                : '启动本地服务'}
+          </span>
+        </button>
+      ) : null}
+
       <div className="window-controls">
         <button type="button" className="win-btn" aria-label="最小化" title="最小化" onClick={props.onMinimize}>
           <Minus size={15} strokeWidth={1.7} />
@@ -359,6 +384,11 @@ export function TopBar(props: TopBarProps) {
               ))}
             </div>
             <div className="sheet-foot">
+              {props.bridge ? (
+                <button type="button" className="side-link" onClick={() => { close(); props.onOpenBridge() }}>
+                  <PlugZap size={16} /> <span>{props.bridge === 'online' ? '本地服务已连接' : '启动本地服务'}</span>
+                </button>
+              ) : null}
               <a className="side-link" href="https://github.com/MoonRiverHeart/debuginssh" target="_blank" rel="noreferrer">
                 <Github size={16} /> <span>GitHub</span>
               </a>

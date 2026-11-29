@@ -1,7 +1,134 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ssh;
+
+use serde::Serialize;
+use tauri::State;
+
+#[derive(Serialize)]
+struct SimpleResult {
+    ok: bool,
+}
+
+#[tauri::command(async)]
+fn ssh_connect(
+    state: State<'_, ssh::AppState>,
+    input: ssh::ConnectInput,
+) -> Result<ssh::ConnectInfo, String> {
+    let (session, info) = ssh::connect(&input)?;
+    let mut sessions = state.sessions.lock().map_err(|_| "会话列表已损坏")?;
+    sessions.insert(input.id.clone(), session);
+    Ok(info)
+}
+
+#[tauri::command(async)]
+fn ssh_test(input: ssh::ConnectInput) -> Result<ssh::ConnectInfo, String> {
+    let (_session, info) = ssh::connect(&input)?;
+    Ok(info)
+}
+
+#[tauri::command(async)]
+fn ssh_exec(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    command: String,
+) -> Result<ssh::ExecResult, String> {
+    ssh::exec(&state, &id, &command)
+}
+
+#[tauri::command(async)]
+fn ssh_disconnect(state: State<'_, ssh::AppState>, id: String) -> SimpleResult {
+    ssh::disconnect(&state, &id);
+    SimpleResult { ok: true }
+}
+
+#[tauri::command(async)]
+fn ssh_list(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    path: String,
+) -> Result<ssh::DirListing, String> {
+    ssh::list_remote(&state, &id, &path)
+}
+
+#[tauri::command(async)]
+fn local_list(path: Option<String>) -> Result<ssh::DirListing, String> {
+    ssh::list_local(path.as_deref().unwrap_or("~"))
+}
+
+#[tauri::command(async)]
+fn local_home() -> String {
+    ssh::local_home()
+}
+
+#[tauri::command(async)]
+fn local_exec(command: String) -> Result<ssh::ExecResult, String> {
+    ssh::exec_local(&command)
+}
+
+#[tauri::command(async)]
+fn sftp_upload(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    local_path: String,
+    remote_path: String,
+) -> Result<u64, String> {
+    ssh::upload(&state, &id, &local_path, &remote_path)
+}
+
+#[tauri::command(async)]
+fn sftp_download(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    remote_path: String,
+    local_path: String,
+) -> Result<u64, String> {
+    ssh::download(&state, &id, &remote_path, &local_path)
+}
+
+#[tauri::command(async)]
+fn mkdir_local(path: String) -> Result<SimpleResult, String> {
+    ssh::mkdir_local(&path)?;
+    Ok(SimpleResult { ok: true })
+}
+
+#[tauri::command(async)]
+fn mkdir_remote(state: State<'_, ssh::AppState>, id: String, path: String) -> Result<SimpleResult, String> {
+    ssh::mkdir_remote(&state, &id, &path)?;
+    Ok(SimpleResult { ok: true })
+}
+
+#[tauri::command(async)]
+fn delete_local(path: String) -> Result<SimpleResult, String> {
+    ssh::delete_local(&path)?;
+    Ok(SimpleResult { ok: true })
+}
+
+#[tauri::command(async)]
+fn delete_remote(state: State<'_, ssh::AppState>, id: String, path: String) -> Result<SimpleResult, String> {
+    ssh::delete_remote(&state, &id, &path)?;
+    Ok(SimpleResult { ok: true })
+}
+
 fn main() {
     tauri::Builder::default()
+        .manage(ssh::AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            ssh_connect,
+            ssh_test,
+            ssh_exec,
+            ssh_disconnect,
+            ssh_list,
+            local_list,
+            local_home,
+            local_exec,
+            sftp_upload,
+            sftp_download,
+            mkdir_local,
+            mkdir_remote,
+            delete_local,
+            delete_remote
+        ])
         .run(tauri::generate_context!())
         .expect("error while running DebugInSSH");
 }

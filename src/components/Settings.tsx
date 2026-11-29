@@ -807,7 +807,7 @@ export function Settings({
             <div className="setting-inline">
               <div className="setting-inline-label">
                 <span>立即锁定</span>
-                <small>测试锁屏效果，不会断开演示标签页</small>
+                <small>测试锁屏效果，不会断开正在运行的会话</small>
               </div>
               <div className="setting-inline-value">
                 <button type="button" className="btn btn-ghost tiny" onClick={onLockNow}>
@@ -817,7 +817,7 @@ export function Settings({
             </div>
             <div className="setting-note">
               <Lock size={12} /> 原版只接受 0 / 1 / 2 / 3 / 5 / 10 / 20 / 30 / 60 / 90 / 120 / 150 / 180
-              分钟，其他值归一为 0；锁屏密码至少 8 位并校验大小写字母。网页演示版不保存系统密码。
+              分钟，其他值归一为 0；锁屏密码至少 8 位并校验大小写字母。锁屏密码只用于本机校验，不写入浏览器存储。
             </div>
           </section>
 
@@ -911,7 +911,7 @@ export function Settings({
                   <b>DebugInSSH v1.0.0</b>
                 </div>
                 <p>
-                  网页版使用演示连接与日志，真实 SSH / SFTP 传输需要在桌面壳中接入。所有设置和演示数据都保存在这台设备的浏览器里。
+                  连接、命令历史与设置保存在这台设备的浏览器存储中；密码和私钥口令只在连接时使用，不会保存。
                 </p>
               </div>
             ) : null}
