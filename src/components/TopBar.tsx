@@ -6,6 +6,7 @@ import {
   Download,
   FilePlus2,
   FolderSync,
+  LayoutGrid,
   Maximize2,
   Minus,
   Menu,
@@ -24,9 +25,11 @@ import { MenuCheck } from './ui'
 type MenuKey = 'file' | 'view' | 'window' | null
 
 export interface TopBarProps {
+  overviewActive: boolean
   theme: 'dark' | 'light'
   collapsed: boolean
   onToggleSidebar: () => void
+  onHome: () => void
   onNewConnection: () => void
   onOpenTransfer: () => void
   onOpenCommands: () => void
@@ -82,6 +85,17 @@ export function TopBar(props: TopBarProps) {
       <button type="button" className="win-btn mobile-menu-btn" aria-label="打开导航" onClick={props.onToggleMobileNav}>
         <Menu size={18} />
       </button>
+      <button
+        type="button"
+        className={`topnav-item ${props.overviewActive ? 'active' : ''}`}
+        aria-current={props.overviewActive ? 'page' : undefined}
+        onClick={props.onHome}
+        title="概览"
+      >
+        <LayoutGrid size={14} strokeWidth={1.8} />
+        <span>概览</span>
+      </button>
+      <span className="titlebar-sep" aria-hidden />
       <div className="menu-root">
         <button
           type="button"

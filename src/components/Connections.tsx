@@ -1,18 +1,37 @@
 import { useMemo, useState } from 'react'
 import {
+  ChevronDown,
   Download,
-  Folder,
-  FolderPlus,
   Pencil,
   Play,
   Plus,
+  RotateCcw,
+  Search,
   Server,
+  Star,
   Trash2,
   Upload,
   X,
 } from 'lucide-react'
-import type { Connection } from '../types'
-import { EmptyState, SearchField, StatusDot, TypeBadge } from './ui'
+import type { Connection, ConnectionStatus, ConnectionType } from '../types'
+import { EmptyState, StatusDot, TypeBadge } from './ui'
+
+type TypeFilter = 'all' | ConnectionType
+type StatusFilter = 'all' | ConnectionStatus
+
+const TYPE_FILTERS: { id: TypeFilter; label: string }[] = [
+  { id: 'all', label: '全部类型' },
+  { id: 'SSH/SFTP', label: 'SSH' },
+  { id: 'Telnet', label: 'Telnet' },
+  { id: 'FTP', label: 'FTP' },
+]
+
+const STATUS_FILTERS: { id: StatusFilter; label: string }[] = [
+  { id: 'all', label: '全部状态' },
+  { id: 'online', label: '在线' },
+  { id: 'idle', label: '空闲' },
+  { id: 'offline', label: '离线' },
+]
 
 export function Connections({
   connections,
@@ -33,29 +52,51 @@ export function Connections({
 }) {
   const [query, setQuery] = useState('')
   const [group, setGroup] = useState('all')
-  const [selected, setSelected] = useState<Set<string>>(new Set())
-  const [fabOpen, setFabOpen] = useState(false)
+  const [type, setType] = useState<TypeFilter>('all')
+  const [status, setStatus] = useState<StatusFilter>('all')
   const [confirm, setConfirm] = useState<Connection | null>(null)
+
+  const groupFilters = useMemo(
+    () =>
+      groups
+        .filter((g) => g.id !== 'all')
+        .map((g) => ({
+          ...g,
+          count: connections.filter((c) => c.group === g.name).length,
+        })),
+    [connections, groups],
+  )
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return connections.filter((c) => {
       const inGroup = group === 'all' || c.group === groups.find((g) => g.id === group)?.name
+      const inType = type === 'all' || c.type === type
+      const inStatus = status === 'all' || c.status === status
       const hit =
         !q ||
         c.name.toLowerCase().includes(q) ||
         c.host.toLowerCase().includes(q) ||
         c.note.toLowerCase().includes(q) ||
-        c.username.toLowerCase().includes(q)
-      return inGroup && hit
+        c.username.toLowerCase().includes(q) ||
+        c.group.toLowerCase().includes(q)
+      return inGroup && inType && inStatus && hit
     })
-  }, [connections, group, groups, query])
+  }, [connections, group, groups, query, status, type])
 
   const currentGroup = groups.find((g) => g.id === group)?.name ?? '全部连接'
+  const activeFilters = (group !== 'all' ? 1 : 0) + (type !== 'all' ? 1 : 0) + (status !== 'all' ? 1 : 0) + (query.trim() ? 1 : 0)
+
+  function clearFilters() {
+    setQuery('')
+    setGroup('all')
+    setType('all')
+    setStatus('all')
+  }
 
   return (
-    <div className="page" style={{ position: 'relative' }}>
-      <header className="page-header">
+    <div className="page connections-page">
+      <header className="page-header conn-header">
         <div className="page-heading">
           <span className="page-heading-icon">
             <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
@@ -65,136 +106,213 @@ export function Connections({
           </span>
           <div>
             <h1>连接管理器</h1>
+            <p className="page-heading-sub">
+              全部连接一次呈现，用下面的过滤器快速缩小范围。双击卡片直接进入终端。
+            </p>
           </div>
         </div>
-        <SearchField value={query} onChange={setQuery} placeholder="筛选连接..." />
+        <div className="conn-header-actions">
+          <label className="search-field conn-search">
+            <Search size={17} strokeWidth={1.8} />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索名称、主机、用户或备注..."
+              aria-label="筛选连接"
+            />
+            {query ? (
+              <button type="button" className="mini-btn" aria-label="清空" onClick={() => setQuery('')}>
+                <X size={14} />
+              </button>
+            ) : null}
+          </label>
+          <button
+            type="button"
+            className="icon-btn conn-tool"
+            title="导入连接"
+            aria-label="导入连接"
+            onClick={() => onToast('导入连接：网页演示版使用内置示例数据')}
+          >
+            <Download size={16} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn conn-tool"
+            title="导出连接"
+            aria-label="导出连接"
+            onClick={() => onToast(`已导出 ${connections.length} 个连接（演示）`)}
+          >
+            <Upload size={16} />
+          </button>
+          <button type="button" className="btn btn-primary conn-new" onClick={onNew}>
+            <Plus size={16} />
+            新建连接
+          </button>
+        </div>
       </header>
 
-      <div className="split-card">
-        <aside className="group-panel">
+      <section className="conn-toolbar" aria-label="连接过滤器">
+        <div className="conn-group-row" role="group" aria-label="按分组筛选">
           <button
             type="button"
-            className={`group-item ${group === 'all' ? 'active' : ''}`}
+            className={`conn-chip ${group === 'all' ? 'active' : ''}`}
             onClick={() => setGroup('all')}
           >
-            <Server size={18} strokeWidth={1.7} />
-            全部连接
-            <span className="group-count">{connections.length}</span>
+            全部
+            <span className="conn-chip-count">{connections.length}</span>
           </button>
-          {groups
-            .filter((g) => g.id !== 'all')
-            .map((g) => (
+          {groupFilters.map((g) => (
+            <button
+              type="button"
+              key={g.id}
+              className={`conn-chip ${group === g.id ? 'active' : ''}`}
+              onClick={() => setGroup(g.id)}
+            >
+              {g.name}
+              <span className="conn-chip-count">{g.count}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="conn-tool-row">
+          <div className="conn-seg" role="group" aria-label="按类型筛选">
+            {TYPE_FILTERS.map((t) => (
               <button
                 type="button"
-                key={g.id}
-                className={`group-item ${group === g.id ? 'active' : ''}`}
-                onClick={() => setGroup(g.id)}
+                key={t.id}
+                className={type === t.id ? 'active' : ''}
+                onClick={() => setType(t.id)}
               >
-                <Folder size={18} strokeWidth={1.7} />
-                {g.name}
-                <span className="group-count">
-                  {connections.filter((c) => c.group === g.name).length}
-                </span>
+                {t.label}
               </button>
             ))}
-          <button
-            type="button"
-            className="group-item"
-            onClick={() => onToast('新建分组：演示版已内置 3 个分组')}
-            style={{ marginTop: 4, color: 'var(--text-3)' }}
-          >
-            <FolderPlus size={18} strokeWidth={1.7} />
-            新建分组
-          </button>
-        </aside>
+          </div>
 
-        <section className="table-panel">
-          {filtered.length === 0 ? (
-            <EmptyState
-              icon={<Server size={24} />}
-              title={query ? '没有匹配的连接' : '暂无连接'}
-              hint={query ? '试试更换关键词或切换分组' : '点击右下角的 + 新建第一个连接'}
-            />
-          ) : (
-            <table className="data-table">
-              <colgroup>
-                <col style={{ width: '24%' }} />
-                <col style={{ width: '21%' }} />
-                <col style={{ width: '7%' }} />
-                <col style={{ width: '11%' }} />
-                <col style={{ width: '11%' }} />
-                <col style={{ width: '15%' }} />
-                <col style={{ width: '11%' }} />
-              </colgroup>
-              <thead>
-                <tr>
-                  <th>名称</th>
-                  <th>主机</th>
-                  <th>端口</th>
-                  <th>用户</th>
-                  <th>类型</th>
-                  <th>备注</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((c) => (
-                  <tr
-                    key={c.id}
-                    className={selected.has(c.id) ? 'selected' : ''}
-                    onDoubleClick={() => onConnect(c)}
+          <div className="conn-select-wrap">
+            <span className="conn-select-label">状态</span>
+            <select
+              className="conn-select"
+              aria-label="按状态筛选"
+              value={status}
+              onChange={(e) => setStatus(e.target.value as StatusFilter)}
+            >
+              {STATUS_FILTERS.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.label}
+                </option>
+              ))}
+            </select>
+            <ChevronDown size={14} className="conn-select-chevron" />
+          </div>
+
+          <span className="conn-result">
+            {activeFilters > 0 ? (
+              <>
+                显示 <b>{filtered.length}</b> / {connections.length} 个连接
+                <button type="button" className="conn-clear" onClick={clearFilters}>
+                  <RotateCcw size={12} /> 清除筛选
+                </button>
+              </>
+            ) : (
+              <>
+                共 <b>{connections.length}</b> 个连接 · {currentGroup}
+              </>
+            )}
+          </span>
+        </div>
+      </section>
+
+      <div className="conn-scroll">
+        {filtered.length === 0 ? (
+          <EmptyState
+            icon={<Server size={24} />}
+            title="没有匹配的连接"
+            hint="试试更换关键词，或放宽分组、类型和状态筛选。"
+            action={
+              <button type="button" className="btn btn-ghost" onClick={clearFilters}>
+                <RotateCcw size={14} /> 清除全部筛选
+              </button>
+            }
+          />
+        ) : (
+          <div className="conn-grid">
+            {filtered.map((c) => (
+              <article
+                key={c.id}
+                className={`conn-card ${c.status}`}
+                onDoubleClick={() => onConnect(c)}
+                aria-label={`${c.name}，${c.username}@${c.host}:${c.port}`}
+              >
+                <div className="conn-card-top">
+                  <span
+                    className="conn-avatar"
+                    style={{ color: c.color, background: `${c.color}1f`, borderColor: `${c.color}3d` }}
                   >
-                    <td className="cell-name">
-                      <div className="name-row">
-                        <StatusDot status={c.status} />
-                        <span className="name-text">{c.name}</span>
-                      </div>
-                      <div className="name-meta">{c.group}</div>
-                    </td>
-                    <td className="mono">{c.host}</td>
-                    <td className="mono">{c.port}</td>
-                    <td className="mono">{c.username}</td>
-                    <td>
-                      <TypeBadge type={c.type} />
-                    </td>
-                    <td style={{ color: 'var(--text-3)' }}>{c.note}</td>
-                    <td>
-                      <div className="row-actions">
-                        <button
-                          type="button"
-                          className="row-action"
-                          title="连接"
-                          aria-label={`连接 ${c.name}`}
-                          onClick={() => onConnect(c)}
-                        >
-                          <Play size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="row-action"
-                          title="编辑"
-                          aria-label={`编辑 ${c.name}`}
-                          onClick={() => onEdit(c)}
-                        >
-                          <Pencil size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="row-action danger"
-                          title="删除"
-                          aria-label={`删除 ${c.name}`}
-                          onClick={() => setConfirm(c)}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </section>
+                    <Server size={17} strokeWidth={1.8} />
+                  </span>
+                  <div className="conn-identity">
+                    <div className="conn-name">
+                      <StatusDot status={c.status} />
+                      <span>{c.name}</span>
+                      {c.favorite ? <Star size={12} className="conn-favorite" fill="currentColor" /> : null}
+                    </div>
+                    <div className="conn-group">{c.group}</div>
+                  </div>
+                  <TypeBadge type={c.type} />
+                </div>
+
+                <div className="conn-address">
+                  <span className="conn-user">{c.username}@</span>
+                  <span className="conn-host mono">{c.host}</span>
+                  <span className="conn-port">:{c.port}</span>
+                </div>
+
+                <p className="conn-note">{c.note || '未填写备注'}</p>
+
+                <div className="conn-meta">
+                  <span className={`conn-status-text ${c.status}`}>
+                    {c.status === 'online' ? '在线' : c.status === 'idle' ? '空闲' : '离线'}
+                  </span>
+                  <i />
+                  <span>{c.latency != null ? `${c.latency} ms` : '—'}</span>
+                  <i />
+                  <span>{c.lastUsed ?? '从未连接'}</span>
+                </div>
+
+                <div className="conn-card-foot">
+                  <button
+                    type="button"
+                    className="conn-connect"
+                    onClick={() => onConnect(c)}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <Play size={13} fill="currentColor" />
+                    连接
+                  </button>
+                  <div className="conn-card-actions" onDoubleClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      title="编辑"
+                      aria-label={`编辑 ${c.name}`}
+                      onClick={() => onEdit(c)}
+                    >
+                      <Pencil size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="danger"
+                      title="删除"
+                      aria-label={`删除 ${c.name}`}
+                      onClick={() => setConfirm(c)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
       </div>
 
       <footer className="page-footer">
@@ -204,36 +322,11 @@ export function Connections({
             <b>{connections.length}</b> 个连接
           </span>
           <span>
-            <b>{groups.length - 1}</b> 个分组
+            <b>{groupFilters.length}</b> 个分组
           </span>
           <span>{currentGroup}</span>
         </div>
       </footer>
-
-      <button
-        type="button"
-        className={`fab ${fabOpen ? 'open' : ''}`}
-        aria-label="更多操作"
-        onClick={() => setFabOpen(!fabOpen)}
-      >
-        <Plus size={26} strokeWidth={1.8} />
-      </button>
-      {fabOpen ? (
-        <div className="fab-menu">
-          <button type="button" onClick={() => { setFabOpen(false); onNew() }}>
-            <Plus size={15} /> 新建连接
-          </button>
-          <button type="button" onClick={() => { setFabOpen(false); onToast('新建分组：演示版已内置 3 个分组') }}>
-            <FolderPlus size={15} /> 新建分组
-          </button>
-          <button type="button" onClick={() => { setFabOpen(false); onToast('已导入 0 个连接（演示）') }}>
-            <Download size={15} /> 导入连接
-          </button>
-          <button type="button" onClick={() => { setFabOpen(false); onToast('已导出 8 个连接（演示）') }}>
-            <Upload size={15} /> 导出连接
-          </button>
-        </div>
-      ) : null}
 
       {confirm ? (
         <div className="overlay" onClick={() => setConfirm(null)}>

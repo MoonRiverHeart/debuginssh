@@ -48,9 +48,16 @@ const LOCAL_CONNECTION: Connection = {
   color: '#34d399',
 }
 
+const DEEP_LINK_PAGES: PageId[] = ['home', 'connections', 'commands', 'keys', 'proxies', 'sessions']
+
+function initialPage(): PageId {
+  const value = new URLSearchParams(window.location.search).get('page')
+  return value && (DEEP_LINK_PAGES as string[]).includes(value) ? (value as PageId) : 'home'
+}
+
 export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => loadState('theme', 'dark' as const))
-  const [page, setPage] = useState<PageId>('home')
+  const [page, setPage] = useState<PageId>(initialPage)
   const [collapsed, setCollapsed] = useState(false)
   const [closed, setClosed] = useState(false)
   const [mobileNav, setMobileNav] = useState(false)
@@ -90,6 +97,13 @@ export default function App() {
     window.addEventListener('beforeinstallprompt', onPrompt)
     return () => window.removeEventListener('beforeinstallprompt', onPrompt)
   }, [])
+
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    if (page === 'home') url.searchParams.delete('page')
+    else url.searchParams.set('page', page)
+    window.history.replaceState(null, '', url)
+  }, [page])
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -433,9 +447,11 @@ export default function App() {
   return (
     <div className={`app ${collapsed ? 'sidebar-collapsed' : ''}`}>
       <TopBar
+        overviewActive={page === 'home' && (!activeTab || activeTab.kind === 'home')}
         theme={theme}
         collapsed={collapsed}
         onToggleSidebar={() => setCollapsed((c) => !c)}
+        onHome={() => navigate('home')}
         onNewConnection={() => setEditingConnection(null)}
         onOpenTransfer={openTransfer}
         onOpenCommands={() => navigate('commands')}

@@ -17,7 +17,6 @@ import type { PageId } from '../types'
 type NavEntry = { id: PageId | 'transfer' | 'tools'; label: string; icon: typeof LayoutGrid }
 
 const NAV: NavEntry[] = [
-  { id: 'home', label: '概览', icon: LayoutGrid },
   { id: 'connections', label: '连接管理', icon: Code2 },
   { id: 'transfer', label: '文件传输', icon: ArrowRightLeft },
   { id: 'tools', label: '工具', icon: Wrench },
