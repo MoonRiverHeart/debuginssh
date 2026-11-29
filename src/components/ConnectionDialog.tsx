@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import type { Connection } from '../types'
+import { normalizePort, RECONNECT_MODE_DEFAULT } from '../mechanics'
 import { TypeBadge } from './ui'
 
 const KEY_OPTIONS = ['deploy_ed25519', 'ops_ed25519', 'admin_ed25519', 'backup_ed25519']
@@ -83,7 +84,7 @@ export function ConnectionDialog({
   function save() {
     const name = form.name.trim() || form.host.trim() || '未命名连接'
     const host = form.host.trim() || 'example.com'
-    const port = Math.min(65535, Math.max(1, Math.round(Number(form.port) || 22)))
+    const port = normalizePort(Number(form.port), 22)
     onSave({ ...form, name, host, port })
   }
 
@@ -305,6 +306,10 @@ export function ConnectionDialog({
                     onChange={(e) => set('note', e.target.value)}
                   />
                 </label>
+                <div className="conn-foot-hint" style={{ gridColumn: '1 / -1' }}>
+                  自动重连：{RECONNECT_MODE_DEFAULT === 'none' ? '默认关闭（none）' : RECONNECT_MODE_DEFAULT}
+                  <span style={{ color: 'var(--text-4)' }}> · 可在设置 → 连接默认中开启</span>
+                </div>
               </div>
             ) : null}
           </section>

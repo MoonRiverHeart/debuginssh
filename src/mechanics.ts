@@ -1,25 +1,26 @@
 /**
  * Real limits and defaults taken from the original FileTerm executable
- * (/bin/fileterm, sha256 d719a114…b32820). Every constant below is traced to a
- * function address in app/MECHANICS.md; this file is the single place the UI
- * reads them from, so the rebuilt screens follow the original's rules instead
- * of invented demo numbers.
+ * (/bin/fileterm, sha256 d719a114…b32820) by decompiling the native functions
+ * listed in app/MECHANICS.md. Every constant below is traced to a function
+ * address; this file is the single place the UI reads them from, so the rebuilt
+ * screens follow the original's rules instead of invented demo numbers.
  */
 
 /* ── Command history ──────────────────────────────────────────────────────── */
 
-/** command-history.json keeps at most this many entries (0x1f4 at 0x19ede90). */
+/** command-history.json keeps at most this many entries (0x1f4 in 0x19ede90). */
 export const COMMAND_HISTORY_LIMIT = 500
-/** The terminal dock only renders the newest 40 (terminal-dock.tsx HISTORY_LIMIT). */
+/** The terminal dock only renders the newest 40 (renderer HISTORY_LIMIT). */
 export const COMMAND_HISTORY_UI_LIMIT = 40
 export const COMMAND_HISTORY_FILE = 'command-history.json'
 
 /* ── Transfer journal ─────────────────────────────────────────────────────── */
 
-/** transfer-journal.json keeps at most this many tasks (0xc8 at 0x1a04e00). */
+/** The journal prunes at 201 tasks and settles at 200 (0xc8 in 0x1a04e00). */
 export const TRANSFER_HISTORY_LIMIT = 200
+export const TRANSFER_HISTORY_PRUNE_AT = 201
 
-/* ── SSH keepalive ────────────────────────────────────────────────────────── */
+/* ── SSH keepalive (0x19cb650) ────────────────────────────────────────────── */
 
 export const KEEPALIVE_DEFAULT_ENABLED = true
 export const KEEPALIVE_INTERVAL_DEFAULT = 30
@@ -28,6 +29,30 @@ export const KEEPALIVE_INTERVAL_MAX = 3600
 export const KEEPALIVE_MAX_MISSES_DEFAULT = 3
 export const KEEPALIVE_MAX_MISSES_MIN = 1
 export const KEEPALIVE_MAX_MISSES_MAX = 32
+
+/* ── SSH reconnect and backoff (0x19c4070 / 0x19c4260) ────────────────────── */
+
+/** The profile default is the literal string "none" (0x19de160). */
+export const RECONNECT_MODE_DEFAULT = 'none' as const
+/** initialDelayMs defaults to 2 s when the profile has no value. */
+export const RECONNECT_INITIAL_DELAY_DEFAULT_MS = 2_000
+/** Accepted range for initialDelayMs: max(value, 250) then min(…, 300000). */
+export const RECONNECT_INITIAL_DELAY_MIN_MS = 250
+export const RECONNECT_INITIAL_DELAY_MAX_MS = 300_000
+/** maxDelayMs is capped at 300000 ms and never below the initial delay. */
+export const RECONNECT_MAX_DELAY_CEILING_MS = 300_000
+/** With no maxDelayMs in the profile the original floors it at 30 s. */
+export const RECONNECT_MAX_DELAY_FLOOR_MS = 30_000
+/** delay_for_attempt caps the doubling exponent at 2^8 = 256. */
+export const RECONNECT_BACKOFF_EXPONENT_CAP = 8
+/** UI-only ceiling so the attempt field cannot be driven to u32 extremes. */
+export const RECONNECT_ATTEMPTS_UI_MAX = 99
+
+/* ── Endpoint validation (0x1a0fd30) ──────────────────────────────────────── */
+
+/** port_from_profile accepts 1..=65535; anything else is an error. */
+export const PORT_MIN = 1
+export const PORT_MAX = 65535
 
 /* ── Interface preferences ────────────────────────────────────────────────── */
 
@@ -47,6 +72,9 @@ export const SAVED_THEMES_LIMIT = 63
 export const SAVED_THEME_NAME_MAX = 128
 
 export const LOG_LEVELS = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR'] as const
+
+/** Command send scope: selected | current | all-ssh (0x19edab0). */
+export const SEND_SCOPES = ['selected', 'current', 'all-ssh'] as const
 
 /* ── Command history rules ────────────────────────────────────────────────── */
 
@@ -108,20 +136,26 @@ function finiteOr(value: number, fallback: number): number {
   return Number.isFinite(value) ? value : fallback
 }
 
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value))
+}
+
 /** Mirrors KeepalivePolicy::from_profile at 0x19cb650. */
 export function resolveKeepalive(
   enabled: boolean,
   intervalSeconds: number,
   maxMisses: number,
 ): KeepalivePolicy {
-  const interval = Math.min(
+  const interval = clamp(
+    Math.round(finiteOr(intervalSeconds, KEEPALIVE_INTERVAL_DEFAULT)),
+    KEEPALIVE_INTERVAL_MIN,
     KEEPALIVE_INTERVAL_MAX,
-    Math.max(KEEPALIVE_INTERVAL_MIN, Math.round(finiteOr(intervalSeconds, KEEPALIVE_INTERVAL_DEFAULT))),
   )
   const rawMisses = Math.round(finiteOr(maxMisses, KEEPALIVE_MAX_MISSES_DEFAULT))
-  const misses = Math.min(
+  const misses = clamp(
+    rawMisses || KEEPALIVE_MAX_MISSES_DEFAULT,
+    KEEPALIVE_MAX_MISSES_MIN,
     KEEPALIVE_MAX_MISSES_MAX,
-    Math.max(KEEPALIVE_MAX_MISSES_MIN, rawMisses || KEEPALIVE_MAX_MISSES_DEFAULT),
   )
   return {
     enabled,
@@ -131,19 +165,91 @@ export function resolveKeepalive(
   }
 }
 
+/* ── Reconnect rules ──────────────────────────────────────────────────────── */
+
+export type ReconnectMode = typeof RECONNECT_MODE_DEFAULT | 'auto'
+
+export interface ReconnectPolicy {
+  mode: ReconnectMode
+  enabled: boolean
+  /** 0 disables reconnect; otherwise the value is taken as a u32. */
+  maxAttempts: number
+  /** Milliseconds, 250..300000. */
+  initialDelayMs: number
+  /** Milliseconds, never below initialDelayMs and at most 300000. */
+  maxDelayMs: number
+}
+
+/**
+ * Mirrors ReconnectPolicy::from_profile at 0x19c4070:
+ * - the attempt field is read as a u64 and accepted only when it fits a u32;
+ *   zero attempts means the policy is off;
+ * - initialDelayMs = clamp(value, 250, 300000), default 2000;
+ * - maxDelayMs = min(value, 300000), raised to at least initialDelayMs, and
+ *   when absent the original floors it at 30 s.
+ */
+export function resolveReconnectPolicy(
+  enabled: boolean,
+  maxAttempts: number,
+  initialDelayMs: number,
+  maxDelayMs: number,
+): ReconnectPolicy {
+  const attempts = clamp(Math.round(finiteOr(maxAttempts, 0)), 0, 0xffffffff)
+  const initial = clamp(
+    Math.round(finiteOr(initialDelayMs, RECONNECT_INITIAL_DELAY_DEFAULT_MS)),
+    RECONNECT_INITIAL_DELAY_MIN_MS,
+    RECONNECT_INITIAL_DELAY_MAX_MS,
+  )
+  const requestedMax = clamp(
+    Math.round(finiteOr(maxDelayMs, Math.max(initial, RECONNECT_MAX_DELAY_FLOOR_MS))),
+    0,
+    RECONNECT_MAX_DELAY_CEILING_MS,
+  )
+  const effective = Math.max(initial, requestedMax)
+  const on = enabled && attempts > 0
+  return {
+    mode: on ? 'auto' : RECONNECT_MODE_DEFAULT,
+    enabled: on,
+    maxAttempts: attempts,
+    initialDelayMs: initial,
+    maxDelayMs: effective,
+  }
+}
+
+/**
+ * Mirrors delay_for_attempt at 0x19c4260: delay = initial × 2^(attempt−1),
+ * the exponent is capped at 8, and the result is capped by maxDelayMs.
+ */
+export function reconnectDelayMs(policy: ReconnectPolicy, attempt: number): number {
+  const step = clamp(Math.ceil(finiteOr(attempt, 1)) - 1, 0, RECONNECT_BACKOFF_EXPONENT_CAP)
+  return Math.min(policy.maxDelayMs, policy.initialDelayMs * 2 ** step)
+}
+
+/** First `count` delays of a policy, for the settings preview. */
+export function reconnectBackoff(policy: ReconnectPolicy, count = 4): number[] {
+  return Array.from({ length: count }, (_, index) => reconnectDelayMs(policy, index + 1))
+}
+
+/** Mirrors port_from_profile at 0x1a0fd30: only 1..=65535 is accepted. */
+export function normalizePort(value: number, fallback: number): number {
+  const port = Math.round(finiteOr(value, 0))
+  return port >= PORT_MIN && port <= PORT_MAX ? port : fallback
+}
+
 /* ── Interface clamps ─────────────────────────────────────────────────────── */
 
 /** Mirrors normalize_ui_preferences at 0x19e3d90: 80–200, rounded to 5. */
 export function clampUiZoom(value: number): number {
   const rounded = Math.round(finiteOr(value, UI_ZOOM_DEFAULT) / UI_ZOOM_STEP) * UI_ZOOM_STEP
-  return Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, rounded))
+  return clamp(rounded, UI_ZOOM_MIN, UI_ZOOM_MAX)
 }
 
 /** Terminal font size clamp from the original renderer (8–28, default 12). */
 export function clampTerminalFont(value: number): number {
-  return Math.min(
+  return clamp(
+    Math.round(finiteOr(value, TERMINAL_FONT_DEFAULT)),
+    TERMINAL_FONT_MIN,
     TERMINAL_FONT_MAX,
-    Math.max(TERMINAL_FONT_MIN, Math.round(finiteOr(value, TERMINAL_FONT_DEFAULT))),
   )
 }
 

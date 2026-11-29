@@ -16,7 +16,17 @@ import {
   COMMAND_HISTORY_UI_LIMIT,
   KEEPALIVE_INTERVAL_DEFAULT,
   KEEPALIVE_MAX_MISSES_DEFAULT,
+  normalizePort,
+  RECONNECT_ATTEMPTS_UI_MAX,
+  RECONNECT_BACKOFF_EXPONENT_CAP,
+  RECONNECT_INITIAL_DELAY_DEFAULT_MS,
+  RECONNECT_INITIAL_DELAY_MAX_MS,
+  RECONNECT_INITIAL_DELAY_MIN_MS,
+  RECONNECT_MAX_DELAY_CEILING_MS,
+  RECONNECT_MAX_DELAY_FLOOR_MS,
+  reconnectBackoff,
   resolveKeepalive,
+  resolveReconnectPolicy,
   TERMINAL_FONT_MAX,
   TERMINAL_FONT_MIN,
 } from '../mechanics'
@@ -25,6 +35,14 @@ import { loadState, saveState } from '../storage'
 const FONT_PRESETS = [12, 13, 14, 15, 16]
 const INTERVAL_PRESETS = [15, 30, 60, 120]
 const MISS_PRESETS = [2, 3, 5, 8]
+const RECONNECT_INITIAL_PRESETS = [500, 1000, 2000, 5000]
+const RECONNECT_MAX_PRESETS = [30_000, 60_000, 120_000, 300_000]
+
+function formatDelay(ms: number): string {
+  if (ms < 1000) return `${ms}ms`
+  if (ms % 1000 === 0) return `${ms / 1000}s`
+  return `${(ms / 1000).toFixed(1)}s`
+}
 
 function InlineEdit({
   label,
@@ -140,6 +158,19 @@ export function Settings({
     loadState('keepaliveMisses', KEEPALIVE_MAX_MISSES_DEFAULT),
   )
   const [customKeepalive, setCustomKeepalive] = useState(false)
+  const [reconnectOn, setReconnectOn] = useState<boolean>(() =>
+    loadState('reconnectEnabled', false),
+  )
+  const [attempts, setAttempts] = useState<number>(() =>
+    loadState('reconnectAttempts', 3),
+  )
+  const [initialDelay, setInitialDelay] = useState<number>(() =>
+    loadState('reconnectInitialDelayMs', RECONNECT_INITIAL_DELAY_DEFAULT_MS),
+  )
+  const [maxDelay, setMaxDelay] = useState<number>(() =>
+    loadState('reconnectMaxDelayMs', RECONNECT_MAX_DELAY_FLOOR_MS),
+  )
+  const [customReconnect, setCustomReconnect] = useState(false)
   const [defaultPort, setDefaultPort] = useState<string>(() =>
     String(loadState('defaultPort', 22)),
   )
@@ -150,6 +181,7 @@ export function Settings({
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
   const keepalive = resolveKeepalive(keepaliveEnabled, interval, misses)
+  const reconnect = resolveReconnectPolicy(reconnectOn, attempts, initialDelay, maxDelay)
 
   useEffect(() => {
     saveState('keepaliveEnabled', keepaliveEnabled)
@@ -164,7 +196,23 @@ export function Settings({
   }, [keepalive.maxMisses])
 
   useEffect(() => {
-    saveState('defaultPort', Number(defaultPort) || 22)
+    saveState('reconnectEnabled', reconnectOn)
+  }, [reconnectOn])
+
+  useEffect(() => {
+    saveState('reconnectAttempts', reconnect.maxAttempts)
+  }, [reconnect.maxAttempts])
+
+  useEffect(() => {
+    saveState('reconnectInitialDelayMs', reconnect.initialDelayMs)
+  }, [reconnect.initialDelayMs])
+
+  useEffect(() => {
+    saveState('reconnectMaxDelayMs', reconnect.maxDelayMs)
+  }, [reconnect.maxDelayMs])
+
+  useEffect(() => {
+    saveState('defaultPort', normalizePort(Number(defaultPort), 22))
   }, [defaultPort])
 
   useEffect(() => {
@@ -407,15 +455,166 @@ export function Settings({
               </div>
             ) : null}
 
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>自动重连</span>
+                <small>原程序默认关闭（mode 默认 none）</small>
+              </div>
+              <div className="choice-grid two inline-choices">
+                <button
+                  type="button"
+                  data-testid="reconnect-on"
+                  className={`choice-tile compact ${reconnectOn ? 'on' : ''}`}
+                  aria-pressed={reconnectOn}
+                  onClick={() => setReconnectOn(true)}
+                >
+                  开启
+                </button>
+                <button
+                  type="button"
+                  className={`choice-tile compact ${!reconnectOn ? 'on' : ''}`}
+                  aria-pressed={!reconnectOn}
+                  onClick={() => setReconnectOn(false)}
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+
+            {reconnectOn ? <>
+              <div className="setting-inline">
+                <div className="setting-inline-label">
+                  <span>最大尝试次数</span>
+                  <small>0 次等于关闭 · 最多 {RECONNECT_ATTEMPTS_UI_MAX} 次</small>
+                </div>
+                <div className="setting-inline-value">
+                  <label className="mini-field">
+                    <span>次数</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={RECONNECT_ATTEMPTS_UI_MAX}
+                      value={attempts}
+                      className="mono"
+                      onChange={(e) => setAttempts(Number(e.target.value))}
+                      onBlur={() => setAttempts((value) => resolveReconnectPolicy(true, value, initialDelay, maxDelay).maxAttempts)}
+                    />
+                  </label>
+                  <span className="mono">{reconnect.maxAttempts} 次</span>
+                </div>
+              </div>
+
+              <div className="setting-inline">
+                <div className="setting-inline-label">
+                  <span>初始延迟</span>
+                  <small>250ms–300s · 默认 2s</small>
+                </div>
+                <div className="choice-grid four inline-choices">
+                  {RECONNECT_INITIAL_PRESETS.map((value) => (
+                    <button
+                      type="button"
+                      key={value}
+                      className={`choice-tile compact ${!customReconnect && reconnect.initialDelayMs === value ? 'on' : ''}`}
+                      aria-pressed={reconnect.initialDelayMs === value}
+                      onClick={() => {
+                        setInitialDelay(value)
+                        setCustomReconnect(false)
+                      }}
+                    >
+                      {formatDelay(value)}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className={`choice-tile compact ${customReconnect ? 'on' : ''}`}
+                    onClick={() => setCustomReconnect((value) => !value)}
+                  >
+                    自定义
+                  </button>
+                </div>
+              </div>
+
+              {customReconnect ? (
+                <div className="setting-inline editing">
+                  <div className="setting-inline-label">
+                    <span>自定义退避</span>
+                    <small>{RECONNECT_INITIAL_DELAY_MIN_MS}–{RECONNECT_INITIAL_DELAY_MAX_MS}ms · 最大延迟 ≥ 初始延迟</small>
+                  </div>
+                  <div className="setting-inline-value">
+                    <label className="mini-field">
+                      <span>初始</span>
+                      <input
+                        type="number"
+                        min={RECONNECT_INITIAL_DELAY_MIN_MS}
+                        max={RECONNECT_INITIAL_DELAY_MAX_MS}
+                        step={50}
+                        value={initialDelay}
+                        className="mono"
+                        onChange={(e) => setInitialDelay(Number(e.target.value))}
+                        onBlur={() => setInitialDelay((value) => resolveReconnectPolicy(true, attempts, value, maxDelay).initialDelayMs)}
+                      />
+                    </label>
+                    <label className="mini-field">
+                      <span>最大</span>
+                      <input
+                        type="number"
+                        min={RECONNECT_MAX_DELAY_FLOOR_MS}
+                        max={RECONNECT_MAX_DELAY_CEILING_MS}
+                        step={1000}
+                        value={maxDelay}
+                        className="mono"
+                        onChange={(e) => setMaxDelay(Number(e.target.value))}
+                        onBlur={() => setMaxDelay((value) => resolveReconnectPolicy(true, attempts, initialDelay, value).maxDelayMs)}
+                      />
+                    </label>
+                  </div>
+                </div>
+              ) : (
+                <div className="setting-inline">
+                  <div className="setting-inline-label">
+                    <span>最大延迟</span>
+                    <small>封顶 300s，且不低于初始延迟</small>
+                  </div>
+                  <div className="choice-grid four inline-choices">
+                    {RECONNECT_MAX_PRESETS.map((value) => (
+                      <button
+                        type="button"
+                        key={value}
+                        className={`choice-tile compact ${reconnect.maxDelayMs === Math.max(reconnect.initialDelayMs, value) ? 'on' : ''}`}
+                        aria-pressed={reconnect.maxDelayMs === Math.max(reconnect.initialDelayMs, value)}
+                        onClick={() => setMaxDelay(value)}
+                      >
+                        {formatDelay(value)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="backoff-preview" data-testid="backoff-preview">
+                <div className="backoff-head">
+                  <span>退避序列</span>
+                  <small>初始 × 2^(n−1) · 指数封顶 2^{RECONNECT_BACKOFF_EXPONENT_CAP}</small>
+                </div>
+                <div className="backoff-chips">
+                  {reconnectBackoff(reconnect, Math.min(4, Math.max(1, reconnect.maxAttempts))).map((ms, index) => (
+                    <span className="backoff-chip" key={index}>
+                      <b>#{index + 1}</b>
+                      {formatDelay(ms)}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </> : null}
+
             <InlineEdit
               label="默认端口"
               value={defaultPort}
               mono
               placeholder="22"
-              hint="新建 SSH 连接时预填"
+              hint="新建连接时预填 · 仅接受 1–65535"
               onSave={(next) => {
-                const port = Number(next)
-                setDefaultPort(String(port > 0 && port < 65536 ? Math.round(port) : 22))
+                setDefaultPort(String(normalizePort(Number(next), 22)))
               }}
             />
 
@@ -497,6 +696,18 @@ export function Settings({
                     {keepalive.enabled
                       ? `${keepalive.intervalSeconds}s · ${keepalive.maxMisses} 次`
                       : '关闭'}
+                  </b>
+                </div>
+                <div>
+                  <span>重连退避范围</span>
+                  <b>250ms–300s · 指数 ≤ 2^{RECONNECT_BACKOFF_EXPONENT_CAP}</b>
+                </div>
+                <div>
+                  <span>当前重连策略</span>
+                  <b>
+                    {reconnect.enabled
+                      ? `${reconnect.maxAttempts} 次 · ${formatDelay(reconnect.initialDelayMs)} → ${formatDelay(reconnect.maxDelayMs)}`
+                      : '关闭（none）'}
                   </b>
                 </div>
                 <div>

@@ -1,10 +1,10 @@
 # FileTerm / DebugInSSH — mechanics recovered from the original binary
 
-This document records the **real values, formulas and rules** that the rebuilt
-web app now follows, and the address of the native function each one came from.
-It is the reference for `app/src/mechanics.ts`: that file contains the same
-numbers as constants, and the screens read them instead of using invented demo
-values.
+This document records the **real values, formulas and rules** recovered by
+decompiling the original `/bin/fileterm`, the address of the native function
+each one came from, and how the rebuilt screens use it. `app/src/mechanics.ts`
+contains the same numbers as constants and helpers; the UI reads them instead of
+inventing demo values.
 
 ## What was analysed
 
@@ -14,175 +14,325 @@ values.
 | Format | ELF 64-bit PIE, x86-64, Rust + Tauri 2 + WebKitGTK |
 | SHA-256 | `d719a114a8223cac53477ed2244356987bbcb947d0ccfc42f8b34a346bd32820` |
 | Size | 71,831,664 bytes |
-| Analysis mode | Deep mode (Ghidra enabled; the built-in clean-room lifter produced the listings below after Ghidra's analysis failed on this 50k-function binary) |
-| Execution | None. The original program was **not run**; only static strings, references, disassembly and pseudo-C were read. |
+| Session mode | **Deep mode** (`analysis_mode: deep`, clean room off) |
+| Execution | **None.** The original was not run; only strings, references, disassembly and pseudo-C were read. |
 
-The Rust symbols are intact, so the interesting functions can be selected by
-name and then read directly. Addresses below are virtual addresses in the
+### How the readings were produced
+
+Every function below was opened with `core_target_open` → `native_strings_find`
+(to locate the setting names and messages) → reference/caller lookup →
+`native_function_pseudocode`, and the constants that matter were re-checked with
+`native_function_disassemble` or `native_instruction_show`.
+
+Deep mode was requested, but Ghidra could not open this particular binary:
+every decompile result carries `deep_engine_unavailable` (“Ghidra's analysis
+failed … the built-in decompiler is less exact”). The pseudo-C below therefore
+comes from Craft Anything's built-in clean-room lifter. Where a number or
+comparison decides a rule it was confirmed in the disassembly, and the relevant
+instruction is quoted below. Addresses are virtual addresses in the
 unrelocated PIE image.
 
 ### Functions used as evidence
 
 | Address | Symbol | What it establishes |
 |---|---|---|
-| `0x19ede90` | `fileterm_lib::commands::app_set_terminal_command_history` | history file path, entry cap `0x1f4` = 500 |
-| `0x1e93120` | `…app_set_terminal_command_history::{closure#0}` inlined collector | trim + drop empty commands |
-| `0x19ed940` | `fileterm_lib::commands::app_get_terminal_command_history` | reads a JSON array, drops malformed entries |
-| `0x19cb650` | `<KeepalivePolicy>::from_profile` | keepalive keys, defaults and clamps |
-| `0x1a04e00` | `fileterm_lib::services::transfers::prune_transfer_history` | 200-task trigger, detail cleanup, capacity shrink |
-| `0x1a04ae0` | `fileterm_lib::services::transfers::retained_task_indexes` | which tasks survive pruning |
-| `0x19e3d90` | `fileterm_lib::commands::normalize_ui_preferences` | zoom clamp, theme/tab-bar fallbacks, saved-theme limits |
-| `0x19da500` | `fileterm_lib::commands::app_get_ui_preferences` | default preferences (`dark`, zoom 100, fallbacks) |
-| `0x20b4320` | `<LogLevel>::parse` | the five accepted log levels, case-insensitive |
-| `0x19edab0` | `fileterm_lib::commands::app_set_command_send_preferences` | 200-item cap for selected send tabs |
-| `0x1a1ed70` | `SshConnectionDefaults::default` | monitoring defaults (not used by this build) |
-
-Supporting data-path strings are interned in one `.rodata` blob at
-`0x402e60`; their literal lengths were confirmed in the disassembly (for
-example `mov edx, 0x14` before the history path).
+| `0x19ede90` | `fileterm_lib::commands::app_set_terminal_command_history` | history file name, `take(0x1f4)`, blank filter |
+| `0x1e93120` | the inlined collector for that command | `str::trim_matches(char::is_whitespace)` then drop empty |
+| `0x19ed940` | `app_get_terminal_command_history` | file is a JSON **array**; malformed entries are filtered out |
+| `0x19cb650` | `<KeepalivePolicy>::from_profile` | keepalive keys, defaults, 5–3600 s / 1–32 clamps |
+| `0x19c4070` | `<ReconnectPolicy>::from_profile` | reconnect keys, 250–300000 ms delay range, 30 s / 300 s bounds |
+| `0x19c4260` | `<ReconnectPolicy>::delay_for_attempt` | exponential backoff formula, exponent cap 8, max-delay cap |
+| `0x19de160` | `default_reconnect_mode` | literal default mode `none` |
+| `0x1a0fd30` | `fileterm_lib::sessions::reconnect::port_from_profile` | port read and 1–65535 validation |
+| `0x1a0fde0` | `seconds_from_profile` | seconds fields: default when absent, reject above caller max |
+| `0x1a04e00` | `prune_transfer_history` | prune trigger 201, settle at 200, release finished payloads |
+| `0x1a04ae0` | `retained_task_indexes` | which transfer tasks survive pruning |
+| `0x19e3d90` | `normalize_ui_preferences` | zoom 80–200, theme/tab/shell fallbacks, 63 saved themes |
+| `0x19da500` | `app_get_ui_preferences` | default preferences: 100 % zoom, `fileterm-dark`, `classic`, `single-row` |
+| `0x20b4320` | `<LogLevel>::parse` | exactly TRACE/DEBUG/INFO/WARN/ERROR, case-insensitive |
+| `0x19edab0` | `app_set_command_send_preferences` | 200 selected tabs, send-scope values |
+| `0x1a1ed70` | `<SshConnectionDefaults>::default` | default monitoring metric order |
+| `0x19f1e90` | `resolve_profile_with_connection_defaults` | which keys are injected into a profile and the JSON types |
 
 ---
 
 ## 1. Command history
 
 ### Persistence
-- File: **`command-history.json`** (20 characters, passed with length `0x14`
-  in `app_set_terminal_command_history` at `0x19ede90`).
-- Shape: a JSON **array** of `TerminalCommandHistoryEntry`. The type metadata
-  in the binary names the fields **`command`** and **`createdAt`**.
-- `app_get_terminal_command_history` (`0x19ed940`) only accepts an array
-  (serde tag `4`) and filters out values that do not deserialize.
+
+- File: **`command-history.json`** — the 20-character path (`0x14`) is passed
+  at `0x19ede90` and its getter at `0x19ed940`.
+- Shape: a JSON **array** of `TerminalCommandHistoryEntry`. The getter accepts
+  only serde tag `4` (array), converts it to a value vector and then
+  filter-maps each element into an entry. The type metadata names the fields
+  **`command`** and **`createdAt`**.
 
 ### Rule: trim, reject blank, cap 500
-In `app_set_terminal_command_history` the incoming vector length is converted
-to bytes (`length * 0x20`) and the collector is called with `0x1f4`:
+
+At `0x19ede90` the length is multiplied by the 32-byte entry size and the
+collector is called with the immediate `0x1f4`:
 
 ```
-take(500, filter(|entry| !entry.command.trim().is_empty()))
+0x19ee0a8  mov  … , 0x1f4        ; 500
 ```
 
-The collector at `0x1e93120` calls `str::trim_matches(char::is_whitespace)` and
-drops the entry when the trimmed length is zero. There is **no dedupe in the
-backend** and **no time-based expiry** in this function.
+The collector at `0x1e93120` calls
+`str::trim_matches(char::is_whitespace)` and only keeps an entry when the
+trimmed byte length is non-zero; the same 500 counter stops the loop. There is
+**no dedupe and no expiry in the backend**.
 
 ### Rule: newest command wins in the UI
-The original renderer (`apps/tauri/src/renderer/features/terminal/terminal-dock.tsx`,
-`HISTORY_LIMIT = 40`) prepends the sent command, removes entries with the same
-exact command text, and slices to 40 before persisting:
 
-```ts
-const deduped = prev.filter((entry) => entry.command !== trimmed)
-const next = [{ command: trimmed, createdAt: now }, ...deduped].slice(0, HISTORY_LIMIT)
-```
-
-So the durable file can hold **500** entries; the terminal dock shows and
-submits the newest **40**, one per exact command.
+The original renderer (`terminal-dock.tsx`, `HISTORY_LIMIT = 40`) prepends the
+sent command, removes entries with the same exact text, then slices to 40
+before persisting. So the file can hold 500 entries; the terminal dock shows and
+submits the newest 40, one per exact command.
 
 ### Applied in this rebuild
-- `COMMAND_HISTORY_LIMIT = 500`, `COMMAND_HISTORY_UI_LIMIT = 40`,
-  `COMMAND_HISTORY_FILE = 'command-history.json'`.
-- `normalizeCommandHistory()` trims every command, drops blanks, keeps one entry
-  per exact command (newest wins), then caps at 500.
-- `App.tsx` normalises state loaded from `localStorage` and passes every new
-  entry through `appendCommandHistory()`.
-- `Terminal.tsx` renders only the newest 40 and shows `mm / total` plus the
-  “blank not saved · 500 max · newest wins” note.
+
+`COMMAND_HISTORY_LIMIT = 500`, `COMMAND_HISTORY_UI_LIMIT = 40`,
+`COMMAND_HISTORY_FILE = 'command-history.json'`.
+`normalizeCommandHistory()` trims, drops blanks, keeps one entry per exact
+command (newest wins) and caps at 500; `appendCommandHistory()` reapplies it.
+`Terminal.tsx` renders the newest 40 and shows `mm / total`.
 
 ---
 
 ## 2. SSH keepalive
 
-`KeepalivePolicy::from_profile` at **`0x19cb650`** reads three profile keys.
-The key names were read from the two string loads and the bytes at
-`0x13fbe52`:
+`KeepalivePolicy::from_profile` at **`0x19cb650`** reads three keys:
 
 ```
-keepaliveEnabled
-keepaliveIntervalSeconds
-keepaliveMaxMisses
+keepaliveEnabled           (16 bytes)
+keepaliveIntervalSeconds   (24 bytes = 0x18)
+keepaliveMaxMisses         (18 bytes = 0x12)
 ```
 
 | Key | Default | Accepted / clamp |
 |---|---|---|
 | `keepaliveEnabled` | `true` (`mov bpl, 1`) | boolean |
 | `keepaliveIntervalSeconds` | `30` (`0x1e`) | `max(value, 5)` then `min(…, 3600)` → **5–3600 s** |
-| `keepaliveMaxMisses` | `3` | `min(value, 32)`; `0` falls back to `3` → **1–32** |
+| `keepaliveMaxMisses` | `3` | `0` falls back to `3`; `min(value, 32)` → **1–32** |
 
 The disassembly is explicit:
 
 ```
-0x19cb6c1  cmp rcx, 6          ; interval lower bound
-0x19cb6c5  mov eax, 5
-0x19cb6ca  cmovae rax, rcx
+0x19cb6c1  cmp rcx, 6          ; interval lower bound 5
 0x19cb6ce  cmp rax, 0xe10      ; 3600 upper bound
-0x19cb6d4  mov r15d, 0xe10
-0x19cb6da  cmovb r15, rax
-…
-0x19cb70f  cmp rcx, 0x20       ; max misses upper bound, 32
-0x19cb71c  test al, 1
+0x19cb70f  cmp rcx, 0x20       ; 32 max misses
 0x19cb71e  mov eax, 3          ; fallback
-0x19cb723  cmovne rax, rdx
 ```
 
-Returned policy layout (inferred from the stores):
-`[0] = maxMisses`, `[8] = intervalSeconds`, `[0x10] = -1` when disabled and
-`0` when enabled. The disabled sentinel is a real value, not a UI convention.
+Returned policy layout: `[0] = maxMisses`, `[8] = intervalSeconds`,
+`[0x10] = -1` when disabled and `0` when enabled. That `-1 / 0` sentinel is a
+real value, not a UI convention.
 
 ### Applied in this rebuild
-- `KEEPALIVE_DEFAULT_ENABLED = true`
-- `KEEPALIVE_INTERVAL_DEFAULT = 30`, min 5, max 3600
-- `KEEPALIVE_MAX_MISSES_DEFAULT = 3`, fallback 3, min 1, max 32
-- `resolveKeepalive()` reproduces the formula and the `-1 / 0` sentinel.
-- Settings → Connection defaults now edits interval and max misses, clamps on
-  blur, and shows the effective `interval / misses` policy.
+
+`resolveKeepalive()` implements the same clamps and sentinel; Settings →
+连接默认 edits enabled / interval / max misses and shows the effective policy.
 
 ---
 
-## 3. Transfer journal
+## 3. SSH reconnect and exponential backoff
 
-`prune_transfer_history` at **`0x1a04e00`** runs when `len >= 0xc9` (**201**).
-It calls `retained_task_indexes` (`0x1a04ae0`), keeps the returned indices, and
-then frees heavy per-task details.
+This section is new in this pass. The reconnect policy is a separate native
+type from keepalive and is read by `ReconnectPolicy::from_profile` at
+**`0x19c4070`**. The three key lengths in the disassembly identify the fields:
 
-`retained_task_indexes` implements this rule:
-
-1. **Always keep** a task when its status is *not* `done`, `failed` or
-   `cancelled`, **or** when `resumable` / `cleanupPending` is set.
-2. Collect the finished tasks as `(index, timestamp)` pairs, where the
-   timestamp is `updatedAt` falling back to `createdAt`.
-3. Sort newest-first and take enough of them to fill
-   `200 − (number of always-kept tasks)`.
-4. Return the surviving indices. The caller then clears manifest entries,
-   chunk lists and other finished-task payloads, and shrinks the vector when
-   `capacity > 2 × len`.
-
-The source counterpart confirms the same algorithm
-(`apps/tauri/src/renderer/features/transfers/transfer-history.ts`):
-
-```ts
-if (!['done', 'failed', 'canceled'].includes(task.status) || task.resumable || task.cleanupPending) required.add(index)
-history.sort((a, b) => (updatedAt(b) ?? createdAt(b)) - (updatedAt(a) ?? createdAt(a)))
-for (const index of history.slice(0, Math.max(0, LIMIT - required.size))) required.add(index)
+```
+0x19c4084  lea rdi, [0x13fbd9c] ; len 0x14 = 20  -> reconnectMaxAttempts
+0x19c40c5  lea rdi, [0x13fbdb0] ; len 0x17 = 23  -> reconnectInitialDelayMs
+0x19c412e  lea rdi, [0x13fbdc7] ; len 0x13 = 19  -> reconnectMaxDelayMs
 ```
 
+### Attempts
+
+- `reconnectMaxAttempts` is read as a u64 and accepted only when the upper 32
+  bits are zero (`shr rax,0x20; sete`), so the stored field is a **u32**.
+- `0` attempts means **reconnect disabled** — the final enable flag is
+  `(fits_u32 && attempts != 0)` (`test r15d,r15d; setne dl; and r12b,dl`).
+
+### Initial delay
+
+- Default **2000 ms** (`mov r13d, 2` seconds at `0x19c40da`).
+- When supplied, the value is milliseconds and is clamped:
+
+```
+0x19c40f5  cmp rax, 0xfb        ; 251
+0x19c40fb  mov ecx, 0xfa        ; max(value, 250)
+0x19c4104  cmp rcx, 0x493e0     ; 300000
+0x19c410b  mov eax, 0x493e0     ; min(..., 300000)
+```
+
+→ **250–300000 ms**, default 2000 ms. The function stores seconds + nanoseconds.
+
+### Max delay
+
+- Hard ceiling **300000 ms** (`0x493e0`); a supplied value is also raised to at
+  least the initial delay:
+
+```
+0x19c41d8  cmp rax, 0x493e0
+0x19c41e3  cmovb rdx, rax       ; value if < 300000
+0x19c41e7  cmp rax, rcx         ; rcx = initial delay in ms
+0x19c41ea  cmovb rdx, rcx       ; never below the initial delay
+```
+
+- When the key is absent the default is **`max(initialDelay, 30 s)`**
+  (`0x19c4156  cmp r13, 0x1e`), with the branch that preserves an exact 300 s.
+
+### Formula: `delay_for_attempt` at `0x19c4260`
+
+```
+n     = min(attempt - 1, 8)          ; attempts are 1-based
+delay = initialDelay * 2^n           ; seconds + nanoseconds
+delay = min(delay, maxDelay)         ; cap
+```
+
+The disassembly:
+
+```
+0x19c4262  sub esi, 1
+0x19c4268  cmp esi, 8
+0x19c4270  cmovb ecx, esi            ; clamp exponent to 8
+0x19c4273  mov eax, 1
+0x19c4278  shl eax, cl
+0x19c427a  mul qword ptr [rdi+8]     ; initial delay
+…
+0x19c42b3  cmp r8d, 0xffffffff
+0x19c42d6  cmovne r8d, ecx           ; use max delay when exceeded
+0x19c42da  cmovne rsi, rax
+```
+
+So the sequence is `initial, 2×, 4×, 8× …` capped at 256× the initial delay and
+at maxDelay.
+
+### Default mode
+
+`default_reconnect_mode` at **`0x19de160`** allocates `none`
+(`mov dword [rax], 0x656e6f6e`). A new profile therefore starts with reconnect
+**off**; it only turns on when `reconnectMaxAttempts > 0` is supplied.
+
 ### Applied in this rebuild
-- `TRANSFER_HISTORY_LIMIT = 200`
-- `retainTransferHistory()` keeps `running` / `paused` tasks unconditionally,
-  then fills the remaining slots with the newest `done` tasks from the
-  newest-first array.
-- Transfer view initialises and adds tasks through that function and displays
-  `n / 200`.
+
+`mechanics.ts` exports `RECONNECT_MODE_DEFAULT = 'none'`,
+`RECONNECT_INITIAL_DELAY_DEFAULT_MS = 2000`,
+`RECONNECT_INITIAL_DELAY_MIN_MS = 250`,
+`RECONNECT_INITIAL_DELAY_MAX_MS = 300000`,
+`RECONNECT_MAX_DELAY_CEILING_MS = 300000`,
+`RECONNECT_MAX_DELAY_FLOOR_MS = 30000`,
+`RECONNECT_BACKOFF_EXPONENT_CAP = 8`, plus `resolveReconnectPolicy()`,
+`reconnectDelayMs()` and `reconnectBackoff()`.
+
+Settings → 连接默认 has a new **自动重连** block: off by default (the native
+`none`), attempts, initial delay presets and a max-delay choice, with the first
+four computed delays shown as a backoff sequence. The connection dialog’s
+advanced section states that auto-reconnect defaults to `none`.
 
 ---
 
-## 4. Interface preferences
+## 4. Endpoint fields
 
-`normalize_ui_preferences` at **`0x19e3d90`** is the gate every saved
-preference passes through. The useful constants:
+### Port
 
-### UI zoom
-- Default **100** (`cmp eax, 0x64` at `0x19e3f5c`).
-- Lower bound **80** (`0x50`), upper bound **200** (`0xc8`):
+`port_from_profile` at **`0x1a0fd30`**:
+
+```
+0x1a0fd44  lea rdi, [key "port"] ; 4 bytes
+0x1a0fd8f  mov rcx, rax
+0x1a0fd92  sub rcx, 1
+0x1a0fd96  cmp rcx, 0xfffe       ; accept only 1 ..= 65535
+```
+
+- When the key is absent, the function returns a caller-supplied default
+  register (`bp`); there is **no single native `22` constant** in this helper.
+- Port `0` and anything above `65535` are rejected, not clamped.
+
+`normalizePort(value, fallback)` in the rebuild reproduces
+`1..=65535` and otherwise returns the type fallback (SSH 22, Telnet 23, FTP 21 —
+those three numbers are UI conventions, clearly marked as such in the code).
+Both the connection dialog and Settings’ default-port field use it.
+
+### Other seconds fields
+
+`seconds_from_profile` at **`0x1a0fde0`** is the shared read for `*Seconds`
+settings: it takes the key, a default and an upper bound as arguments; an
+absent key returns the default, and a supplied value above the bound trips the
+debug assertion instead of being silently clamped. This is why keepalive has
+its own explicit clamp above while generic seconds fields do not.
+
+---
+
+## 5. Transfer journal
+
+`prune_transfer_history` at **`0x1a04e00`** runs only when
+`len >= 0xc9` (**201**), then rebuilds the vector with
+`retained_task_indexes` (`0x1a04ae0`).
+
+`retained_task_indexes` implements:
+
+1. **Always keep** a task whose status is not `done` / `failed` / `cancelled`,
+   or whose `resumable` or `cleanupPending` flag is set.
+2. Collect finished tasks as `(index, timestamp)` where the timestamp is
+   `updatedAt` falling back to `createdAt`.
+3. Sort and take the newest `200 − required` of them.
+4. Return the surviving indices.
+
+The caller then, for finished tasks that are not resumable / cleanup-pending,
+drops manifest entries and chunk vectors:
+
+```
+0x1a04fbf  cmp byte ptr [r15+0x2a0], 1   ; resumable?
+0x1a04fd0  cmp byte ptr [r15+0x2a1], 0   ; cleanupPending?
+```
+
+and shrinks the vector when `capacity > 2 × len` (`0x1a050e7`).
+
+### Applied in this rebuild
+
+`TRANSFER_HISTORY_LIMIT = 200`, `TRANSFER_HISTORY_PRUNE_AT = 201`.
+`retainTransferHistory()` keeps running/paused tasks unconditionally, then
+fills the remaining slots with the newest finished tasks. Transfer view shows
+`n / 200`.
+
+---
+
+## 6. Interface preferences
+
+### Defaults from `app_get_ui_preferences` (`0x19da500`)
+
+The no-file branch constructs the default `UiPreferences` in place. The final
+stores are:
+
+```
+*(u32 *)(r12+0x738) = 0
+*(u64 *)(r12+0x758) = 0x010101900000064
+```
+
+Little-endian at `+0x758`: `u32 uiZoomPercent = 0x64 = 100`, then a `u16`
+at `+0x75c` = `0x190 = 400`, then two `u8 = 1`. That u16 is normalised to
+exactly three values:
+
+```
+0x19e3e24  movzx eax, word ptr [rbx+0x75c]
+0x19e3e2b  cmp eax, 0x190     ; 400
+0x19e3e30  cmp eax, 0x1f4     ; 500
+0x19e3e38  cmp eax, 0x258     ; 600
+0x19e3e40  else -> 0x190      ; fallback 400
+```
+
+The deserializer field at that offset was **not** identified with certainty, so
+the rebuild records the value but does not expose it as a setting.
+The default theme id built at `0x19da500` is **`fileterm-dark`** (13 bytes),
+the variant is **`classic`**, and the tab-bar layout is **`single-row`**.
+
+### Zoom
+
+`normalize_ui_preferences` at **`0x19e3d90`**:
+
+- default **100** (`0x64`).
+- lower bound **80** (`0x50`), upper bound **200** (`0xc8`):
 
 ```
 0x19e3fc0  cmp eax, 0x51
@@ -194,98 +344,130 @@ preference passes through. The useful constants:
 0x19e3fd9  mov [rsi+0x758], eax
 ```
 
-- The settings UI offers 5 % steps (renderer constant
-  `UI_ZOOM_PERCENT_STEP`); the binary clamp itself is continuous.
+The clamp itself is continuous; the settings UI offers 5 % steps
+(`UI_ZOOM_PERCENT_STEP`), which is a renderer constant.
 
-### Theme
-- Default/fallback theme id is the 13-character **`fileterm-dark`**
-  (`0x19e4208` writes `fileterm-dark` when the stored id is not recognised).
-- `app_get_ui_preferences` (`0x19da500`) builds the default with **`dark`**
-  and calls `default_theme_config_for_variant("dark", 4)`.
-- Base colour variant: accepted `clean` (5), `classic` (7), `material` (8);
-  unknown values fall back to **`classic`**.
-- Tab-bar layout: accepted `single-row` (10) and `host-groups` (11); unknown
-  values fall back to **`single-row`**.
+### Theme and tab layout
+
+- Unknown theme ids fall back to the 13-byte **`fileterm-dark`**
+  (`0x19e41e0` writes it).
+- Accepted base variants include `clean` (5), `classic` (7), `material` (8);
+  unknown variants fall back to **`classic`**.
+- Tab-bar layout accepts `single-row` (10) and `host-groups` (11); anything
+  else falls back to **`single-row`**.
+- The prefs file name is **`ui-preferences.json`** (19 bytes, `0x13`).
 
 ### Saved custom themes
-- At most **63** themes are accepted: the loop keeps appending while
-  `index <= 0x3e` (`cmp rbx, 0x3e` at `0x19e65ec`).
-- Name: trimmed, then length must be **1–128** (`cmp rax, 0xff` /
-  `cmp rax, -0x80` checks at `0x19e628b`).
-- Empty names are dropped.
+
+- At most **63** themes: `0x19e65ec  cmp rbx, 0x3e` + `jle` keeps indices
+  0–62.
+- The name is trimmed; the length guard is
+  `0x19e628b  lea rax,[r12-0x81]` / `0x19e6293  cmp rax,-0x80`, i.e. accepted
+  lengths are **1–128** (empty names are dropped).
 
 ### Other bounded lists
-- `overviewSectionOrder` accepts at most **60** entries (byte length `0x3c` at
-  `0x19e445e`).
+
 - `app_set_command_send_preferences` (`0x19edab0`) takes at most **200**
-  selected tab ids (`mov … 0xc8` before the collector).
-- Local terminal shell mode: `none` (default), `auto`, `enter`.
-- Preferences file: **`ui-preferences.json`** (19 characters, length `0x13`
-  at `0x19da500`).
-- Command send preferences file: **`command-send-preferences.json`**
-  (29 characters, length `0x1d` at `0x19edab0`).
-
-### Terminal font (renderer-only, not a native function)
-The original renderer stores per-profile font sizes in
-`apps/tauri/src/renderer/app/terminal-font-size-store.ts`:
-
-```
-TERMINAL_DEFAULT_FONT_SIZE = 12
-TERMINAL_MIN_FONT_SIZE = 8
-TERMINAL_MAX_FONT_SIZE = 28
-```
-
-These are marked **source-level**, not recovered from a native address. The
-rebuild now uses 12 px default and the 8–28 px range.
-
----
-
-## 5. Log levels
-
-`LogLevel::parse` at **`0x20b4320`**:
-
-1. Trims whitespace.
-2. ASCII-uppercases the input (the vectorised `paddb`/`pcmpeqb` loop is a
-   case-folding loop).
-3. Accepts exactly **`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`**.
-4. Anything else is rejected; the app's message is
-   `诊断日志级别无效，仅支持 TRACE/DEBUG/INFO/WARN/ERROR`.
+  selected tab ids (`stack_30 = 0xc8`) and writes
+  **`command-send-preferences.json`** (29 bytes, `0x1d`). The accepted send
+  scopes are **`selected`**, **`current`** and **`all-ssh`**.
+- Local terminal shell mode: **`none`** (default), `auto`, `enter`; any other
+  value is normalised to `none`.
+- Terminal font sizes are renderer-only
+  (`terminal-font-size-store.ts`): default **12**, range **8–28**.
 
 ### Applied in this rebuild
-- `LOG_LEVELS = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR']` is the single
-  source for the terminal's level chips, the ALL toggle and the settings
-  selector. `normalizeLogLevel()` exposes the case-insensitive parse rule.
+
+- `UI_ZOOM_DEFAULT = 100`, min 80, max 200, step 5; `clampUiZoom()`.
+- `DEFAULT_THEME_ID = 'fileterm-dark'`, `DEFAULT_THEME_VARIANT = 'classic'`,
+  `DEFAULT_TAB_BAR_LAYOUT = 'single-row'`, `SAVED_THEMES_LIMIT = 63`,
+  `SAVED_THEME_NAME_MAX = 128`.
+- Terminal font default 12, range 8–28 (`clampTerminalFont()`).
 
 ---
 
-## 6. What was not recovered
+## 7. Log levels and command-send scopes
 
-These are still demo/UI decisions and are **not** claimed as original rules:
+`LogLevel::parse` at **`0x20b4320`** trims the input, ASCII-uppercases it
+(the `paddb/pminub/pcmpeqb` loop is a case-fold), then compares the byte length:
 
-- There is no native log-filter function in the binary. Text/regex filtering
-  and highlighting live in the WebView renderer, so the rebuild keeps its own
-  JavaScript filter (case-insensitive regex, escaped literal text).
-- The original's default SSH port (22) and connection timeout (15 s) were not
-  located as a single native default function; the dialog keeps 22 as the
-  conventional SSH port and 15 s as a UI value. Only keepalive values above
-  are binary-backed.
-- Transfer retry/backoff scheduling and SFTP chunk size were not needed by the
-  current demo and were not decompiled.
-- There is no real SSH/SFTP transport in the browser build; connections, file
+```
+len 4 -> INFO  (0x4f464e49) or WARN (0x4e524157)
+len 5 -> TRACE (0x43415254 + 0x45)
+         DEBUG (0x55424544 + 0x47)
+         ERROR (0x4f525245 + 0x52)
+anything else -> rejected
+```
+
+The application message is
+`诊断日志级别无效，仅支持 TRACE/DEBUG/INFO/WARN/ERROR`.
+`normalizeLogLevel()` exposes exactly this rule.
+
+`CommandSendPreferences` at `0x19edab0` validates the scope string against
+`selected` (8 bytes), `current` (7) and `all-ssh` (7); those are exported as
+`SEND_SCOPES`.
+
+---
+
+## 8. Monitoring defaults
+
+`SshConnectionDefaults::default` at **`0x1a1ed70`** builds the default metric
+order. The visible strings are **`load`**, **`swap`**, **`disk`** and
+**`gpuPower`** (the surrounding anonymous strings are other metrics), and the
+struct is stored with a 4-entry list plus flags.
+
+`resolve_profile_with_connection_defaults` at **`0x19f1e90`** is the merge that
+injects defaults into a profile when a key is missing. Its string table shows
+the keys it handles, in order:
+
+```
+useEmptyPassword
+enableExecChannel
+enableResourceMonitoring
+resourceMonitoringIntervalSeconds
+resourceMonitoringMetrics
+resourceMonitoringMetricOrder
+reconnectModes
+sshAgentSocketPath
+legacyAlgorithms
+```
+
+Each default is inserted as a JSON value only when the profile lacks the key;
+an existing value wins. This is the function that proves reconnect settings are
+per-profile and defaulted at connection-resolution time, not a global toggle.
+
+---
+
+## 9. What was **not** recovered
+
+These remain UI/demo decisions and are **not** claimed as original rules:
+
+- **No native log-filter function.** Text/regex filtering and highlighting live
+  in the WebView renderer, so the rebuild keeps its own JavaScript filter
+  (case-insensitive regex, escaped literal text).
+- **No fixed SSH port constant** in the native endpoint helper; the caller
+  supplies the fallback and `port_from_profile` only validates `1..=65535`.
+  The rebuild keeps 22/23/21 as type conventions and labels them as such.
+- **No transfer concurrency or chunk-size setting** appeared in the strings or
+  function names; `chunkLength` is a transfer-file identity field, and the
+  actual SFTP chunk buffer is chosen by `russh-sftp`, not by a FileTerm
+  constant. No retry-count constant was isolated for directory transfers
+  (`sleep_transient_backoff` exists at `0x1cf2650` but its policy is inlined in
+  the 10 KB `run_directory_transfer` closure and was not decoded this pass).
+- **No real SSH/SFTP transport in the browser build.** Connections, file
   listings and log lines remain deterministic demo data.
 
 ---
 
-## 7. Changes made for this pass
+## 10. Changes made for this pass
 
 | File | Change |
 |---|---|
-| `src/mechanics.ts` | **new** — all binary-derived constants and the helper formulas |
-| `src/App.tsx` | history loaded/saved through `normalizeCommandHistory`; new commands through `appendCommandHistory`; font clamped to 8–28 |
-| `src/components/Terminal.tsx` | level list from `LOG_LEVELS`; dock shows newest 40 of up to 500; rule footer |
-| `src/components/Transfer.tsx` | tasks initialised/added through `retainTransferHistory`; shows `n / 200` |
-| `src/components/Settings.tsx` | font range 8–28 default 12; history retention replaced by the 500/40 + blank/dedupe rules; keepalive enabled/interval/max-misses with 5–3600 and 1–32 clamps; log levels from the shared list |
+| `src/mechanics.ts` | added the reconnect policy, `reconnectDelayMs()` / `reconnectBackoff()`, `normalizePort()`, `PORT_*`, `TRANSFER_HISTORY_PRUNE_AT` and `SEND_SCOPES`; keepalive/zoom/font helpers now share one clamp |
+| `src/components/Settings.tsx` | new 自动重连 block (off by default, attempts, initial/max delay presets + custom, computed backoff chips); default-port field validates through `normalizePort`; advanced info shows the reconnect range and current policy |
+| `src/components/ConnectionDialog.tsx` | port saving uses `normalizePort`; advanced section states auto-reconnect defaults to `none` |
+| `src/styles.css` | styles for the backoff preview chips |
 | `dist/` | rebuilt with `npm run build` |
 
-Verification: `npm run build` (tsc + Vite) succeeds; output is
-`dist/index.html` + `dist/assets/index-*.js|css`.
+Verification: `npm run build` (tsc + Vite) exits 0 and emits
+`dist/index.html`, `dist/assets/index-*.js` and `dist/assets/index-*.css`.
