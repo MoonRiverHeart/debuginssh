@@ -15,7 +15,8 @@ Windows
 Linux
 -----
 1. 运行 ./启动本地服务.sh（文件管理器里双击；若询问，选择“运行”），
-   或者直接运行 ./debuginssh-bridge。
+   或者直接运行 ./debuginssh-bridge。这个包已静态链接 OpenSSL，
+   不需要另装 OpenSSL 或 Node.js。
 2. 它会安装到 ~/.local/share/debuginssh，注册开机启动和
    debuginssh:// 网页唤起，并自动打开网页。
 3. 以后登录桌面后它会自动在后台运行。

@@ -885,6 +885,6 @@ Build changes for this pass:
 - API 与 `bridge/server.mjs` 一致：`/api/health`、`connect`、`test`、`exec`、`disconnect`、`list`、`local/*`、`mkdir`、`delete`、`upload`、`download`；另外有 `shutdown` 和 `uninstall`。
 - 凭据只存在进程内存；`/api/health` 不含任何凭据，响应不可缓存。
 - 静态网页被编译进本地服务二进制（`include_dir`），所以下载后不需要 Node、npm 或项目源码。
-- Linux 官方发布包由 Ubuntu 24.04 构建（OpenSSL 3）；本机构建的测试包使用当前系统的 OpenSSL 4，只用于本机验证，不作为发布资产。
+- 随网页一起下载的 Linux 本地服务包静态链接 OpenSSL 3，只依赖 glibc、libz 和 libgcc；CI 在 Ubuntu 24.04 上构建的发布资产使用系统 OpenSSL 3。两者都不需要用户安装 OpenSSL 开发包。
 
 这一段是重建版为解决「浏览器不能启动本地程序」增加的能力，不属于原程序反编译出的行为。
