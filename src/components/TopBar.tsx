@@ -1,39 +1,52 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
-  ChevronsLeft,
-  ChevronsRight,
+  ArrowRightLeft,
+  ChevronDown,
   Download,
-  FilePlus2,
+  ExternalLink,
   FolderSync,
+  Github,
+  HelpCircle,
+  KeyRound,
   LayoutGrid,
   Maximize2,
-  Minus,
   Menu,
+  Minus,
   MonitorDown,
   Moon,
   Plus,
+  RefreshCw,
   RotateCw,
+  Server,
   Settings,
+  Shield,
+  SquareTerminal,
   Sun,
   Terminal,
   Upload,
+  Wrench,
   X,
 } from 'lucide-react'
+import type { PageId } from '../types'
 import { MenuCheck } from './ui'
 
-type MenuKey = 'file' | 'view' | 'window' | null
+type OpenKey = 'file' | 'view' | 'window' | 'help' | 'tools' | 'sheet' | null
+
+const TOOLS: { id: PageId; label: string; desc: string; icon: typeof LayoutGrid }[] = [
+  { id: 'commands', label: '快捷命令', desc: '保存常用命令，一键填入终端', icon: SquareTerminal },
+  { id: 'keys', label: '密钥管理', desc: '查看本机密钥与指纹', icon: KeyRound },
+  { id: 'proxies', label: '代理与隧道', desc: 'SOCKS5、HTTP 与 SSH 隧道', icon: Shield },
+  { id: 'sessions', label: '后台会话', desc: '查看仍在运行的长任务', icon: RotateCw },
+]
 
 export interface TopBarProps {
-  overviewActive: boolean
+  active: PageId | 'transfer'
+  sessionCount: number
   theme: 'dark' | 'light'
-  collapsed: boolean
-  onToggleSidebar: () => void
-  onHome: () => void
-  onNewConnection: () => void
+  onNavigate: (p: PageId) => void
   onOpenTransfer: () => void
-  onOpenCommands: () => void
-  onOpenSettings: () => void
+  onNewConnection: () => void
   onToggleTheme: () => void
   onAddTab: () => void
   onCloseTab: () => void
@@ -41,20 +54,26 @@ export interface TopBarProps {
   onMaximize: () => void
   onClose: () => void
   onInstall: () => void
-  onToggleMobileNav: () => void
   onToast: (text: string) => void
 }
 
 export function TopBar(props: TopBarProps) {
-  const [menu, setMenu] = useState<MenuKey>(null)
+  const [open, setOpen] = useState<OpenKey>(null)
   const rootRef = useRef<HTMLDivElement>(null)
+  const toolsRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     function onDown(e: MouseEvent) {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setMenu(null)
+      const target = e.target as Node
+      const el = e.target as HTMLElement
+      if (rootRef.current && !rootRef.current.contains(target)) setOpen(null)
+      else if (open === 'tools' && toolsRef.current && !toolsRef.current.contains(target)) setOpen(null)
+      else if (!el.closest('.menu-root') && !el.closest('.topnav') && !el.closest('.topnav-sheet') && !el.closest('.mobile-menu-btn')) {
+        setOpen(null)
+      }
     }
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') setMenu(null)
+      if (e.key === 'Escape') setOpen(null)
     }
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey)
@@ -62,9 +81,14 @@ export function TopBar(props: TopBarProps) {
       document.removeEventListener('mousedown', onDown)
       document.removeEventListener('keydown', onKey)
     }
-  }, [])
+  }, [open])
 
-  const close = () => setMenu(null)
+  const close = () => setOpen(null)
+  const go = (p: PageId) => {
+    close()
+    props.onNavigate(p)
+  }
+
   const item = (label: string, icon: ReactNode, action: () => void, shortcut?: string) => (
     <button
       type="button"
@@ -80,41 +104,110 @@ export function TopBar(props: TopBarProps) {
     </button>
   )
 
+  const toolsActive = (['commands', 'keys', 'proxies', 'sessions'] as string[]).includes(props.active)
+
+  const navButton = (id: PageId | 'transfer', label: string, Icon: typeof LayoutGrid, onClick?: () => void) => (
+    <button
+      type="button"
+      className={`topnav-item ${props.active === id ? 'active' : ''}`}
+      aria-current={props.active === id ? 'page' : undefined}
+      onClick={() => (onClick ? (close(), onClick()) : go(id as PageId))}
+      title={label}
+    >
+      <Icon size={15} strokeWidth={1.8} />
+      <span className="topnav-label">{label}</span>
+    </button>
+  )
+
   return (
     <div className="titlebar" ref={rootRef}>
-      <button type="button" className="win-btn mobile-menu-btn" aria-label="打开导航" onClick={props.onToggleMobileNav}>
-        <Menu size={18} />
-      </button>
       <button
         type="button"
-        className={`topnav-item ${props.overviewActive ? 'active' : ''}`}
-        aria-current={props.overviewActive ? 'page' : undefined}
-        onClick={props.onHome}
-        title="概览"
+        className="win-btn mobile-menu-btn"
+        aria-label="打开导航"
+        aria-expanded={open === 'sheet'}
+        onClick={() => setOpen(open === 'sheet' ? null : 'sheet')}
       >
-        <LayoutGrid size={14} strokeWidth={1.8} />
-        <span>概览</span>
+        <Menu size={17} />
       </button>
-      <span className="titlebar-sep" aria-hidden />
+
+      <div className="top-brand">
+        <span className="brand-logo" aria-hidden>
+          <Terminal size={15} strokeWidth={2.2} />
+        </span>
+        <span className="brand-name">DebugInSSH</span>
+        <span className="brand-version">v1.0.0</span>
+      </div>
+
+      <span className="titlebar-sep nav-sep" aria-hidden />
+
+      <nav className="topnav" aria-label="主导航">
+        {navButton('home', '概览', LayoutGrid)}
+        {navButton('connections', '连接管理', Server)}
+        {navButton('transfer', '文件传输', ArrowRightLeft, props.onOpenTransfer)}
+        <div className="menu-root" ref={toolsRef}>
+          <button
+            type="button"
+            className={`topnav-item ${toolsActive ? 'active' : ''}`}
+            aria-expanded={open === 'tools'}
+            aria-haspopup="menu"
+            title="工具"
+            onClick={() => setOpen(open === 'tools' ? null : 'tools')}
+          >
+            <Wrench size={15} strokeWidth={1.8} />
+            <span className="topnav-label">工具</span>
+            <ChevronDown size={12} className="topnav-chevron" />
+            {props.sessionCount > 0 ? <span className="topnav-count">{props.sessionCount}</span> : null}
+          </button>
+          {open === 'tools' ? (
+            <div className="menu-dropdown tools-drop" role="menu" aria-label="工具">
+              <div className="tools-pop-head">
+                <span>工具</span>
+                <small>非核心功能收在这里</small>
+              </div>
+              {TOOLS.map(({ id, label, desc, icon: ToolIcon }) => (
+                <button
+                  type="button"
+                  key={id}
+                  className={`tools-item ${props.active === id ? 'active' : ''}`}
+                  onClick={() => go(id)}
+                >
+                  <span className="tools-item-icon">
+                    <ToolIcon size={16} />
+                  </span>
+                  <span className="tools-item-copy">
+                    <b>{label}</b>
+                    <small>{desc}</small>
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+        {navButton('settings', '设置', Settings)}
+      </nav>
+
+      <span className="titlebar-sep nav-sep" aria-hidden />
+
       <div className="menu-root">
         <button
           type="button"
-          className={`menu-trigger ${menu === 'file' ? 'open' : ''}`}
-          onClick={() => setMenu(menu === 'file' ? null : 'file')}
+          className={`menu-trigger ${open === 'file' ? 'open' : ''}`}
+          onClick={() => setOpen(open === 'file' ? null : 'file')}
         >
           文件
         </button>
-        {menu === 'file' ? (
+        {open === 'file' ? (
           <div className="menu-dropdown">
             {item('新建连接', <Plus size={14} />, props.onNewConnection, 'Ctrl N')}
             {item('打开文件传输', <FolderSync size={14} />, props.onOpenTransfer, 'Ctrl ⇧ F')}
-            {item('新建快捷命令', <Terminal size={14} />, props.onOpenCommands, 'Ctrl K')}
+            {item('新建快捷命令', <Terminal size={14} />, () => props.onNavigate('commands'), 'Ctrl K')}
             <div className="menu-sep" />
             {item('导入连接…', <Download size={14} />, () => props.onToast('导入连接：网页演示版使用内置示例数据'))}
             {item('导出连接…', <Upload size={14} />, () => props.onToast('已导出 8 个连接（演示）'))}
             <div className="menu-sep" />
             {item('安装到桌面', <MonitorDown size={14} />, props.onInstall)}
-            {item('设置', <Settings size={14} />, props.onOpenSettings, 'Ctrl ,')}
+            {item('设置', <Settings size={14} />, () => props.onNavigate('settings'), 'Ctrl ,')}
             {item('关闭窗口', <X size={14} />, props.onClose, 'Alt F4')}
           </div>
         ) : null}
@@ -123,31 +216,22 @@ export function TopBar(props: TopBarProps) {
       <div className="menu-root">
         <button
           type="button"
-          className={`menu-trigger ${menu === 'view' ? 'open' : ''}`}
-          onClick={() => setMenu(menu === 'view' ? null : 'view')}
+          className={`menu-trigger ${open === 'view' ? 'open' : ''}`}
+          onClick={() => setOpen(open === 'view' ? null : 'view')}
         >
           视图
         </button>
-        {menu === 'view' ? (
+        {open === 'view' ? (
           <div className="menu-dropdown">
-            <button type="button" className="menu-item" onClick={() => { close(); props.onToggleSidebar() }}>
-              <span style={{ width: 16 }}>{props.collapsed ? <ChevronsRight size={14} /> : <ChevronsLeft size={14} />}</span>
-              <span>{props.collapsed ? '展开侧栏' : '收起侧栏'}</span>
-              <span className="shortcut">Ctrl B</span>
-            </button>
             <button type="button" className="menu-item" onClick={() => { close(); props.onToggleTheme() }}>
               <span style={{ width: 16 }}>{props.theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}</span>
               <span>{props.theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}</span>
             </button>
-            <button type="button" className="menu-item" onClick={() => { close(); props.onOpenSettings() }}>
+            <button type="button" className="menu-item" onClick={() => { close(); props.onNavigate('settings') }}>
               <span style={{ width: 16 }}><Settings size={14} /></span>
               <span>外观与主题</span>
             </button>
             <div className="menu-sep" />
-            <div className="menu-item" style={{ cursor: 'default', color: 'var(--text-3)' }}>
-              <span style={{ width: 16 }}><MenuCheck on={!props.collapsed} /></span>
-              <span>显示侧边导航</span>
-            </div>
             <div className="menu-item" style={{ cursor: 'default', color: 'var(--text-3)' }}>
               <span style={{ width: 16 }}><MenuCheck on /></span>
               <span>格式化日志输出</span>
@@ -159,12 +243,12 @@ export function TopBar(props: TopBarProps) {
       <div className="menu-root">
         <button
           type="button"
-          className={`menu-trigger ${menu === 'window' ? 'open' : ''}`}
-          onClick={() => setMenu(menu === 'window' ? null : 'window')}
+          className={`menu-trigger ${open === 'window' ? 'open' : ''}`}
+          onClick={() => setOpen(open === 'window' ? null : 'window')}
         >
           窗口
         </button>
-        {menu === 'window' ? (
+        {open === 'window' ? (
           <div className="menu-dropdown">
             {item('新建标签页', <Plus size={14} />, props.onAddTab, 'Ctrl T')}
             {item('关闭当前标签页', <X size={14} />, props.onCloseTab, 'Ctrl W')}
@@ -172,6 +256,35 @@ export function TopBar(props: TopBarProps) {
             {item('重新加载', <RotateCw size={14} />, () => window.location.reload(), 'Ctrl R')}
             {item('最大化 / 还原', <Maximize2 size={14} />, props.onMaximize, 'F11')}
             {item('最小化', <Minus size={14} />, props.onMinimize)}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="menu-root">
+        <button
+          type="button"
+          className={`menu-trigger ${open === 'help' ? 'open' : ''}`}
+          onClick={() => setOpen(open === 'help' ? null : 'help')}
+        >
+          帮助
+        </button>
+        {open === 'help' ? (
+          <div className="menu-dropdown">
+            {item('使用说明', <HelpCircle size={14} />, () => props.onToast('用顶部导航切换页面，标签页里打开终端和文件传输'))}
+            {item('检查更新', <RefreshCw size={14} />, () => props.onToast('已是最新版本 · v1.0.0'))}
+            <a
+              className="menu-item"
+              href="https://github.com/MoonRiverHeart/debuginssh"
+              target="_blank"
+              rel="noreferrer"
+              onClick={close}
+            >
+              <span style={{ width: 16, color: 'var(--text-3)', display: 'grid', placeItems: 'center' }}>
+                <Github size={14} />
+              </span>
+              <span>GitHub 仓库</span>
+              <ExternalLink size={12} className="shortcut" />
+            </a>
           </div>
         ) : null}
       </div>
@@ -189,6 +302,73 @@ export function TopBar(props: TopBarProps) {
           <X size={16} strokeWidth={1.7} />
         </button>
       </div>
+
+      {open === 'sheet' ? (
+        <>
+          <button type="button" className="nav-backdrop" aria-label="关闭导航" onClick={close} />
+          <div className="topnav-sheet" role="dialog" aria-label="导航">
+            <div className="sheet-brand">
+              <span className="brand-logo" aria-hidden>
+                <Terminal size={16} strokeWidth={2.2} />
+              </span>
+              <span className="brand-name">DebugInSSH</span>
+              <span className="brand-version">v1.0.0</span>
+            </div>
+            <nav className="sheet-nav" aria-label="主导航">
+              <button
+                type="button"
+                className={`sheet-nav-item ${props.active === 'home' ? 'active' : ''}`}
+                onClick={() => go('home')}
+              >
+                <LayoutGrid size={17} /> 概览
+              </button>
+              <button
+                type="button"
+                className={`sheet-nav-item ${props.active === 'connections' ? 'active' : ''}`}
+                onClick={() => go('connections')}
+              >
+                <Server size={17} /> 连接管理
+              </button>
+              <button
+                type="button"
+                className={`sheet-nav-item ${props.active === 'transfer' ? 'active' : ''}`}
+                onClick={() => { close(); props.onOpenTransfer() }}
+              >
+                <ArrowRightLeft size={17} /> 文件传输
+              </button>
+              <button
+                type="button"
+                className={`sheet-nav-item ${props.active === 'settings' ? 'active' : ''}`}
+                onClick={() => go('settings')}
+              >
+                <Settings size={17} /> 设置
+              </button>
+            </nav>
+            <div className="sheet-tools">
+              <span className="sheet-label">工具</span>
+              {TOOLS.map(({ id, label, icon: ToolIcon }) => (
+                <button
+                  type="button"
+                  key={id}
+                  className={`sheet-nav-item ${props.active === id ? 'active' : ''}`}
+                  onClick={() => go(id)}
+                >
+                  <ToolIcon size={17} /> {label}
+                  {id === 'sessions' && props.sessionCount > 0 ? <span className="topnav-count">{props.sessionCount}</span> : null}
+                </button>
+              ))}
+            </div>
+            <div className="sheet-foot">
+              <a className="side-link" href="https://github.com/MoonRiverHeart/debuginssh" target="_blank" rel="noreferrer">
+                <Github size={16} /> <span>GitHub</span>
+              </a>
+              <button type="button" className="side-version" onClick={() => props.onToast('已是最新版本 · v1.0.0')}>
+                <span className="dot" /> v1.0.0 · 已是最新
+              </button>
+            </div>
+          </div>
+        </>
+      ) : null}
     </div>
   )
 }

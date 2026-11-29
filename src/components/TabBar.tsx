@@ -1,25 +1,21 @@
-import { Maximize2, Minimize2, Plus, Settings, Sparkles, X } from 'lucide-react'
+import { Plus, Settings, Sparkles, X } from 'lucide-react'
 import type { Tab } from '../types'
 import { IconButton } from './ui'
 
 export function TabBar({
   tabs,
   activeId,
-  collapsed,
   onSelect,
   onClose,
   onAdd,
-  onToggleSidebar,
   onOpenSettings,
   onToast,
 }: {
   tabs: Tab[]
   activeId: string
-  collapsed: boolean
   onSelect: (id: string) => void
   onClose: (id: string) => void
   onAdd: () => void
-  onToggleSidebar: () => void
   onOpenSettings: () => void
   onToast: (text: string) => void
 }) {
@@ -68,13 +64,6 @@ export function TabBar({
       </div>
 
       <div className="tabbar-actions">
-        <IconButton
-          label={collapsed ? '放大工作区' : '缩小工作区'}
-          onClick={onToggleSidebar}
-          active={collapsed}
-        >
-          {collapsed ? <Maximize2 size={17} strokeWidth={1.7} /> : <Minimize2 size={17} strokeWidth={1.7} />}
-        </IconButton>
         <IconButton label="AI Copilot" onClick={() => onToast('AI Copilot 不在本演示版本中开放')}>
           <Sparkles size={17} strokeWidth={1.7} />
         </IconButton>

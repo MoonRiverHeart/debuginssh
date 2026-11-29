@@ -19,7 +19,6 @@ import {
   SSH_KEYS,
 } from './data'
 import { TopBar } from './components/TopBar'
-import { Sidebar } from './components/Sidebar'
 import { TabBar } from './components/TabBar'
 import { Home } from './components/Home'
 import { Connections } from './components/Connections'
@@ -58,9 +57,7 @@ function initialPage(): PageId {
 export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => loadState('theme', 'dark' as const))
   const [page, setPage] = useState<PageId>(initialPage)
-  const [collapsed, setCollapsed] = useState(false)
   const [closed, setClosed] = useState(false)
-  const [mobileNav, setMobileNav] = useState(false)
   const [tabs, setTabs] = useState<Tab[]>([{ id: 'home-1', kind: 'home', title: '新建标签' }])
   const [activeId, setActiveId] = useState('home-1')
   const [connections, setConnections] = useState<Connection[]>(() => loadState('connections', CONNECTIONS))
@@ -82,6 +79,14 @@ export default function App() {
   const connectingTimers = useRef<Record<string, number>>({})
 
   const activeTab = tabs.find((t) => t.id === activeId) ?? tabs[0]
+
+  const navActive: PageId | 'transfer' = settingsOpen
+    ? 'settings'
+    : activeTab?.kind === 'transfer'
+      ? 'transfer'
+      : activeTab?.kind === 'terminal'
+        ? 'connections'
+        : page
 
   const showToast = useCallback((text: string) => {
     setToast({ id: Date.now(), text })
@@ -147,7 +152,6 @@ export default function App() {
 
   const navigate = useCallback(
     (p: PageId) => {
-      setMobileNav(false)
       if (p === 'settings') {
         setSettingsOpen(true)
         return
@@ -301,9 +305,6 @@ export default function App() {
       } else if (meta && e.key.toLowerCase() === 'w') {
         e.preventDefault()
         closeTab(activeId)
-      } else if (meta && e.key.toLowerCase() === 'b') {
-        e.preventDefault()
-        setCollapsed((c) => !c)
       } else if (meta && e.key === ',') {
         e.preventDefault()
         setSettingsOpen(true)
@@ -445,17 +446,14 @@ export default function App() {
   }
 
   return (
-    <div className={`app ${collapsed ? 'sidebar-collapsed' : ''}`}>
+    <div className="app">
       <TopBar
-        overviewActive={page === 'home' && (!activeTab || activeTab.kind === 'home')}
+        active={navActive}
+        sessionCount={BACKGROUND_SESSIONS.length}
         theme={theme}
-        collapsed={collapsed}
-        onToggleSidebar={() => setCollapsed((c) => !c)}
-        onHome={() => navigate('home')}
-        onNewConnection={() => setEditingConnection(null)}
+        onNavigate={navigate}
         onOpenTransfer={openTransfer}
-        onOpenCommands={() => navigate('commands')}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onNewConnection={() => setEditingConnection(null)}
         onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
         onAddTab={addTab}
         onCloseTab={() => closeTab(activeId)}
@@ -466,29 +464,16 @@ export default function App() {
         }}
         onClose={() => setClosed(true)}
         onInstall={installApp}
-        onToggleMobileNav={() => setMobileNav((v) => !v)}
         onToast={showToast}
       />
       <div className="body">
-        {mobileNav ? <button type="button" className="nav-backdrop" aria-label="关闭导航" onClick={() => setMobileNav(false)} /> : null}
-        <Sidebar
-          active={activeTab?.kind === 'transfer' ? 'transfer' : page}
-          onNavigate={navigate}
-          onOpenTransfer={() => { setMobileNav(false); openTransfer() }}
-          onOpenSettings={() => { setMobileNav(false); setSettingsOpen(true) }}
-          onToast={showToast}
-          sessionCount={BACKGROUND_SESSIONS.length}
-          mobileOpen={mobileNav}
-        />
         <main className="workarea">
           <TabBar
             tabs={tabs}
             activeId={activeId}
-            collapsed={collapsed}
             onSelect={setActiveId}
             onClose={closeTab}
             onAdd={addTab}
-            onToggleSidebar={() => setCollapsed((c) => !c)}
             onOpenSettings={() => setSettingsOpen(true)}
             onToast={showToast}
           />
