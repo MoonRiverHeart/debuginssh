@@ -6382,3 +6382,111 @@ input[type='range'] {
     grid-template-columns: repeat(3, 1fr);
   }
 }
+
+/* ================================================================== */
+/* 2026-11 refinement: the overview new-tab page is one centred block. */
+/* The whole column is centred horizontally and, when it fits,         */
+/* vertically in the workspace; on short screens it scrolls from the   */
+/* top instead of clipping.                                            */
+/* ================================================================== */
+
+.home.home-clean {
+  align-items: center;
+  padding: 28px 32px;
+}
+
+.home.home-clean .home-inner {
+  width: 100%;
+  max-width: 880px;
+  flex: 0 0 auto;
+  /* auto margins centre the block on both axes and collapse to zero     */
+  /* when the content is taller than the workspace, so nothing is cut.   */
+  margin: auto;
+  padding: 12px 0;
+  align-items: stretch;
+}
+
+.home.home-clean .home-hero {
+  text-align: center;
+  padding: 0;
+}
+
+.home.home-clean .home-title {
+  margin: 0 auto;
+  font-size: clamp(32px, 4vw, 52px);
+  letter-spacing: -0.04em;
+}
+
+.home.home-clean .home-actions {
+  justify-content: center;
+  margin: 26px auto 0;
+}
+
+.home.home-clean .home-stats-row {
+  width: 100%;
+  max-width: 880px;
+  margin: 32px auto 0;
+}
+
+.home.home-clean .home-monitor-note {
+  margin: 12px auto 0;
+}
+
+.home.home-clean .home-recent-card {
+  width: 100%;
+  max-width: 880px;
+  margin: 40px auto 0;
+  padding: 0;
+  text-align: center;
+}
+
+.home.home-clean .home-recent-card .section-head {
+  justify-content: center;
+  gap: 14px;
+  padding: 0 0 15px;
+}
+
+.home.home-clean .home-recent-card .recent-grid {
+  text-align: left;
+}
+
+.home.home-clean .home-recent-card .section-link {
+  padding: 3px 2px;
+}
+
+@media (max-width: 860px) {
+  .home.home-clean .home-stat {
+    justify-content: center;
+  }
+}
+
+@media (max-width: 720px) {
+  .home.home-clean {
+    padding: 22px 16px;
+  }
+  .home.home-clean .home-inner {
+    padding: 10px 0 14px;
+  }
+  .home.home-clean .home-title {
+    font-size: clamp(26px, 8vw, 31px);
+  }
+  .home.home-clean .home-actions {
+    margin-top: 22px;
+  }
+  .home.home-clean .home-stats-row {
+    margin-top: 28px;
+  }
+  .home.home-clean .home-stat {
+    justify-content: center;
+    padding: 15px 10px;
+  }
+  .home.home-clean .home-recent-card {
+    margin-top: 30px;
+  }
+  .home.home-clean .home-recent-card .section-head {
+    gap: 10px;
+  }
+  .home.home-clean .home-recent-card .section-title {
+    font-size: 15px;
+  }
+}
