@@ -21,9 +21,17 @@ import {
 export type BridgeState = 'checking' | 'online' | 'offline'
 
 const RELEASES = 'https://github.com/MoonRiverHeart/debuginssh/releases'
-const DOWNLOADS = `${RELEASES}/latest/download`
-const WINDOWS_ZIP = `${DOWNLOADS}/DebugInSSH-local-service-windows-x86_64.zip`
-const LINUX_TAR = `${DOWNLOADS}/DebugInSSH-local-service-linux-x86_64.tar.gz`
+// The packages ship with the static web build, so the first-run download works
+// right away. When this page is itself served by the native companion, the
+// companion has no copy of the packages and uses the GitHub release instead.
+const SERVED_BY_HELPER =
+  typeof window !== 'undefined' && window.location.port === '17822'
+const WINDOWS_ZIP = SERVED_BY_HELPER
+  ? `${RELEASES}/latest/download/DebugInSSH-local-service-windows-x86_64.zip`
+  : './download/DebugInSSH-local-service-windows-x86_64.zip'
+const LINUX_TAR = SERVED_BY_HELPER
+  ? `${RELEASES}/latest/download/DebugInSSH-local-service-linux-x86_64.tar.gz`
+  : './download/DebugInSSH-local-service-linux-x86_64.tar.gz'
 
 type Platform = 'windows' | 'linux' | 'other'
 
