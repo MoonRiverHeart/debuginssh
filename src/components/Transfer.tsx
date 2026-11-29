@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import type { Connection, FileEntry, TransferTask } from '../types'
 import { LOCAL_FILES, REMOTE_FILES, TRANSFER_TASKS } from '../data'
+import { retainTransferHistory, TRANSFER_HISTORY_LIMIT } from '../mechanics'
 import { FilterMode } from './ui'
 
 type PaneSource = 'local' | string
@@ -134,7 +135,7 @@ export function TransferView({
   const [localSel, setLocalSel] = useState<Set<string>>(new Set())
   const [remoteSel, setRemoteSel] = useState<Set<string>>(new Set())
   const [focus, setFocus] = useState<'left' | 'right'>('left')
-  const [tasks, setTasks] = useState<TransferTask[]>(TRANSFER_TASKS)
+  const [tasks, setTasks] = useState<TransferTask[]>(() => retainTransferHistory(TRANSFER_TASKS))
   const [conflict, setConflict] = useState('skip')
 
   useEffect(() => {
@@ -198,7 +199,7 @@ export function TransferView({
       speed: '准备中',
       status: 'running',
     }
-    setTasks((t) => [task, ...t])
+    setTasks((t) => retainTransferHistory([task, ...t]))
     onToast(`${fromLeft ? '已加入上传队列' : '已加入下载队列'} · ${names.length} 个文件`)
     if (fromLeft) setLocalSel(new Set())
     else setRemoteSel(new Set())
@@ -278,7 +279,7 @@ export function TransferView({
           <Download size={14} />
           传输任务
           <span className="count">
-            {tasks.filter((t) => t.status === 'running').length} 个进行中 · {tasks.length} 个任务
+            {tasks.filter((t) => t.status === 'running').length} 个进行中 · {tasks.length} / {TRANSFER_HISTORY_LIMIT} 个任务
           </span>
           <button
             type="button"

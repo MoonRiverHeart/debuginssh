@@ -3,6 +3,12 @@ import { Plus, RotateCw, Terminal, X } from 'lucide-react'
 import type { CommandTemplate, Connection, HistoryEntry, PageId, Tab } from './types'
 import { loadState, saveState } from './storage'
 import {
+  appendCommandHistory,
+  clampTerminalFont,
+  normalizeCommandHistory,
+  TERMINAL_FONT_DEFAULT,
+} from './mechanics'
+import {
   COMMAND_FOLDERS,
   COMMAND_TEMPLATES,
   CONNECTIONS,
@@ -51,16 +57,21 @@ export default function App() {
   const [tabs, setTabs] = useState<Tab[]>([{ id: 'home-1', kind: 'home', title: '新建标签' }])
   const [activeId, setActiveId] = useState('home-1')
   const [connections, setConnections] = useState<Connection[]>(() => loadState('connections', CONNECTIONS))
-  const [history, setHistory] = useState<HistoryEntry[]>(() => loadState('history', HISTORY))
+  const [history, setHistory] = useState<HistoryEntry[]>(() =>
+    normalizeCommandHistory(loadState('history', HISTORY)),
+  )
   const [commands, setCommands] = useState<CommandTemplate[]>(() => loadState('commands', COMMAND_TEMPLATES))
   const [editingConnection, setEditingConnection] = useState<Connection | null | undefined>(undefined)
   const [editingCommand, setEditingCommand] = useState<CommandTemplate | null | undefined>(undefined)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [fontSize, setFontSize] = useState<number>(() => loadState('fontSize', 13))
+  const [fontSize, setFontSize] = useState<number>(() =>
+    clampTerminalFont(loadState('fontSize', TERMINAL_FONT_DEFAULT)),
+  )
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null)
   const toastTimer = useRef<number | null>(null)
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null)
   const [seed, setSeed] = useState<{ tabId: string; command: string } | null>(null)
+  const [historySeed, setHistorySeed] = useState<string | null>(null)
   const connectingTimers = useRef<Record<string, number>>({})
 
   const activeTab = tabs.find((t) => t.id === activeId) ?? tabs[0]
@@ -154,9 +165,13 @@ export default function App() {
     [tabs],
   )
 
-  const openLocalTerminal = useCallback(() => {
-    openTerminal({ ...LOCAL_CONNECTION, id: `local-${Date.now()}` })
-  }, [openTerminal])
+  const openLocalTerminal = useCallback(
+    (showHistory = false) => {
+      const id = openTerminal({ ...LOCAL_CONNECTION, id: `local-${Date.now()}` })
+      if (showHistory) setHistorySeed(id)
+    },
+    [openTerminal],
+  )
 
   const openTransfer = useCallback(() => {
     const existing = tabs.find((t) => t.kind === 'transfer')
@@ -242,8 +257,8 @@ export default function App() {
       }
       const tabId = openTerminal(target)
       setSeed({ tabId, command: cmd.command })
-      setHistory((prev) => [
-        {
+      setHistory((prev) =>
+        appendCommandHistory(prev, {
           id: `h-${Date.now()}`,
           command: cmd.command,
           time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
@@ -251,9 +266,8 @@ export default function App() {
           host: `${target.username}@${target.host.split('.')[0]}`,
           exitCode: 0,
           duration: '0.06s',
-        },
-        ...prev,
-      ])
+        }),
+      )
       showToast(`已填入 ${target.name} 的终端输入框 · 并记录到命令历史`)
     },
     [connections, openTerminal, showToast],
@@ -343,6 +357,7 @@ export default function App() {
         return (
           <Home
             connections={connections}
+            historyCount={history.length}
             onNewConnection={() => setEditingConnection(null)}
             onNavigate={(p) => navigate(p)}
             onConnect={openTerminal}
@@ -381,7 +396,9 @@ export default function App() {
           templates={commands}
           seedCommand={seed?.tabId === activeTab.id ? seed.command : undefined}
           onSeedUsed={() => setSeed(null)}
-          onRecord={(entry) => setHistory((prev) => [entry, ...prev])}
+          historySeed={historySeed === activeTab.id}
+          onHistorySeedUsed={() => setHistorySeed(null)}
+          onRecord={(entry) => setHistory((prev) => appendCommandHistory(prev, entry))}
           onToast={showToast}
         />
       )
@@ -487,7 +504,7 @@ export default function App() {
           theme={theme}
           onTheme={setTheme}
           fontSize={fontSize}
-          onFontSize={setFontSize}
+          onFontSize={(n) => setFontSize(clampTerminalFont(n))}
           onClose={() => setSettingsOpen(false)}
           onClearHistory={() => setHistory([])}
           onToast={showToast}
