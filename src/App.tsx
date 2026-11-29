@@ -5,10 +5,16 @@ import { loadState, saveState } from './storage'
 import {
   appendCommandHistory,
   clampTerminalFont,
+  clampTerminalFontWeight,
+  defaultMonitoringSettings,
   IDLE_LOCK_DEFAULT_MINUTES,
   normalizeCommandHistory,
   normalizeIdleLockMinutes,
+  normalizeMonitoringInterval,
+  normalizeMonitoringMetrics,
   TERMINAL_FONT_DEFAULT,
+  TERMINAL_FONT_WEIGHT_DEFAULT,
+  type MonitoringSettings,
 } from './mechanics'
 import {
   COMMAND_FOLDERS,
@@ -78,6 +84,19 @@ export default function App() {
   const [fontSize, setFontSize] = useState<number>(() =>
     clampTerminalFont(loadState('fontSize', TERMINAL_FONT_DEFAULT)),
   )
+  const [fontWeight, setFontWeight] = useState<number>(() =>
+    clampTerminalFontWeight(loadState('termFontWeight', TERMINAL_FONT_WEIGHT_DEFAULT)),
+  )
+  const [monitoring, setMonitoring] = useState<MonitoringSettings>(() => {
+    const base = defaultMonitoringSettings()
+    return {
+      enabled: loadState('monitoringEnabled', base.enabled),
+      intervalSeconds: normalizeMonitoringInterval(
+        loadState('monitoringIntervalSeconds', base.intervalSeconds),
+      ),
+      metrics: normalizeMonitoringMetrics(loadState('monitoringMetrics', base.metrics)),
+    }
+  })
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null)
   const toastTimer = useRef<number | null>(null)
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null)
@@ -126,6 +145,17 @@ export default function App() {
     document.documentElement.style.setProperty('--term-font', `${fontSize}px`)
     saveState('fontSize', fontSize)
   }, [fontSize])
+
+  useEffect(() => {
+    document.documentElement.style.setProperty('--term-weight', String(fontWeight))
+    saveState('termFontWeight', fontWeight)
+  }, [fontWeight])
+
+  useEffect(() => {
+    saveState('monitoringEnabled', monitoring.enabled)
+    saveState('monitoringIntervalSeconds', monitoring.intervalSeconds)
+    saveState('monitoringMetrics', monitoring.metrics)
+  }, [monitoring])
 
   useEffect(() => {
     saveState('idleLockMinutes', idleLockMinutes)
@@ -413,6 +443,7 @@ export default function App() {
           <Home
             connections={connections}
             historyCount={history.length}
+            monitoring={monitoring}
             onNewConnection={() => setEditingConnection(null)}
             onNavigate={(p) => navigate(p)}
             onConnect={openTerminal}
@@ -422,7 +453,7 @@ export default function App() {
           />
         )
     }
-  }, [commands, connections, deleteConnection, navigate, openLocalTerminal, openTerminal, openTransfer, page, sendCommand, showToast])
+  }, [commands, connections, deleteConnection, monitoring, navigate, openLocalTerminal, openTerminal, openTransfer, page, sendCommand, showToast])
 
   const tabContent = (() => {
     if (!activeTab) return pageContent
@@ -547,6 +578,16 @@ export default function App() {
           onTheme={setTheme}
           fontSize={fontSize}
           onFontSize={(n) => setFontSize(clampTerminalFont(n))}
+          fontWeight={fontWeight}
+          onFontWeight={(n) => setFontWeight(clampTerminalFontWeight(n))}
+          monitoring={monitoring}
+          onMonitoringChange={(next) =>
+            setMonitoring({
+              enabled: next.enabled,
+              intervalSeconds: normalizeMonitoringInterval(next.intervalSeconds),
+              metrics: normalizeMonitoringMetrics(next.metrics),
+            })
+          }
           idleLockMinutes={idleLockMinutes}
           onIdleLockMinutes={(minutes) => setIdleLockMinutes(normalizeIdleLockMinutes(minutes))}
           onLockNow={() => {

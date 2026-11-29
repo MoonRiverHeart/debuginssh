@@ -24,13 +24,16 @@ Every function below was opened with `core_target_open` → `native_strings_find
 `native_function_pseudocode`, and the constants that matter were re-checked with
 `native_function_disassemble` or `native_instruction_show`.
 
-Deep mode was requested, but Ghidra could not open this particular binary:
-every decompile result carries `deep_engine_unavailable` (“Ghidra's analysis
-failed … the built-in decompiler is less exact”). The pseudo-C below therefore
-comes from Craft Anything's built-in clean-room lifter. Where a number or
-comparison decides a rule it was confirmed in the disassembly, and the relevant
-instruction is quoted below. Addresses are virtual addresses in the
-unrelocated PIE image.
+Deep mode was requested and `core_target_open` was run again for this pass, but
+Ghidra still could not open this particular binary: every decompile result
+carries `deep_engine_unavailable` (“Ghidra's analysis failed … the built-in
+decompiler is less exact”). The pseudo-C below therefore comes from Craft
+Anything's built-in clean-room lifter. Where a number or comparison decides a
+rule it was confirmed in the disassembly, and the relevant instruction is quoted
+below. The monitoring and font-weight functions were read in this pass with
+`native_strings_find` → `native_function_pseudocode`, then checked with
+`native_function_disassemble` / `native_bytes_show`. Addresses are virtual
+addresses in the unrelocated PIE image.
 
 ### Functions used as evidence
 
@@ -51,8 +54,11 @@ unrelocated PIE image.
 | `0x19da500` | `app_get_ui_preferences` | default preferences: 100 % zoom, `fileterm-dark`, `classic`, `single-row` |
 | `0x20b4320` | `<LogLevel>::parse` | exactly TRACE/DEBUG/INFO/WARN/ERROR, case-insensitive |
 | `0x19edab0` | `app_set_command_send_preferences` | 200 selected tabs, send-scope values |
-| `0x1a1ed70` | `<SshConnectionDefaults>::default` | default monitoring metric order |
+| `0x1a1ed70` | `<SshConnectionDefaults>::default` | monitoring defaults: interval 1 s, empty-password off, exec on, monitoring on; two metric lists |
 | `0x19f1e90` | `resolve_profile_with_connection_defaults` | which keys are injected into a profile and the JSON types |
+| `0x19f13d0` | `default_resource_monitoring_metrics` | the exact 7 metrics enabled by default |
+| `0x19f1d60` | `default_resource_monitoring_metric_order` | the exact 11-metric display order (GPU included) |
+| `0x19ed450` | `monitoring_enabled_for_profile` | when monitoring is on: type/deviceMode/exec-channel/resource-monitoring precedence |
 | `0x2789ca0` | `ssh_config::resolve_route_into` | route builder; **at most 8 Jump Hosts**, cycle rejection |
 | `0x27892b0` | `ssh_config::resolve_route` | thin wrapper over `resolve_route_into` |
 | `0x2789500` | `ssh_config::parse_jump_spec` | `ssh://`, `user@`, `host:port`, `[ipv6]:port` grammar |
@@ -334,8 +340,15 @@ exactly three values:
 0x19e3e40  else -> 0x190      ; fallback 400
 ```
 
-The deserializer field at that offset was **not** identified with certainty, so
-the rebuild records the value but does not expose it as a setting.
+That u16 is **`terminalFontWeight`**, one of the `UiPreferencesInput` fields
+named in the serialization table at `0x402e60` (the same blob names
+`terminalFontWeight` next to `localTerminalShellPreferencesInput`). The values
+are CSS font weights, not percentages: **400 / 500 / 600**, default **400**.
+`normalize_ui_preferences` rewrites every other value to 400 rather than
+rounding it to a neighbour. The rebuild exposes exactly the three presets
+(常规 / 中等 / 半粗) and applies the value as `--term-weight` to log lines and
+the command input.
+
 The default theme id built at `0x19da500` is **`fileterm-dark`** (13 bytes),
 the variant is **`classic`**, and the tab-bar layout is **`single-row`**.
 
@@ -358,6 +371,29 @@ the variant is **`classic`**, and the tab-bar layout is **`single-row`**.
 
 The clamp itself is continuous; the settings UI offers 5 % steps
 (`UI_ZOOM_PERCENT_STEP`), which is a renderer constant.
+
+### Terminal font weight
+
+`app_get_ui_preferences` writes one 64-bit constant over `+0x758`:
+
+```
+0x19da500  mov rax, 0x101019000000064
+0x19da500  mov [r12+0x758], rax
+```
+
+Little-endian that is `u32 uiZoomPercent = 0x64 = 100`, then
+`u16 terminalFontWeight = 0x190 = 400`. `normalize_ui_preferences` accepts only:
+
+```
+0x19e3e24  movzx eax, word ptr [rbx+0x75c]
+0x19e3e2b  cmp eax, 0x190     ; 400
+0x19e3e30  cmp eax, 0x1f4     ; 500
+0x19e3e38  cmp eax, 0x258     ; 600
+0x19e3e40  else -> 0x190      ; reset to 400
+```
+
+So the rule is **400 / 500 / 600 only, default 400, otherwise 400**. It is a
+CSS font weight applied to the terminal text (`--term-weight`).
 
 ### Theme and tab layout
 
@@ -421,32 +457,92 @@ The application message is
 
 ---
 
-## 8. Monitoring defaults
+## 8. Resource monitoring defaults
 
-`SshConnectionDefaults::default` at **`0x1a1ed70`** builds the default metric
-order. The visible strings are **`load`**, **`swap`**, **`disk`** and
-**`gpuPower`** (the surrounding anonymous strings are other metrics), and the
-struct is stored with a 4-entry list plus flags.
+### Struct defaults at `0x1a1ed70`
 
-`resolve_profile_with_connection_defaults` at **`0x19f1e90`** is the merge that
-injects defaults into a profile when a key is missing. Its string table shows
-the keys it handles, in order:
+`<SshConnectionDefaults as Default>::default` builds two metric `Vec<String>`s
+and then stores a fixed struct. The tail of the function is the exact value
+table:
 
 ```
-useEmptyPassword
-enableExecChannel
-enableResourceMonitoring
-resourceMonitoringIntervalSeconds
-resourceMonitoringMetrics
-resourceMonitoringMetricOrder
-reconnectModes
-sshAgentSocketPath
-legacyAlgorithms
+0x1a1ef66  mov qword ptr [rbx+0x60], 1
+0x1a1efb1  mov dword ptr [rbx+0x68], 0x10100
 ```
 
-Each default is inserted as a JSON value only when the profile lacks the key;
-an existing value wins. This is the function that proves reconnect settings are
-per-profile and defaulted at connection-resolution time, not a global toggle.
+`resolve_profile_with_connection_defaults` at **`0x19f1e90`** reads those same
+offsets:
+
+| Offset | Field | Default |
+|---|---|---|
+| `+0x60` | `resourceMonitoringIntervalSeconds` (u64 number) | **1 second** |
+| `+0x68` | `useEmptyPassword` (bool) | **false** (`0x00`) |
+| `+0x69` | `enableExecChannel` (bool) | **true** (`0x01`) |
+| `+0x6a` | `enableResourceMonitoring` (bool) | **true** (`0x01`) |
+
+The merge inserts a default as a JSON value only when the profile lacks the key;
+an existing value wins. The same function proves reconnect/monitoring settings
+are per-profile, resolved when a connection is opened, not global toggles.
+
+### The 7 default metrics — `0x19f13d0`
+
+`default_resource_monitoring_metrics` builds a **7-entry** list, in this exact
+order (addresses resolved with `native_bytes_show`):
+
+```
+load      0x3fbe98   (4)
+cpu       0x13fc799  (3)
+memory    0x13fc79c  (6)
+swap      0x3fc6c8   (4)
+disk      0x3fed60   (4)
+processes 0x13fc7a2  (9)
+network   0x13fc7ab  (7)
+```
+
+### The 11-metric order — `0x19f1d60`
+
+`default_resource_monitoring_metric_order` builds the full display order. It is
+the 7 above plus the four GPU metrics, inserted between `disk` and `processes`:
+
+```
+load → cpu → memory → swap → disk → gpu → gpuMemory → gpuTemp → gpuPower →
+processes → network
+```
+
+GPU strings: `gpu` `0x13fc7e6` (3), `gpuMemory` `0x13fc7e9` (9), `gpuTemp`
+`0x13fc7f2` (14), `gpuPower` `0x3f9200` (8). The GPU metrics are in the order
+but **not** in the default enabled set.
+
+### When monitoring is enabled — `0x19ed450`
+
+`monitoring_enabled_for_profile` is a strict precedence chain:
+
+1. `type` must be the 3-byte string **`ssh`**; anything else returns false
+   (`0x19ed47e`, `xor 0x7373` / `xor 0x68` over `s s h`).
+2. `deviceMode == "network-device"` (14 bytes) returns false
+   (`0x19ed4c1`; the key is `deviceMode` at `0x13fc60f`).
+3. If `enableExecChannel` is present and a boolean **false**, return false
+   (`0x19ed500`).
+4. Otherwise return `enableResourceMonitoring` when present, and **true** when
+   the key is absent or not a boolean (`0x19ed52a`, `mov al, 1` before the
+   lookup).
+
+No upper bound for the interval was found in these functions; only the 1-second
+default and the positive-seconds read are claimed.
+
+### Applied in this rebuild
+
+`mechanics.ts` exports `MONITORING_DEFAULT_ENABLED`,
+`MONITORING_DEFAULT_INTERVAL_SECONDS = 1`, `MONITORING_DEFAULT_METRICS` (the 7),
+`MONITORING_METRIC_ORDER` (the 11), `MONITORING_METRIC_LABELS`,
+`normalizeMonitoringMetrics()`, `normalizeMonitoringInterval()` and
+`monitoringEnabledForProfile()`.
+
+Settings → **连接默认** has a 资源监控 block that starts from the native defaults,
+lets the interval be 1/2/5/10 s, and lists all 11 metrics as toggle chips in the
+native order (GPU four off by default). The overview shows the live
+`every Ns · n/11` summary, and the connection dialog's advanced section states the
+default (`on · 1s · 7/11`) and the two disabling conditions.
 
 ---
 
@@ -633,6 +729,12 @@ These remain UI/demo decisions and are **not** claimed as original rules:
 
 | File | Change |
 |---|---|
+| `src/mechanics.ts` | added the monitoring rules from `0x1a1ed70` / `0x19f13d0` / `0x19f1d60` / `0x19ed450`: 1-second interval, 7 default metrics, 11-metric order, enable-precedence helper; added `TERMINAL_FONT_WEIGHTS = [400, 500, 600]` and `clampTerminalFontWeight()` from `0x19da500` / `0x19e3d90` |
+| `src/App.tsx` | owns `fontWeight` and the monitoring settings, persists both, and sets `--term-weight` alongside `--term-font` |
+| `src/components/Settings.tsx` | new 终端字重 group (400 / 500 / 600 only) and 资源监控 block (on by default, 1/2/5/10 s, 11 metric chips in native order, GPU off by default) |
+| `src/components/Home.tsx` | overview shows the live `资源监控 · 每 Ns · n/11 项` line from the saved settings |
+| `src/components/ConnectionDialog.tsx` | advanced section states the native monitoring default and disabling conditions, and uses `monitoringEnabledForProfile()` so Telnet/FTP show monitoring as unavailable |
+| `src/styles.css` | `--term-weight` on log lines/command input; metric chip and font-weight styles |
 | `src/mechanics.ts` | added `IDLE_LOCK_MINUTES_ALLOWED` (the 13 native values), `IDLE_LOCK_DEFAULT_MINUTES = 0` and `normalizeIdleLockMinutes()` mirroring `normalize_config` |
 | `src/components/Settings.tsx` | new 安全 section: exact 13-value auto-lock picker, 立即锁定 action, native password rule |
 | `src/App.tsx` | persists `idleLockMinutes`, runs the idle countdown, shows the lock screen after the chosen idle time |
@@ -649,5 +751,20 @@ These remain UI/demo decisions and are **not** claimed as original rules:
 | `src/styles.css` | `select` shares the connection-field styling |
 | `dist/` | rebuilt with `npm run build` |
 
-Verification: `npm run build` (tsc + Vite) exits 0 and emits
-`dist/index.html`, `dist/assets/index-*.js` and `dist/assets/index-*.css`.
+Verification: `npm run build` (tsc + Vite) exits 0. This pass emitted
+`dist/index.html`, `dist/assets/index-CnjrVS0X.css` and
+`dist/assets/index-DjHET9sb.js`.
+
+Browser verification on the built site (`http://127.0.0.1:45533/`), driven over
+CDP:
+
+- the overview starts at `资源监控 每 1s 7/11 项`;
+- choosing **10s** changes it to `每 10s 7/11 项`;
+- enabling the **GPU** chip changes it to `每 10s 8/11 项`;
+- turning monitoring **off** shows `资源监控 已关闭`, and back **on** restores
+  `每 10s 8/11 项` (the choices persist in local storage);
+- the **终端字重** control changes the saved value to `600`, which sets the
+  `--term-weight` CSS variable used by log lines and the command input;
+- in the connection dialog, an SSH/SFTP connection shows
+  `资源监控：默认开启 · 每 1s · 7/11 项`, while Telnet shows
+  `资源监控：此连接类型不启用（原生只对 ssh 类型生效）`.

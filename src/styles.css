@@ -1915,6 +1915,7 @@ a {
   padding: 3px 20px;
   font-family: var(--font-mono);
   font-size: var(--term-font, 12.5px);
+  font-weight: var(--term-weight, 400);
   line-height: 1.72;
   color: var(--terminal-fg);
   border-left: 2px solid transparent;
@@ -2076,6 +2077,7 @@ a {
   background: transparent;
   font-family: var(--font-mono);
   font-size: var(--term-font, 12.5px);
+  font-weight: var(--term-weight, 400);
   color: var(--text);
 }
 
@@ -4335,6 +4337,66 @@ input[type='range'] {
   grid-template-columns: 1fr 1fr;
 }
 
+.choice-grid.three {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.choice-grid .choice-tile.compact small {
+  margin-left: 6px;
+  font-size: 10px;
+  color: var(--text-4);
+}
+
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 10px;
+  width: 100%;
+}
+
+.metric-chip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-input, transparent);
+  color: var(--text-3);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.metric-chip small {
+  margin-left: auto;
+  font-size: 9.5px;
+  color: var(--text-4);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.metric-chip.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.metric-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: 1px solid var(--border-2, var(--border));
+}
+
+.metric-dot.on {
+  border-color: var(--accent-2);
+  background: var(--accent-2);
+}
+
 .choice-grid.four {
   grid-template-columns: repeat(4, 1fr);
 }
@@ -6040,6 +6102,31 @@ input[type='range'] {
   white-space: nowrap;
 }
 
+.home-monitor-note {
+  max-width: 880px;
+  margin: 12px auto 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.home-monitor-note b {
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+.home-monitor-note.off {
+  color: var(--text-4);
+}
+
+.home-monitor-metrics {
+  color: var(--text-4);
+}
+
 .home-recent-card {
   margin-top: 42px;
   border: 0;
@@ -6284,5 +6371,14 @@ input[type='range'] {
   .tools-page .conn-search {
     width: 100%;
     max-width: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .choice-grid.three {
+    grid-template-columns: repeat(3, 1fr);
   }
 }

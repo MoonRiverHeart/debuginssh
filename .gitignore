@@ -10,3 +10,6 @@ src-tauri/target/
 .tools/
 
 release/
+
+# Generated on Windows by the Tauri CLI
+src-tauri/gen/schemas/windows-schema.json

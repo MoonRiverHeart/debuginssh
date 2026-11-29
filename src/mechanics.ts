@@ -54,6 +54,127 @@ export const RECONNECT_ATTEMPTS_UI_MAX = 99
 export const PORT_MIN = 1
 export const PORT_MAX = 65535
 
+/* ── Resource monitoring (0x19f13d0 / 0x19f1d60 / 0x19ed450) ─────────────── */
+
+/**
+ * `SshConnectionDefaults::default` at 0x1a1ed70 stores:
+ *   0x1a1ef66  mov qword ptr [rbx+0x60], 1        ; intervalSeconds
+ *   0x1a1efb1  mov dword ptr [rbx+0x68], 0x10100  ; 00 01 01
+ * and `resolve_profile_with_connection_defaults` at 0x19f1e90 reads those same
+ * offsets for `resourceMonitoringIntervalSeconds` (u64), `useEmptyPassword`,
+ * `enableExecChannel` and `enableResourceMonitoring`. So the defaults are:
+ * interval 1 second, empty password off, exec channel on, monitoring on.
+ */
+export const MONITORING_DEFAULT_ENABLED = true
+export const MONITORING_DEFAULT_INTERVAL_SECONDS = 1
+export const MONITORING_DEFAULT_EXEC_CHANNEL = true
+export const MONITORING_DEFAULT_USE_EMPTY_PASSWORD = false
+
+/**
+ * `default_resource_monitoring_metrics` at 0x19f13d0 builds a 7-entry list,
+ * in this exact order. The strings resolve from .rodata:
+ * "load" 0x3fbe98, "cpu" 0x13fc799, "memory" 0x13fc79c, "swap" 0x3fc6c8,
+ * "disk" 0x3fed60, "processes" 0x13fc7a2, "network" 0x13fc7ab.
+ */
+export const MONITORING_DEFAULT_METRICS = [
+  'load',
+  'cpu',
+  'memory',
+  'swap',
+  'disk',
+  'processes',
+  'network',
+] as const
+
+/**
+ * `default_resource_monitoring_metric_order` at 0x19f1d60 builds the full
+ * 11-entry order: the 7 above plus "gpu" 0x13fc7e6, "gpuMemory" 0x13fc7e9,
+ * "gpuTemp" 0x13fc7f2 and "gpuPower" 0x3f9200, placed between disk and
+ * processes. GPU metrics are in the order but not enabled by default.
+ */
+export const MONITORING_METRIC_ORDER = [
+  'load',
+  'cpu',
+  'memory',
+  'swap',
+  'disk',
+  'gpu',
+  'gpuMemory',
+  'gpuTemp',
+  'gpuPower',
+  'processes',
+  'network',
+] as const
+
+export type MonitoringMetric = (typeof MONITORING_METRIC_ORDER)[number]
+
+/** Display names only; the ids are the native strings above. */
+export const MONITORING_METRIC_LABELS: Record<MonitoringMetric, string> = {
+  load: '负载',
+  cpu: 'CPU',
+  memory: '内存',
+  swap: '交换',
+  disk: '磁盘',
+  gpu: 'GPU',
+  gpuMemory: '显存',
+  gpuTemp: 'GPU 温度',
+  gpuPower: 'GPU 功耗',
+  processes: '进程',
+  network: '网络',
+}
+
+export interface MonitoringSettings {
+  enabled: boolean
+  intervalSeconds: number
+  metrics: string[]
+}
+
+/** The default 7-item selection, in the native order. */
+export function defaultMonitoringSettings(): MonitoringSettings {
+  return {
+    enabled: MONITORING_DEFAULT_ENABLED,
+    intervalSeconds: MONITORING_DEFAULT_INTERVAL_SECONDS,
+    metrics: [...MONITORING_DEFAULT_METRICS],
+  }
+}
+
+/**
+ * Keep only known metric ids, deduplicated, in the native display order. The
+ * native order is fixed, so a user's click order never changes it.
+ */
+export function normalizeMonitoringMetrics(metrics: readonly string[]): string[] {
+  const known = new Set<string>(MONITORING_METRIC_ORDER)
+  const selected = new Set(metrics.filter((metric) => known.has(metric)))
+  return MONITORING_METRIC_ORDER.filter((metric) => selected.has(metric))
+}
+
+/** A missing interval reads as the native 1-second default. */
+export function normalizeMonitoringInterval(value: number): number {
+  const seconds = Math.round(finiteOr(value, MONITORING_DEFAULT_INTERVAL_SECONDS))
+  return seconds >= 1 ? seconds : MONITORING_DEFAULT_INTERVAL_SECONDS
+}
+
+export interface MonitoringProfileLike {
+  type: string
+  deviceMode?: string
+  enableExecChannel?: boolean
+  enableResourceMonitoring?: boolean
+}
+
+/**
+ * Mirrors `monitoring_enabled_for_profile` at 0x19ed450:
+ *   0x19ed47e  type must be the 3-byte string "ssh", else false;
+ *   0x19ed4c1  deviceMode == "network-device" (14 bytes) -> false;
+ *   0x19ed500  enableExecChannel present and false -> false;
+ *   0x19ed52a  otherwise return enableResourceMonitoring, defaulting to true.
+ */
+export function monitoringEnabledForProfile(profile: MonitoringProfileLike): boolean {
+  if (profile.type !== 'ssh') return false
+  if (profile.deviceMode === 'network-device') return false
+  if (profile.enableExecChannel === false) return false
+  return profile.enableResourceMonitoring !== false
+}
+
 /* ── SSH routes and jump hosts (0x2789ca0) ────────────────────────────────── */
 
 /**
@@ -146,6 +267,17 @@ export const UI_ZOOM_STEP = 5
 export const TERMINAL_FONT_DEFAULT = 12
 export const TERMINAL_FONT_MIN = 8
 export const TERMINAL_FONT_MAX = 28
+
+/**
+ * `app_get_ui_preferences` at 0x19da500 writes the 64-bit constant
+ * 0x010101900000064 at +0x758: u32 zoom = 100, then u16 = 0x190 (400).
+ * `normalize_ui_preferences` at 0x19e3d90 accepts only 0x190 / 0x1f4 / 0x258
+ * (400 / 500 / 600) for that field and otherwise rewrites it to 0x190. The
+ * field is `terminalFontWeight` from the UiPreferences schema, so the rebuild
+ * exposes exactly those three CSS font weights and defaults to 400.
+ */
+export const TERMINAL_FONT_WEIGHT_DEFAULT = 400
+export const TERMINAL_FONT_WEIGHTS = [400, 500, 600] as const
 
 export const DEFAULT_THEME_ID = 'fileterm-dark'
 export const DEFAULT_THEME_VARIANT = 'classic'
@@ -356,6 +488,18 @@ export function clampTerminalFont(value: number): number {
     TERMINAL_FONT_MIN,
     TERMINAL_FONT_MAX,
   )
+}
+
+/**
+ * Mirrors 0x19e3d90's 0x190 / 0x1f4 / 0x258 test: only 400, 500 and 600 are
+ * accepted; every other value is normalised to 400 (never rounded to a
+ * neighbour).
+ */
+export function clampTerminalFontWeight(value: number): number {
+  const weight = Math.round(finiteOr(value, TERMINAL_FONT_WEIGHT_DEFAULT))
+  return (TERMINAL_FONT_WEIGHTS as readonly number[]).includes(weight)
+    ? weight
+    : TERMINAL_FONT_WEIGHT_DEFAULT
 }
 
 /** LogLevel::parse at 0x20b4320 is case-insensitive over these five names. */

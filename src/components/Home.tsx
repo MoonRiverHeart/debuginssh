@@ -9,11 +9,17 @@ import {
   SquareTerminal,
 } from 'lucide-react'
 import type { Connection } from '../types'
+import {
+  MONITORING_METRIC_LABELS,
+  MONITORING_METRIC_ORDER,
+  type MonitoringSettings,
+} from '../mechanics'
 import { StatusDot, TypeBadge } from './ui'
 
 export function Home({
   connections,
   historyCount,
+  monitoring,
   onNewConnection,
   onNavigate,
   onConnect,
@@ -22,6 +28,7 @@ export function Home({
 }: {
   connections: Connection[]
   historyCount: number
+  monitoring: MonitoringSettings
   onNewConnection: () => void
   onNavigate: (p: 'connections' | 'commands' | 'home') => void
   onConnect: (c: Connection) => void
@@ -81,6 +88,23 @@ export function Home({
                 <small>命令历史</small>
               </span>
             </div>
+          </div>
+          <div className={`home-monitor-note ${monitoring.enabled ? '' : 'off'}`}>
+            <Activity size={13} />
+            <b>资源监控</b>
+            {monitoring.enabled ? (
+              <>
+                <span>每 {monitoring.intervalSeconds}s</span>
+                <span className="home-monitor-metrics">
+                  {monitoring.metrics.length}/{MONITORING_METRIC_ORDER.length} 项 ·{' '}
+                  {monitoring.metrics.slice(0, 4).map((metric) =>
+                    MONITORING_METRIC_LABELS[metric as keyof typeof MONITORING_METRIC_LABELS] ?? metric,
+                  ).join(' / ')}
+                </span>
+              </>
+            ) : (
+              <span>已关闭</span>
+            )}
           </div>
         </section>
 

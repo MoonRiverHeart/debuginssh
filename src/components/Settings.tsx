@@ -13,11 +13,15 @@ import {
 } from 'lucide-react'
 import {
   clampTerminalFont,
+  clampTerminalFontWeight,
   COMMAND_HISTORY_LIMIT,
   COMMAND_HISTORY_UI_LIMIT,
   IDLE_LOCK_MINUTES_ALLOWED,
   KEEPALIVE_INTERVAL_DEFAULT,
   KEEPALIVE_MAX_MISSES_DEFAULT,
+  MONITORING_DEFAULT_INTERVAL_SECONDS,
+  MONITORING_METRIC_LABELS,
+  MONITORING_METRIC_ORDER,
   normalizePort,
   RECONNECT_ATTEMPTS_UI_MAX,
   RECONNECT_BACKOFF_EXPONENT_CAP,
@@ -31,10 +35,15 @@ import {
   resolveReconnectPolicy,
   TERMINAL_FONT_MAX,
   TERMINAL_FONT_MIN,
+  TERMINAL_FONT_WEIGHT_DEFAULT,
+  TERMINAL_FONT_WEIGHTS,
+  type MonitoringSettings,
 } from '../mechanics'
 import { loadState, saveState } from '../storage'
 
 const FONT_PRESETS = [12, 13, 14, 15, 16]
+const FONT_WEIGHT_LABELS: Record<number, string> = { 400: '常规', 500: '中等', 600: '半粗' }
+const MONITORING_INTERVAL_PRESETS = [1, 2, 5, 10]
 const INTERVAL_PRESETS = [15, 30, 60, 120]
 const MISS_PRESETS = [2, 3, 5, 8]
 const RECONNECT_INITIAL_PRESETS = [500, 1000, 2000, 5000]
@@ -136,6 +145,10 @@ export function Settings({
   onTheme,
   fontSize,
   onFontSize,
+  fontWeight,
+  onFontWeight,
+  monitoring,
+  onMonitoringChange,
   idleLockMinutes,
   onIdleLockMinutes,
   onLockNow,
@@ -147,6 +160,10 @@ export function Settings({
   onTheme: (t: 'dark' | 'light') => void
   fontSize: number
   onFontSize: (n: number) => void
+  fontWeight: number
+  onFontWeight: (n: number) => void
+  monitoring: MonitoringSettings
+  onMonitoringChange: (next: MonitoringSettings) => void
   idleLockMinutes: number
   onIdleLockMinutes: (minutes: number) => void
   onLockNow: () => void
@@ -233,6 +250,17 @@ export function Settings({
     setFontDraft(String(next))
     setCustomFont(false)
     onToast(`终端字号已设为 ${next}px`)
+  }
+
+  function updateMonitoring(patch: Partial<MonitoringSettings>) {
+    onMonitoringChange({ ...monitoring, ...patch })
+  }
+
+  function toggleMonitoringMetric(metric: string) {
+    const selected = monitoring.metrics.includes(metric)
+      ? monitoring.metrics.filter((value) => value !== metric)
+      : [...monitoring.metrics, metric]
+    updateMonitoring({ metrics: selected })
   }
 
   return (
@@ -354,6 +382,31 @@ export function Settings({
             ) : null}
             <div className="setting-note">
               <Terminal size={12} /> 日志行会跟着缩放，命令历史也使用同一字号。
+            </div>
+          </section>
+
+          <section className="setting-group">
+            <div className="setting-group-head">
+              <h3>终端字重</h3>
+              <span>当前 {fontWeight}</span>
+            </div>
+            <div className="choice-grid three">
+              {TERMINAL_FONT_WEIGHTS.map((weight) => (
+                <button
+                  type="button"
+                  key={weight}
+                  data-testid={`font-weight-${weight}`}
+                  className={`choice-tile compact ${fontWeight === weight ? 'on' : ''}`}
+                  aria-pressed={fontWeight === weight}
+                  onClick={() => onFontWeight(clampTerminalFontWeight(weight))}
+                >
+                  {FONT_WEIGHT_LABELS[weight]}
+                  <small className="mono">{weight}</small>
+                </button>
+              ))}
+            </div>
+            <div className="setting-note">
+              原版只接受 400 / 500 / 600，保存的其他值会归一为 {TERMINAL_FONT_WEIGHT_DEFAULT}（常规）。
             </div>
           </section>
 
@@ -612,6 +665,92 @@ export function Settings({
                     </span>
                   ))}
                 </div>
+              </div>
+            </> : null}
+
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>资源监控</span>
+                <small>
+                  原版默认开启 · 每 {MONITORING_DEFAULT_INTERVAL_SECONDS}s ·{' '}
+                  {monitoring.metrics.length}/{MONITORING_METRIC_ORDER.length} 项
+                </small>
+              </div>
+              <div className="choice-grid two inline-choices">
+                <button
+                  type="button"
+                  data-testid="monitoring-on"
+                  className={`choice-tile compact ${monitoring.enabled ? 'on' : ''}`}
+                  aria-pressed={monitoring.enabled}
+                  onClick={() => updateMonitoring({ enabled: true })}
+                >
+                  开启
+                </button>
+                <button
+                  type="button"
+                  data-testid="monitoring-off"
+                  className={`choice-tile compact ${!monitoring.enabled ? 'on' : ''}`}
+                  aria-pressed={!monitoring.enabled}
+                  onClick={() => updateMonitoring({ enabled: false })}
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+
+            {monitoring.enabled ? <>
+              <div className="setting-inline">
+                <div className="setting-inline-label">
+                  <span>采样间隔</span>
+                  <small>默认 1 秒 · 当前每 {monitoring.intervalSeconds}s</small>
+                </div>
+                <div className="choice-grid four inline-choices">
+                  {MONITORING_INTERVAL_PRESETS.map((seconds) => (
+                    <button
+                      type="button"
+                      key={seconds}
+                      data-testid={`monitoring-interval-${seconds}`}
+                      className={`choice-tile compact ${monitoring.intervalSeconds === seconds ? 'on' : ''}`}
+                      aria-pressed={monitoring.intervalSeconds === seconds}
+                      onClick={() => updateMonitoring({ intervalSeconds: seconds })}
+                    >
+                      {seconds}s
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="setting-inline">
+                <div className="setting-inline-label">
+                  <span>监控指标</span>
+                  <small>默认 7 项；GPU 四项在原生顺序里但默认关闭</small>
+                </div>
+                <div className="metric-grid">
+                  {MONITORING_METRIC_ORDER.map((metric) => {
+                    const on = monitoring.metrics.includes(metric)
+                    return (
+                      <button
+                        type="button"
+                        key={metric}
+                        data-testid={`monitoring-metric-${metric}`}
+                        className={`metric-chip ${on ? 'on' : ''}`}
+                        aria-pressed={on}
+                        onClick={() => toggleMonitoringMetric(metric)}
+                      >
+                        <span className={`metric-dot ${on ? 'on' : ''}`} />
+                        {MONITORING_METRIC_LABELS[metric]}
+                        <small className="mono">{metric}</small>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="setting-note">
+                原生规则：type 必须是 ssh，deviceMode 不能是 network-device；
+                enableExecChannel=false 时监控关闭；enableResourceMonitoring 缺省视为开启。
+                指标顺序固定为 load → cpu → memory → swap → disk → gpu → gpuMemory → gpuTemp →
+                gpuPower → processes → network。
               </div>
             </> : null}
 

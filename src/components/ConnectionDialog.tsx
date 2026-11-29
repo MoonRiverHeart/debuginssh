@@ -12,6 +12,10 @@ import {
 import type { Connection, ProxyRule } from '../types'
 import {
   MAX_JUMP_HOSTS,
+  MONITORING_DEFAULT_INTERVAL_SECONDS,
+  MONITORING_DEFAULT_METRICS,
+  MONITORING_METRIC_ORDER,
+  monitoringEnabledForProfile,
   normalizeJumpHost,
   normalizePort,
   parseJumpHosts,
@@ -77,6 +81,14 @@ export function ConnectionDialog({
 
   const set = <K extends keyof Connection>(key: K, value: Connection[K]) =>
     setForm((current) => ({ ...current, [key]: value }))
+
+  // Mirrors monitoring_enabled_for_profile (0x19ed450): only ssh profiles can
+  // be monitored, and exec must be available.
+  const monitoringSupported = monitoringEnabledForProfile({
+    type: form.type === 'SSH/SFTP' ? 'ssh' : form.type.toLowerCase(),
+    enableExecChannel: true,
+    enableResourceMonitoring: true,
+  })
 
   function changeType(type: Connection['type']) {
     setForm((current) => {
@@ -359,6 +371,17 @@ export function ConnectionDialog({
                 <div className="conn-foot-hint" style={{ gridColumn: '1 / -1' }}>
                   自动重连：{RECONNECT_MODE_DEFAULT === 'none' ? '默认关闭（none）' : RECONNECT_MODE_DEFAULT}
                   <span style={{ color: 'var(--text-4)' }}> · 可在设置 → 连接默认中开启</span>
+                </div>
+                <div className="conn-foot-hint" style={{ gridColumn: '1 / -1' }}>
+                  {monitoringSupported ? (
+                    <>
+                      资源监控：默认开启 · 每 {MONITORING_DEFAULT_INTERVAL_SECONDS}s ·{' '}
+                      {MONITORING_DEFAULT_METRICS.length}/{MONITORING_METRIC_ORDER.length} 项
+                      <span style={{ color: 'var(--text-4)' }}> · 网络设备与关闭 exec 通道的配置不受监控</span>
+                    </>
+                  ) : (
+                    <>资源监控：此连接类型不启用（原生只对 ssh 类型生效）</>
+                  )}
                 </div>
               </div>
             ) : null}
