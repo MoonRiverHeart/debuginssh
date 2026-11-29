@@ -27,8 +27,23 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - name: Package static web build
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cd dist
+          zip -qr ../DebugInSSH-web.zip .
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: web
+          path: DebugInSSH-web.zip
       - uses: actions/configure-pages@v5
         if: github.ref == 'refs/heads/main'
+        # A brand-new repository has no Pages site yet, and the workflow token
+        # cannot create one (it needs the admin "Pages: write" permission).
+        # deploy-pages can create it on its first artifact deployment, so don't
+        # fail the whole web job when this enablement probe is refused.
+        continue-on-error: true
         with:
           enablement: true
       - uses: actions/upload-pages-artifact@v3
@@ -147,4 +162,11 @@ jobs:
         with:
           name: DebugInSSH ${{ github.ref_name }}
           generate_release_notes: true
-          files: artifacts/**/*
+          files: |
+            artifacts/**/*.msi
+            artifacts/**/*.exe
+            artifacts/**/*.deb
+            artifacts/**/*.rpm
+            artifacts/**/*.AppImage
+            artifacts/**/DebugInSSH-local-service-*
+            artifacts/**/DebugInSSH-web.zip
