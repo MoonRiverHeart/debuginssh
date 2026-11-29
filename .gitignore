@@ -8,3 +8,5 @@ src-tauri/target/
 *.tsbuildinfo
 
 .tools/
+
+release/
