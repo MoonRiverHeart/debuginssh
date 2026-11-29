@@ -68,7 +68,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
       - name: Build Tauri bundle
-        run: npm run tauri -- build
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            npm run tauri -- build --bundles msi,nsis
+          else
+            npm run tauri -- build --bundles deb,rpm,appimage
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: debuginssh-${{ runner.os }}
@@ -83,7 +89,7 @@ jobs:
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [web, desktop]
+    needs: [desktop]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -91,5 +97,6 @@ jobs:
           path: artifacts
       - uses: softprops/action-gh-release@v2
         with:
+          name: DebugInSSH ${{ github.ref_name }}
           generate_release_notes: true
           files: artifacts/**/*
