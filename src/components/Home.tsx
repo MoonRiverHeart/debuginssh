@@ -1,6 +1,9 @@
+import type { ReactNode } from 'react'
 import {
   Activity,
   ArrowRight,
+  BookOpen,
+  Command,
   FolderSync,
   History,
   Layers,
@@ -14,14 +17,19 @@ import {
   MONITORING_METRIC_LABELS,
   MONITORING_METRIC_ORDER,
   type MonitoringSettings,
+  type OverviewPreferences,
+  type OverviewSection,
 } from '../mechanics'
 import { StatusDot, TypeBadge } from './ui'
 import type { BridgeState } from './BridgeDialog'
+
+const DOCS_URL = 'https://github.com/MoonRiverHeart/debuginssh#readme'
 
 export function Home({
   connections,
   historyCount,
   monitoring,
+  overview,
   onNewConnection,
   onNavigate,
   onConnect,
@@ -33,6 +41,7 @@ export function Home({
   connections: Connection[]
   historyCount: number
   monitoring: MonitoringSettings
+  overview: OverviewPreferences
   onNewConnection: () => void
   onNavigate: (p: 'connections' | 'commands' | 'home') => void
   onConnect: (c: Connection) => void
@@ -46,46 +55,10 @@ export function Home({
   const online = connections.filter((c) => c.status === 'online').length
   const groupCount = new Set(connections.map((c) => c.group)).size
 
-  return (
-    <div className="home home-clean">
-      <div className="home-inner">
-        <section className="home-hero clean">
-          <h1 className="home-title">欢迎使用 DebugInSSH</h1>
-          <div className="home-actions">
-            <button type="button" className="btn btn-light home-action" onClick={onNewConnection}>
-              <Plus size={20} />
-              新建连接
-            </button>
-            <button type="button" className="btn btn-ghost home-action" onClick={() => onLocalTerminal(false)}>
-              <SquareTerminal size={20} />
-              本地终端
-            </button>
-            <button type="button" className="btn btn-ghost home-action" onClick={onOpenTransfer}>
-              <FolderSync size={20} />
-              文件传输
-            </button>
-          </div>
-          {bridge ? (
-            <button type="button" className={`home-bridge ${bridge}`} onClick={onOpenBridge}>
-              <span className="home-bridge-dot" />
-              <PlugZap size={16} />
-              <span className="home-bridge-copy">
-                <b>
-                  {bridge === 'online'
-                    ? '本地连接服务已就绪'
-                    : bridge === 'checking'
-                      ? '正在检测本地连接服务…'
-                      : '网页版需要一键启动本地服务'}
-                </b>
-                <small>
-                  {bridge === 'online'
-                    ? '现在可以登录真实服务器、执行命令和传文件'
-                    : '第一次下载一次，之后随电脑启动，网页会自动连上'}
-                </small>
-              </span>
-              <ArrowRight size={15} className="home-bridge-arrow" />
-            </button>
-          ) : null}
+  function renderSection(id: OverviewSection): ReactNode {
+    if (id === 'stats') {
+      return (
+        <section className="home-section home-stats-section" key={id}>
           <div className="home-stats-row">
             <div className="home-stat">
               <span className="home-stat-icon"><Server size={18} /></span>
@@ -134,8 +107,12 @@ export function Home({
             )}
           </div>
         </section>
+      )
+    }
 
-        <section className="home-section home-recent-card">
+    if (id === 'recent') {
+      return (
+        <section className="home-section home-recent-card" key={id}>
           <div className="section-head">
             <h2 className="section-title">最近连接</h2>
             <button
@@ -179,6 +156,139 @@ export function Home({
             ))}
           </div>
         </section>
+      )
+    }
+
+    if (id === 'allConnections') {
+      if (connections.length === 0) return null
+      return (
+        <section className="home-section home-all-card" key={id}>
+          <div className="section-head">
+            <h2 className="section-title">全部连接</h2>
+            <span className="section-sub">{connections.length} 个连接</span>
+            <button
+              type="button"
+              className="section-link"
+              onClick={() => onNavigate('connections')}
+            >
+              管理 <ArrowRight size={13} />
+            </button>
+          </div>
+          <div className="home-conn-chips">
+            {connections.map((c) => (
+              <button
+                type="button"
+                className={`home-conn-chip ${c.status}`}
+                key={c.id}
+                onClick={() => onConnect(c)}
+                title={`连接 ${c.name}`}
+              >
+                <StatusDot status={c.status} />
+                <span className="home-conn-name">{c.name}</span>
+                <small className="mono">{c.host}</small>
+              </button>
+            ))}
+          </div>
+        </section>
+      )
+    }
+
+    return (
+      <section className="home-section home-quick-card" key={id}>
+        <div className="section-head">
+          <h2 className="section-title">快速操作</h2>
+          <span className="section-sub">常用入口</span>
+        </div>
+        <div className="home-quick-grid">
+          <button type="button" className="home-tile" onClick={() => onLocalTerminal(false)}>
+            <span className="home-tile-icon"><SquareTerminal size={18} /></span>
+            <span className="home-tile-copy">
+              <b>本地终端</b>
+              <small>运行本机 Shell，以及常用的 CLI 工具</small>
+            </span>
+            <ArrowRight size={14} className="home-tile-arrow" />
+          </button>
+          <button type="button" className="home-tile" onClick={() => onNavigate('commands')}>
+            <span className="home-tile-icon"><Command size={18} /></span>
+            <span className="home-tile-copy">
+              <b>命令管理器</b>
+              <small>管理你的快捷命令模板</small>
+            </span>
+            <ArrowRight size={14} className="home-tile-arrow" />
+          </button>
+          <button type="button" className="home-tile" onClick={() => onNavigate('connections')}>
+            <span className="home-tile-icon"><Server size={18} /></span>
+            <span className="home-tile-copy">
+              <b>连接管理器</b>
+              <small>管理所有连接配置</small>
+            </span>
+            <ArrowRight size={14} className="home-tile-arrow" />
+          </button>
+          <button
+            type="button"
+            className="home-tile"
+            onClick={() => window.open(DOCS_URL, '_blank', 'noopener,noreferrer')}
+          >
+            <span className="home-tile-icon"><BookOpen size={18} /></span>
+            <span className="home-tile-copy">
+              <b>查看文档</b>
+              <small>获取使用帮助和指南</small>
+            </span>
+            <ArrowRight size={14} className="home-tile-arrow" />
+          </button>
+        </div>
+      </section>
+    )
+  }
+
+  return (
+    <div className="home home-clean">
+      <div className="home-inner">
+        <section className="home-hero clean">
+          <h1 className="home-title">欢迎使用 DebugInSSH</h1>
+          <p className="home-sub">强大的终端管理工具，让远程连接更简单高效</p>
+          <div className="home-actions">
+            <button type="button" className="btn btn-light home-action" onClick={onNewConnection}>
+              <Plus size={20} />
+              新建连接
+            </button>
+            <button type="button" className="btn btn-ghost home-action" onClick={() => onNavigate('connections')}>
+              <PlugZap size={20} />
+              连接管理器
+            </button>
+            <button type="button" className="btn btn-ghost home-action" onClick={() => onLocalTerminal(false)}>
+              <SquareTerminal size={20} />
+              本地终端
+            </button>
+            <button type="button" className="btn btn-ghost home-action" onClick={onOpenTransfer}>
+              <FolderSync size={20} />
+              文件传输
+            </button>
+          </div>
+          {bridge ? (
+            <button type="button" className={`home-bridge ${bridge}`} onClick={onOpenBridge}>
+              <span className="home-bridge-dot" />
+              <PlugZap size={16} />
+              <span className="home-bridge-copy">
+                <b>
+                  {bridge === 'online'
+                    ? '本地连接服务已就绪'
+                    : bridge === 'checking'
+                      ? '正在检测本地连接服务…'
+                      : '网页版需要一键启动本地服务'}
+                </b>
+                <small>
+                  {bridge === 'online'
+                    ? '现在可以登录真实服务器、执行命令和传文件'
+                    : '第一次下载一次，之后随电脑启动，网页会自动连上'}
+                </small>
+              </span>
+              <ArrowRight size={15} className="home-bridge-arrow" />
+            </button>
+          ) : null}
+        </section>
+
+        {overview.order.map((id) => (overview.visible[id] ? renderSection(id) : null))}
       </div>
     </div>
   )

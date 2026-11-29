@@ -35,6 +35,16 @@ below. The monitoring and font-weight functions were read in this pass with
 `native_function_disassemble` / `native_bytes_show`. Addresses are virtual
 addresses in the unrelocated PIE image.
 
+### Latest pass (overview section model)
+
+The newest decompilation pass decoded the overview page's section model, which
+the earlier passes had not recovered: the four visibility booleans and the
+section-order vector in `UiPreferences`, their defaults, and the filter /
+dedupe / append normalizer. The functions and field offsets are recorded in
+§16. This pass also added the 快速操作 grid and the 全部连接 section to the
+rebuilt overview, and verified the ordering, hiding and normalization rules in
+a browser.
+
 ### This pass (audit, then rebuild)
 
 The functions that decide the values used by the rebuilt screens were opened
@@ -354,7 +364,7 @@ stores are:
 
 ```
 *(u32 *)(r12+0x738) = 0
-*(u64 *)(r12+0x758) = 0x010101900000064
+*(u64 *)(r12+0x758) = 0x101019000000064
 ```
 
 Little-endian at `+0x758`: `u32 uiZoomPercent = 0x64 = 100`, then a `u16`
@@ -785,6 +795,9 @@ These remain UI/demo decisions and are **not** claimed as original rules:
 - **No real SSH/SFTP transport in the browser build.** Connections, file
   listings and log lines remain deterministic demo data.
 
+The overview section model (four `overviewShow*` booleans, `overviewSectionOrder`
+and its normalizer) was decoded in the latest pass — see §16.
+
 ---
 
 ## 13. Changes made in earlier passes
@@ -888,3 +901,126 @@ Build changes for this pass:
 - 随网页一起下载的 Linux 本地服务包静态链接 OpenSSL 3，只依赖 glibc、libz 和 libgcc；CI 在 Ubuntu 24.04 上构建的发布资产使用系统 OpenSSL 3。两者都不需要用户安装 OpenSSL 开发包。
 
 这一段是重建版为解决「浏览器不能启动本地程序」增加的能力，不属于原程序反编译出的行为。
+
+## 16. 概览区块：顺序与开关（UiPreferences）
+
+原程序的「新建标签」页不是写死的布局，而是由 `UiPreferences` 里的
+`overviewSectionOrder` 和四个 `overviewShow*` 布尔值驱动。这一节是本次
+反编译新解出的规则；`app/src/mechanics.ts` 中的
+`OVERVIEW_SECTIONS` / `DEFAULT_OVERVIEW_SECTION_ORDER` /
+`normalizeOverviewSectionOrder()` 就是它的实现。
+
+### 16.1 字段、偏移与原生默认值
+
+`app_get_ui_preferences`（`0x19da500`）在函数末尾把默认值直接写进返回结构：
+
+```
++0x758  u64 0x101019000000064   →  u32 uiZoomPercent = 100
+                                   u16 terminalFontWeight = 400
+                                   +0x75e = 1, +0x75f = 1
++0x760  u8  1                    →  showMacosMenuBarIcon = true
++0x761  u32 0                    →  terminalZoomLocked / uiZoomLocked /
+                                   rememberWindowSize / compactTabBar = false
++0x765  u32 0x01010101           →  filePanelRememberRatio = true
+                                   overviewShowStats = true
+                                   overviewShowRecent = true
+                                   overviewShowAllConnections = true
++0x769  u16 0x0201               →  overviewShowQuickActions = true
+```
+
+字段名与偏移由 `UiPreferences` 的序列化器 `0x198a390` 确认：它依次取
+`[rbx+0x766]`、`[rbx+0x767]`、`[rbx+0x768]`、`[rbx+0x769]`（指令
+`0x198b754` / `0x198b779` / `0x198b79e` / `0x198b7c3`），对应的键分别是
+`overviewShowStats` / `overviewShowRecent` / `overviewShowAllConnections` /
+`overviewShowQuickActions`（`.rodata` 的 `0x403532` / `0x403543` /
+`0x403555` / `0x40356f`）。同一序列化器还确认：
+
+| 偏移 | JSON 键 | 原生默认 | 重建版用途 |
+|---|---|---|---|
+| `+0x758` | `uiZoomPercent` | `100` | 界面缩放（80–200，见 §6） |
+| `+0x75c` | `terminalFontWeight` | `400` | 终端字重，仅 400/500/600（§6） |
+| `+0x760` | `showMacosMenuBarIcon` | `true` | macOS 菜单栏图标，网页版不适用 |
+| `+0x761` | `terminalZoomLocked` | `false` | 终端缩放锁定，网页版不适用 |
+| `+0x762` | `uiZoomLocked` | `false` | 界面缩放锁定，网页版不适用 |
+| `+0x763` | `rememberWindowSize` | `false` | 记住窗口大小，网页版不适用 |
+| `+0x764` | `compactTabBar` | `false` | 紧凑标签栏；当前使用 `single-row` |
+| `+0x5c8` | `tabBarLayout` | `"single-row"` | 标签栏布局，见 §6 |
+| `+0x765` | `filePanelRememberRatio` | `true` | 记住文件面板比例 |
+| `+0x766` | `overviewShowStats` | `true` | 概览：统计条 |
+| `+0x767` | `overviewShowRecent` | `true` | 概览：最近连接 |
+| `+0x768` | `overviewShowAllConnections` | `true` | 概览：全部连接 |
+| `+0x769` | `overviewShowQuickActions` | `true` | 概览：快速操作 |
+| `+0x720` | `overviewSectionOrder` | `["stats","recent","allConnections","quickActions"]` | 概览区块顺序 |
+
+### 16.2 默认顺序：四个字符串从哪来
+
+`default_overview_section_order`（`0x19ed430`）只是把 `0x34ed950` 处的
+`&[&str]` 交给 `Vec<String>` 的收集器。该数组是 4 个 `(&str, len)`：
+
+| 指针 | 长度 | 字符串 |
+|---|---|---|
+| `0x13fc5ea` | 5 | `stats` |
+| `0x13fc5ef` | 6 | `recent` |
+| `0x13fc5f5` | 14 | `allConnections` |
+| `0x13fc603` | 12 | `quickActions` |
+
+指针取自 `.data.rel.ro` 的 `R_X86_64_RELATIVE` 重定位（`0x34ed950` /
+`0x34ed960` / `0x34ed970` / `0x34ed980`）；四个字符串在
+`0x13fc5ea` 起连续存放，字节为 `statsrecentallConnectionsquickActions`。
+注意是 **camelCase** 的 `allConnections` / `quickActions`，不是连字符形式。
+
+### 16.3 归一化规则（`normalize_ui_preferences`，`0x19e3d90`）
+
+读取已保存的顺序后，函数在 `0x19e4e60`–`0x19e53a0` 之间重建向量：
+
+1. 只接受四个 id：先按长度 5 / 6 / 14 / 12 走 `0x3fa8a8` 的跳转表，
+   再逐字节比较 `stats`、`recent`、`allConnections`、`quickActions`。
+2. 未知值直接丢弃。
+3. 重复值也丢弃：每加入一项之前，用 `bcmp` 扫描已保留的向量。
+4. 四个 id 中缺少的，按原生默认顺序 `stats → recent → allConnections →
+   quickActions` 追加（`0x19e512f` 追加 `stats`，随后依次追加其余三项）。
+5. 结果恒为 4 项且互不重复；顺序是「用户保存的合法相对顺序 + 缺失项补在末尾」。
+
+等价的 TypeScript：
+
+```ts
+const out: OverviewSection[] = []
+for (const id of saved) {
+  if (VALID.includes(id) && !out.includes(id)) out.push(id)
+}
+for (const id of DEFAULT_ORDER) {
+  if (!out.includes(id)) out.push(id)
+}
+```
+
+四个可见性布尔值彼此独立：即使某个区块被隐藏，它仍保留在顺序数组里；
+重新打开开关时回到原来的位置。
+
+### 16.4 重建版怎么用
+
+| 位置 | 行为 |
+|---|---|
+| `src/mechanics.ts` | `OVERVIEW_SECTIONS` = 四个原生 id；`DEFAULT_OVERVIEW_SECTION_ORDER`；`normalizeOverviewSectionOrder()` 实现上面的过滤/去重/补齐；`defaultOverviewPreferences()` 四个开关全开；`normalizeOverviewPreferences()` 读取旧存档并修正；`moveOverviewSection()` / `toggleOverviewSection()` |
+| `src/App.tsx` | `overview` 设置在 `localStorage` 的 `debuginssh.v3.overviewPreferences`，读写都经过归一化；并已加入首页渲染的依赖，改开关立即生效 |
+| `src/components/Home.tsx` | 欢迎标题和四个主按钮保持固定（原程序也是标题 + 主按钮在上），下面按 `overview.order` 渲染：`stats` 统计条 + 资源监控摘要、`recent` 最近连接、`allConnections` 全部连接（没有连接时不显示空区块）、`quickActions` 快速操作（本地终端 / 命令管理器 / 连接管理器 / 查看文档四个入口，对应原程序截图中的「快速操作」） |
+| `src/components/Settings.tsx` | 新增「概览」设置组：四行开关 + 上移/下移按钮；说明文字直接写出原生 id 与补齐规则 |
+| `src/styles.css` | 区块间距、全部连接的 chip、2×2 快速操作网格、窄屏单列 |
+
+原程序的「快速操作」区块（`quickActions`）和欢迎区的主按钮是两回事：
+`checks/win5-new.png` 里上方是「新建连接 / 连接管理器 / 本地终端」，
+下方单独有「快速操作」四宫格。重建版按这个结构放置，因此
+`quickActions` 不是主按钮组，而是页面底部的快速操作卡片。
+
+### 16.5 验证
+
+- `npm run build` 通过（tsc + Vite）；产物为
+  `dist/assets/index-BWivwnmX.css` 与 `dist/assets/index-D7VbZ6yf.js`。
+- 在 1440×1000 的浏览器中：默认顺序为统计条 → 最近连接 → 全部连接 →
+  快速操作；隐藏「快速操作」后该区块消失；把「快速操作」上移后顺序变为
+  统计条 → 最近连接 → 快速操作 → 全部连接。
+- 故意写入非法存档 `order: ["recent","bogus","recent"]` 后刷新，读回
+  `["recent","stats","allConnections","quickActions"]`，且
+  `visible.stats=false` 仍然生效（统计条不渲染）。
+- 390 px 宽度下快速操作变为单列、全部连接 chip 占满一行，页面可纵向滚动，
+  没有横向溢出；浅色和深色主题都使用现有 CSS 变量，截图见
+  `checks/overview-*.png`。

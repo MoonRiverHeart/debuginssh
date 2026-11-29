@@ -7493,3 +7493,184 @@ input[type='range'] {
     align-items: stretch;
   }
 }
+
+/* Overview preferences (native UiPreferences +0x720 / +0x766..+0x769) */
+.home.home-clean .home-stats-section {
+  width: 100%;
+  margin: 32px auto 0;
+}
+
+.home.home-clean .home-stats-section .home-stats-row {
+  margin-top: 0;
+}
+
+.home.home-clean .home-all-card,
+.home.home-clean .home-quick-card {
+  width: 100%;
+  max-width: 880px;
+  margin: 32px auto 0;
+}
+
+.home.home-clean .home-all-card .section-head,
+.home.home-clean .home-quick-card .section-head {
+  justify-content: center;
+  gap: 14px;
+  padding-bottom: 13px;
+}
+
+.home-conn-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.home-conn-chip {
+  min-width: 0;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--panel) 45%, transparent);
+  color: var(--text-3);
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.home-conn-chip:hover {
+  background: color-mix(in srgb, var(--panel) 80%, transparent);
+  border-color: var(--border-strong);
+}
+
+.home-conn-name {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-conn-chip small {
+  color: var(--text-4);
+  font-size: 10.5px;
+}
+
+.home-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  text-align: left;
+}
+
+.overview-order-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.overview-order-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.overview-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-input, transparent);
+  color: var(--text-3);
+  text-align: left;
+  cursor: pointer;
+}
+
+.overview-toggle.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.overview-order-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.overview-order-copy b {
+  font-size: 12px;
+  font-weight: 550;
+  color: inherit;
+}
+
+.overview-order-copy small {
+  color: var(--text-4);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overview-order-moves {
+  display: flex;
+  gap: 4px;
+}
+
+.overview-order-moves .mini-btn {
+  width: 27px;
+  height: 27px;
+  justify-content: center;
+}
+
+.overview-order-moves .mini-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+@media (max-width: 720px) {
+  .home-quick-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .home.home-clean .home-all-card,
+  .home.home-clean .home-quick-card {
+    margin-top: 28px;
+  }
+
+  .home-conn-chip {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+  }
+
+  .overview-order-copy small {
+    display: none;
+  }
+}
+
+.home.home-clean .home-inner {
+  padding-top: 30px;
+}
+
+.home.home-clean .home-stats-section {
+  margin-top: 24px;
+}
+
+.home.home-clean .home-recent-card {
+  margin-top: 30px;
+}
+
+.home.home-clean .home-all-card,
+.home.home-clean .home-quick-card {
+  margin-top: 24px;
+}
+
+.home-quick-grid .home-tile {
+  padding: 10px 12px;
+}

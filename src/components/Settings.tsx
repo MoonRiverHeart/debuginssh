@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import {
   Check,
   ChevronDown,
+  ChevronUp,
   Lock,
   Moon,
   Pencil,
@@ -23,7 +24,10 @@ import {
   MONITORING_DEFAULT_INTERVAL_SECONDS,
   MONITORING_METRIC_LABELS,
   MONITORING_METRIC_ORDER,
+  moveOverviewSection,
   normalizePort,
+  OVERVIEW_SECTION_DESCRIPTIONS,
+  OVERVIEW_SECTION_LABELS,
   RECONNECT_ATTEMPTS_UI_MAX,
   RECONNECT_BACKOFF_EXPONENT_CAP,
   RECONNECT_INITIAL_DELAY_DEFAULT_MS,
@@ -41,7 +45,9 @@ import {
   TERMINAL_FONT_MIN,
   TERMINAL_FONT_WEIGHT_DEFAULT,
   TERMINAL_FONT_WEIGHTS,
+  toggleOverviewSection,
   type MonitoringSettings,
+  type OverviewPreferences,
 } from '../mechanics'
 import { loadState, saveState } from '../storage'
 
@@ -151,6 +157,8 @@ export function Settings({
   onFontSize,
   fontWeight,
   onFontWeight,
+  overview,
+  onOverviewChange,
   monitoring,
   onMonitoringChange,
   idleLockMinutes,
@@ -166,6 +174,8 @@ export function Settings({
   onFontSize: (n: number) => void
   fontWeight: number
   onFontWeight: (n: number) => void
+  overview: OverviewPreferences
+  onOverviewChange: (next: OverviewPreferences) => void
   monitoring: MonitoringSettings
   onMonitoringChange: (next: MonitoringSettings) => void
   idleLockMinutes: number
@@ -324,6 +334,60 @@ export function Settings({
                 </span>
                 {theme === 'light' ? <Check size={15} className="choice-check" /> : null}
               </button>
+            </div>
+          </section>
+
+          <section className="setting-group">
+            <div className="setting-group-head">
+              <h3>概览</h3>
+              <span>4 个原生区块 · 顺序可调</span>
+            </div>
+            <div className="overview-order-list">
+              {overview.order.map((section, index) => {
+                const on = overview.visible[section]
+                return (
+                  <div className={`overview-order-row ${on ? 'on' : ''}`} key={section}>
+                    <button
+                      type="button"
+                      data-testid={`overview-toggle-${section}`}
+                      className={`overview-toggle ${on ? 'on' : ''}`}
+                      aria-pressed={on}
+                      onClick={() => onOverviewChange(toggleOverviewSection(overview, section))}
+                    >
+                      <span className={`metric-dot ${on ? 'on' : ''}`} />
+                      <span className="overview-order-copy">
+                        <b>{OVERVIEW_SECTION_LABELS[section]}</b>
+                        <small>{OVERVIEW_SECTION_DESCRIPTIONS[section]}</small>
+                      </span>
+                    </button>
+                    <div className="overview-order-moves">
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={index === 0}
+                        aria-label={`上移${OVERVIEW_SECTION_LABELS[section]}`}
+                        onClick={() => onOverviewChange(moveOverviewSection(overview, section, -1))}
+                      >
+                        <ChevronUp size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={index === overview.order.length - 1}
+                        aria-label={`下移${OVERVIEW_SECTION_LABELS[section]}`}
+                        onClick={() => onOverviewChange(moveOverviewSection(overview, section, 1))}
+                      >
+                        <ChevronDown size={13} />
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+            <div className="setting-note">
+              原生规则：区块 id 只能是 stats / recent / allConnections / quickActions。
+              未知项与重复项会被丢弃，缺失项按 stats → recent → allConnections → quickActions
+              补回；四个开关默认全部开启。
             </div>
           </section>
 

@@ -270,7 +270,7 @@ export const TERMINAL_FONT_MAX = 28
 
 /**
  * `app_get_ui_preferences` at 0x19da500 writes the 64-bit constant
- * 0x010101900000064 at +0x758: u32 zoom = 100, then u16 = 0x190 (400).
+ * 0x101019000000064 at +0x758: u32 zoom = 100, then u16 = 0x190 (400).
  * `normalize_ui_preferences` at 0x19e3d90 accepts only 0x190 / 0x1f4 / 0x258
  * (400 / 500 / 600) for that field and otherwise rewrites it to 0x190. The
  * field is `terminalFontWeight` from the UiPreferences schema, so the rebuild
@@ -284,6 +284,106 @@ export const DEFAULT_THEME_VARIANT = 'classic'
 export const DEFAULT_TAB_BAR_LAYOUT = 'single-row'
 export const SAVED_THEMES_LIMIT = 63
 export const SAVED_THEME_NAME_MAX = 128
+
+/* ── Overview sections (UiPreferences +0x720 and +0x766..+0x769) ───────────── */
+
+/**
+ * The four overview section ids in their native default order, read from
+ * `default_overview_section_order` (0x19ed430 → slice at 0x34ed950):
+ * lengths 5 / 6 / 14 / 12 and bytes "stats", "recent", "allConnections",
+ * "quickActions". The order lives in UiPreferences at +0x720 and the four
+ * visibility flags are the booleans at +0x766..+0x769 (serializer 0x198a390,
+ * keys "overviewShowStats" … "overviewShowQuickActions").
+ */
+export const OVERVIEW_SECTIONS = ['stats', 'recent', 'allConnections', 'quickActions'] as const
+export type OverviewSection = (typeof OVERVIEW_SECTIONS)[number]
+
+export const DEFAULT_OVERVIEW_SECTION_ORDER: readonly OverviewSection[] = OVERVIEW_SECTIONS
+
+export const OVERVIEW_SECTION_LABELS: Record<OverviewSection, string> = {
+  stats: '统计概览',
+  recent: '最近连接',
+  allConnections: '全部连接',
+  quickActions: '快速操作',
+}
+
+export const OVERVIEW_SECTION_DESCRIPTIONS: Record<OverviewSection, string> = {
+  stats: '连接数量与资源监控摘要',
+  recent: '最近使用过的连接卡片',
+  allConnections: '全部连接的一行快捷入口',
+  quickActions: '本地终端、命令、连接与文档入口',
+}
+
+export interface OverviewPreferences {
+  order: OverviewSection[]
+  visible: Record<OverviewSection, boolean>
+}
+
+/**
+ * `normalize_ui_preferences` at 0x19e3d90 keeps only these four ids (jump table
+ * at 0x3fa8a8 dispatches on length 5 / 6 / 12 / 14, then compares the bytes),
+ * drops unknown ids and duplicates, and appends any missing section in the
+ * native default order. The result is therefore always four unique entries.
+ */
+export function normalizeOverviewSectionOrder(order: readonly string[]): OverviewSection[] {
+  const out: OverviewSection[] = []
+  for (const id of order) {
+    const section = OVERVIEW_SECTIONS.find((candidate) => candidate === id)
+    if (section && !out.includes(section)) out.push(section)
+  }
+  for (const section of DEFAULT_OVERVIEW_SECTION_ORDER) {
+    if (!out.includes(section)) out.push(section)
+  }
+  return out
+}
+
+/** `app_get_ui_preferences` (0x19da500) writes 0x01010101 at +0x765, which
+ *  makes filePanelRememberRatio and overviewShowStats/Recent/AllConnections
+ *  true; the following byte +0x769 makes overviewShowQuickActions true. */
+export function defaultOverviewPreferences(): OverviewPreferences {
+  return {
+    order: [...DEFAULT_OVERVIEW_SECTION_ORDER],
+    visible: { stats: true, recent: true, allConnections: true, quickActions: true },
+  }
+}
+
+export function normalizeOverviewPreferences(input: unknown): OverviewPreferences {
+  const base = defaultOverviewPreferences()
+  if (!input || typeof input !== 'object') return base
+  const raw = input as { order?: unknown; visible?: unknown }
+  const order = Array.isArray(raw.order)
+    ? normalizeOverviewSectionOrder(raw.order.filter((id): id is string => typeof id === 'string'))
+    : base.order
+  const visible = { ...base.visible }
+  if (raw.visible && typeof raw.visible === 'object') {
+    for (const section of OVERVIEW_SECTIONS) {
+      const value = (raw.visible as Record<string, unknown>)[section]
+      if (typeof value === 'boolean') visible[section] = value
+    }
+  }
+  return { order, visible }
+}
+
+export function moveOverviewSection(
+  prefs: OverviewPreferences,
+  section: OverviewSection,
+  delta: -1 | 1,
+): OverviewPreferences {
+  const order = [...prefs.order]
+  const from = order.indexOf(section)
+  const to = from + delta
+  if (from < 0 || to < 0 || to >= order.length) return prefs
+  order.splice(from, 1)
+  order.splice(to, 0, section)
+  return { ...prefs, order }
+}
+
+export function toggleOverviewSection(
+  prefs: OverviewPreferences,
+  section: OverviewSection,
+): OverviewPreferences {
+  return { ...prefs, visible: { ...prefs.visible, [section]: !prefs.visible[section] } }
+}
 
 export const LOG_LEVELS = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR'] as const
 

@@ -7,14 +7,17 @@ import {
   clampTerminalFont,
   clampTerminalFontWeight,
   defaultMonitoringSettings,
+  defaultOverviewPreferences,
   IDLE_LOCK_DEFAULT_MINUTES,
   normalizeCommandHistory,
   normalizeIdleLockMinutes,
   normalizeMonitoringInterval,
   normalizeMonitoringMetrics,
+  normalizeOverviewPreferences,
   TERMINAL_FONT_DEFAULT,
   TERMINAL_FONT_WEIGHT_DEFAULT,
   type MonitoringSettings,
+  type OverviewPreferences,
 } from './mechanics'
 import { COMMAND_FOLDERS, COMMAND_TEMPLATES } from './data'
 import { backend, canConnect, isDesktop, probeBridge, bridgeAddress, bridgeInfo, type AuthInput } from './api'
@@ -84,6 +87,9 @@ export default function App() {
   )
   const [fontWeight, setFontWeight] = useState<number>(() =>
     clampTerminalFontWeight(loadState('termFontWeight', TERMINAL_FONT_WEIGHT_DEFAULT)),
+  )
+  const [overview, setOverview] = useState<OverviewPreferences>(() =>
+    normalizeOverviewPreferences(loadState('overviewPreferences', defaultOverviewPreferences())),
   )
   const [monitoring, setMonitoring] = useState<MonitoringSettings>(() => {
     const base = defaultMonitoringSettings()
@@ -202,6 +208,10 @@ export default function App() {
     root.style.setProperty('--term-font', `${fontSize}px`)
     root.style.setProperty('--term-weight', String(fontWeight))
   }, [fontSize, fontWeight])
+
+  useEffect(() => {
+    saveState('overviewPreferences', overview)
+  }, [overview])
 
   useEffect(() => {
     saveState('monitoringEnabled', monitoring.enabled)
@@ -550,6 +560,7 @@ export default function App() {
             connections={connections}
             historyCount={history.length}
             monitoring={monitoring}
+            overview={overview}
             onNewConnection={() => setEditingConnection(null)}
             onNavigate={(p) => navigate(p)}
             onConnect={openTerminal}
@@ -561,7 +572,7 @@ export default function App() {
           />
         )
     }
-  }, [bridge, commands, connections, deleteConnection, groups, history.length, monitoring, navigate, openLocalTerminal, openTerminal, openTransfer, page, proxies, sendCommand, showToast])
+  }, [bridge, commands, connections, deleteConnection, groups, history.length, monitoring, navigate, openLocalTerminal, openTerminal, openTransfer, overview, page, proxies, sendCommand, showToast])
 
   function renderTerminal(tab: Tab) {
     const local = tab.connectionId === LOCAL_CONNECTION.id
@@ -768,6 +779,8 @@ export default function App() {
           onFontSize={(n) => setFontSize(clampTerminalFont(n))}
           fontWeight={fontWeight}
           onFontWeight={(n) => setFontWeight(clampTerminalFontWeight(n))}
+          overview={overview}
+          onOverviewChange={setOverview}
           monitoring={monitoring}
           onMonitoringChange={(next) =>
             setMonitoring({
