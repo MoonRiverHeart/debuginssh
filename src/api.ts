@@ -125,7 +125,12 @@ function bridgeCandidates(forceAddress?: string): string[] {
     /* storage can be unavailable */
   }
   if (typeof window !== 'undefined' && /^https?:$/.test(window.location.protocol)) {
-    values.push(window.location.origin)
+    // Only probe the page's own origin when the companion is serving the page
+    // (it is a loopback service). On a published site that URL is not an API,
+    // and asking for it would leave a 404 in the browser's network log.
+    if (/^\[?(127\.0\.0\.1|localhost|::1)\]?$/.test(window.location.hostname)) {
+      values.push(window.location.origin)
+    }
   }
   values.push(DEFAULT_BRIDGE, 'http://localhost:17822')
   return Array.from(
