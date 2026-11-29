@@ -18,6 +18,8 @@ fn ssh_connect(
     let (session, info) = ssh::connect(&input)?;
     let mut sessions = state.sessions.lock().map_err(|_| "会话列表已损坏")?;
     sessions.insert(input.id.clone(), session);
+    drop(sessions);
+    ssh::remember_input(&state, &input);
     Ok(info)
 }
 
@@ -34,6 +36,50 @@ fn ssh_exec(
     command: String,
 ) -> Result<ssh::ExecResult, String> {
     ssh::exec(&state, &id, &command)
+}
+
+#[tauri::command(async)]
+fn ssh_shell_open(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    cols: u32,
+    rows: u32,
+) -> Result<ssh::ShellOpen, String> {
+    ssh::open_shell(&state, &id, cols, rows)
+}
+
+#[tauri::command(async)]
+fn ssh_shell_read(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    seq: u64,
+    rev: u64,
+    timeout: u64,
+) -> Result<ssh::ShellRead, String> {
+    ssh::read_shell(&state, &id, seq, rev, timeout)
+}
+
+#[tauri::command(async)]
+fn ssh_shell_write(state: State<'_, ssh::AppState>, id: String, data: String) -> Result<SimpleResult, String> {
+    ssh::write_shell(&state, &id, &data)?;
+    Ok(SimpleResult { ok: true })
+}
+
+#[tauri::command(async)]
+fn ssh_shell_resize(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    cols: u32,
+    rows: u32,
+) -> SimpleResult {
+    let _ = ssh::resize_shell(&state, &id, cols, rows);
+    SimpleResult { ok: true }
+}
+
+#[tauri::command(async)]
+fn ssh_shell_close(state: State<'_, ssh::AppState>, id: String) -> SimpleResult {
+    ssh::close_shell(&state, &id);
+    SimpleResult { ok: true }
 }
 
 #[tauri::command(async)]
@@ -117,6 +163,11 @@ fn main() {
             ssh_connect,
             ssh_test,
             ssh_exec,
+            ssh_shell_open,
+            ssh_shell_read,
+            ssh_shell_write,
+            ssh_shell_resize,
+            ssh_shell_close,
             ssh_disconnect,
             ssh_list,
             local_list,

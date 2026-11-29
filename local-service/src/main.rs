@@ -165,6 +165,7 @@ fn handle(mut request: Request, state: &Arc<ssh::AppState>, port: u16) {
                     "version": VERSION,
                     "ssh": true,
                     "sftp": true,
+                    "shell": true,
                     "platform": std::env::consts::OS,
                     "native": true
                 }),
@@ -212,6 +213,8 @@ fn dispatch(route: &str, body: &Value, state: &Arc<ssh::AppState>) -> Result<Val
             let (session, info) = ssh::connect(&input)?;
             let mut sessions = state.sessions.lock().map_err(|_| "会话列表已损坏")?;
             sessions.insert(input.id.clone(), session);
+            drop(sessions);
+            ssh::remember_input(state, &input);
             Ok(serde_json::to_value(info).map_err(|error| error.to_string())?)
         }
         "test" => {
@@ -222,6 +225,39 @@ fn dispatch(route: &str, body: &Value, state: &Arc<ssh::AppState>) -> Result<Val
         "exec" => {
             let result = ssh::exec(state, string(body, "id").as_str(), string(body, "command").as_str())?;
             Ok(serde_json::to_value(result).map_err(|error| error.to_string())?)
+        }
+        "shell/open" => {
+            let cols = body.get("cols").and_then(Value::as_u64).unwrap_or(120) as u32;
+            let rows = body.get("rows").and_then(Value::as_u64).unwrap_or(32) as u32;
+            let result = ssh::open_shell(state, string(body, "id").as_str(), cols, rows)?;
+            Ok(serde_json::to_value(result).map_err(|error| error.to_string())?)
+        }
+        "shell/read" => {
+            let seq = body.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let rev = body.get("rev").and_then(Value::as_u64).unwrap_or(0);
+            let timeout = body.get("timeout").and_then(Value::as_u64).unwrap_or(20_000);
+            let result = ssh::read_shell(
+                state,
+                string(body, "id").as_str(),
+                seq,
+                rev,
+                timeout,
+            )?;
+            Ok(serde_json::to_value(result).map_err(|error| error.to_string())?)
+        }
+        "shell/write" => {
+            ssh::write_shell(state, string(body, "id").as_str(), string(body, "data").as_str())?;
+            Ok(json!({ "ok": true }))
+        }
+        "shell/resize" => {
+            let cols = body.get("cols").and_then(Value::as_u64).unwrap_or(120) as u32;
+            let rows = body.get("rows").and_then(Value::as_u64).unwrap_or(32) as u32;
+            ssh::resize_shell(state, string(body, "id").as_str(), cols, rows)?;
+            Ok(json!({ "ok": true }))
+        }
+        "shell/close" => {
+            ssh::close_shell(state, string(body, "id").as_str());
+            Ok(json!({ "ok": true }))
         }
         "disconnect" => {
             ssh::disconnect(state, string(body, "id").as_str());

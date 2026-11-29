@@ -6,12 +6,57 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+const SHELL_LINES: usize = 5000;
+const SHELL_PARTIAL: usize = 262_144;
+
+pub enum ShellCommand {
+    Write(Vec<u8>),
+    Resize(u32, u32),
+    Close,
+}
+
+#[derive(Default)]
+pub struct ShellBuffer {
+    pub lines: Vec<Vec<u8>>,
+    pub base: u64,
+    pub seq: u64,
+    pub rev: u64,
+    pub partial: Vec<u8>,
+    pub closed: bool,
+    pub error: Option<String>,
+    pub exit: Option<i32>,
+}
+
+pub struct ShellHandle {
+    pub input: Mutex<Sender<ShellCommand>>,
+    pub buffer: Arc<(Mutex<ShellBuffer>, Condvar)>,
+}
 
 #[derive(Default)]
 pub struct AppState {
     pub sessions: Mutex<HashMap<String, Session>>,
+    pub inputs: Mutex<HashMap<String, ConnectInput>>,
+    pub shells: Mutex<HashMap<String, ShellHandle>>,
+}
+
+#[derive(Serialize)]
+pub struct ShellRead {
+    pub seq: u64,
+    pub rev: u64,
+    pub lines: Vec<String>,
+    pub tail: String,
+    pub closed: bool,
+    pub reset: bool,
+}
+
+#[derive(Serialize)]
+pub struct ShellOpen {
+    pub ok: bool,
+    pub reused: bool,
 }
 
 #[derive(Deserialize, Clone)]
@@ -260,9 +305,318 @@ pub fn exec(state: &AppState, id: &str, command: &str) -> Result<ExecResult, Str
     })
 }
 
+fn feed_shell(buffer: &mut ShellBuffer, chunk: &[u8]) {
+    buffer.rev = buffer.rev.wrapping_add(1);
+    let mut data = std::mem::take(&mut buffer.partial);
+    data.extend_from_slice(chunk);
+    let mut start = 0usize;
+    while let Some(pos) = data[start..].iter().position(|&byte| byte == b'\n') {
+        let end = start + pos;
+        let mut line = data[start..end].to_vec();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        buffer.lines.push(line);
+        buffer.seq += 1;
+        start = end + 1;
+    }
+    if start > 0 {
+        data.drain(..start);
+    }
+    if data.len() > SHELL_PARTIAL {
+        let drop = data.len() - SHELL_PARTIAL;
+        data.drain(..drop);
+    }
+    buffer.partial = data;
+    if buffer.lines.len() > SHELL_LINES {
+        let drop = buffer.lines.len() - SHELL_LINES;
+        buffer.lines.drain(..drop);
+        buffer.base += drop as u64;
+    }
+}
+
+fn shell_tail(buffer: &ShellBuffer) -> String {
+    if buffer.partial.is_empty() {
+        return String::new();
+    }
+    let text = decode_output(&buffer.partial);
+    let cut = text
+        .rfind('\r')
+        .into_iter()
+        .chain(text.rfind('\n'))
+        .max()
+        .map(|index| index + text[index..].chars().next().map(|c| c.len_utf8()).unwrap_or(1))
+        .unwrap_or(0);
+    let mut tail = String::new();
+    for character in text[cut..].chars() {
+        if character == '\u{8}' {
+            tail.pop();
+        } else if character != '\u{0}' {
+            tail.push(character);
+        }
+    }
+    let length = tail.chars().count();
+    if length > 4000 {
+        return tail.chars().skip(length - 4000).collect();
+    }
+    tail
+}
+
+fn shell_snapshot(buffer: &ShellBuffer, seq: u64) -> ShellRead {
+    if seq < buffer.base {
+        return ShellRead {
+            seq: buffer.seq,
+            rev: buffer.rev,
+            lines: buffer
+                .lines
+                .iter()
+                .map(|line| decode_output(line))
+                .collect(),
+            tail: shell_tail(buffer),
+            closed: buffer.closed,
+            reset: true,
+        };
+    }
+    let start = (seq - buffer.base) as usize;
+    ShellRead {
+        seq: buffer.seq,
+        rev: buffer.rev,
+        lines: buffer
+            .lines
+            .get(start..)
+            .unwrap_or(&[])
+            .iter()
+            .map(|line| decode_output(line))
+            .collect(),
+        tail: shell_tail(buffer),
+        closed: buffer.closed,
+        reset: false,
+    }
+}
+
+fn shell_handle(state: &AppState, id: &str) -> Result<Arc<(Mutex<ShellBuffer>, Condvar)>, String> {
+    let shells = state.shells.lock().map_err(|_| "终端列表已损坏")?;
+    shells
+        .get(id)
+        .map(|handle| Arc::clone(&handle.buffer))
+        .ok_or_else(|| "交互终端没有启动，请重新连接".to_string())
+}
+
+pub fn open_shell(state: &AppState, id: &str, cols: u32, rows: u32) -> Result<ShellOpen, String> {
+    {
+        let shells = state.shells.lock().map_err(|_| "终端列表已损坏")?;
+        if let Some(handle) = shells.get(id) {
+            let (lock, _) = &*handle.buffer;
+            if let Ok(buffer) = lock.lock() {
+                if !buffer.closed {
+                    return Ok(ShellOpen { ok: true, reused: true });
+                }
+            }
+        }
+        drop(shells);
+    }
+    let input = state
+        .inputs
+        .lock()
+        .map_err(|_| "连接信息已损坏")?
+        .get(id)
+        .cloned()
+        .ok_or_else(|| "连接信息已丢失，请重新连接".to_string())?;
+
+    let (session, _info) = connect(&input)?;
+    let mut channel = session
+        .channel_session()
+        .map_err(|e| describe(e, "无法创建终端通道"))?;
+    let width = cols.clamp(20, 400);
+    let height = rows.clamp(6, 200);
+    channel
+        .request_pty(
+            "xterm-256color",
+            None,
+            Some((width, height, 0, 0)),
+        )
+        .map_err(|e| describe(e, "无法申请终端"))?;
+    channel
+        .shell()
+        .map_err(|e| describe(e, "无法启动交互 Shell"))?;
+    session.set_blocking(false);
+
+    let (tx, rx) = mpsc::channel::<ShellCommand>();
+    let buffer = Arc::new((Mutex::new(ShellBuffer::default()), Condvar::new()));
+    let shared = Arc::clone(&buffer);
+    std::thread::spawn(move || {
+        let session = session;
+        let mut channel = channel;
+        let mut chunk = [0u8; 8192];
+        let mut stop = false;
+        while !stop {
+            loop {
+                match rx.try_recv() {
+                    Ok(ShellCommand::Write(bytes)) => {
+                        let mut offset = 0usize;
+                        while offset < bytes.len() {
+                            match channel.write(&bytes[offset..]) {
+                                Ok(0) => break,
+                                Ok(written) => offset += written,
+                                Err(ref error)
+                                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                                {
+                                    std::thread::sleep(Duration::from_millis(6));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = channel.flush();
+                    }
+                    Ok(ShellCommand::Resize(width, height)) => {
+                        let _ = channel.request_pty_size(width, height, None, None);
+                    }
+                    Ok(ShellCommand::Close) | Err(TryRecvError::Disconnected) => {
+                        stop = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+            if stop {
+                break;
+            }
+            match channel.read(&mut chunk) {
+                Ok(0) => {
+                    let (lock, condvar) = &*shared;
+                    if let Ok(mut buffer) = lock.lock() {
+                        buffer.exit = channel.exit_status().ok();
+                        buffer.closed = true;
+                    }
+                    condvar.notify_all();
+                    break;
+                }
+                Ok(read) => {
+                    let (lock, condvar) = &*shared;
+                    if let Ok(mut buffer) = lock.lock() {
+                        feed_shell(&mut buffer, &chunk[..read]);
+                    }
+                    condvar.notify_all();
+                }
+                Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => {
+                    let (lock, condvar) = &*shared;
+                    if let Ok(mut buffer) = lock.lock() {
+                        buffer.error = Some(error.to_string());
+                        buffer.closed = true;
+                    }
+                    condvar.notify_all();
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        {
+            let (lock, condvar) = &*shared;
+            if let Ok(mut buffer) = lock.lock() {
+                buffer.closed = true;
+            }
+            condvar.notify_all();
+        }
+        let _ = channel.close();
+        let _ = session.disconnect(None, "closed", None);
+    });
+
+    let mut shells = state.shells.lock().map_err(|_| "终端列表已损坏")?;
+    shells.insert(
+        id.to_string(),
+        ShellHandle {
+            input: Mutex::new(tx),
+            buffer,
+        },
+    );
+    Ok(ShellOpen { ok: true, reused: false })
+}
+
+pub fn read_shell(
+    state: &AppState,
+    id: &str,
+    seq: u64,
+    rev: u64,
+    timeout_ms: u64,
+) -> Result<ShellRead, String> {
+    let buffer = shell_handle(state, id)?;
+    let (lock, condvar) = &*buffer;
+    let mut guard = lock.lock().map_err(|_| "终端状态已损坏")?;
+    let timeout = Duration::from_millis(timeout_ms.min(30_000));
+    let deadline = Instant::now() + timeout;
+    while guard.seq <= seq && guard.rev <= rev && !guard.closed {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (next, _) = condvar
+            .wait_timeout(guard, deadline - now)
+            .map_err(|_| "终端状态已损坏")?;
+        guard = next;
+    }
+    Ok(shell_snapshot(&guard, seq))
+}
+
+pub fn write_shell(state: &AppState, id: &str, data: &str) -> Result<(), String> {
+    let sender = {
+        let shells = state.shells.lock().map_err(|_| "终端列表已损坏")?;
+        shells
+            .get(id)
+            .map(|handle| handle.input.lock().ok().map(|sender| sender.clone()))
+            .flatten()
+            .ok_or_else(|| "交互终端已经结束，请重新连接".to_string())?
+    };
+    sender
+        .send(ShellCommand::Write(data.as_bytes().to_vec()))
+        .map_err(|_| "交互终端已经结束，请重新连接".to_string())
+}
+
+pub fn resize_shell(state: &AppState, id: &str, cols: u32, rows: u32) -> Result<(), String> {
+    let sender = {
+        let shells = state.shells.lock().map_err(|_| "终端列表已损坏")?;
+        shells
+            .get(id)
+            .map(|handle| handle.input.lock().ok().map(|sender| sender.clone()))
+            .flatten()
+    };
+    if let Some(sender) = sender {
+        let _ = sender.send(ShellCommand::Resize(cols.clamp(20, 400), rows.clamp(6, 200)));
+    }
+    Ok(())
+}
+
+pub fn close_shell(state: &AppState, id: &str) {
+    let handle = state
+        .shells
+        .lock()
+        .ok()
+        .and_then(|mut shells| shells.remove(id));
+    if let Some(handle) = handle {
+        if let Ok(sender) = handle.input.lock() {
+            let _ = sender.send(ShellCommand::Close);
+        }
+        let (lock, condvar) = &*handle.buffer;
+        if let Ok(mut buffer) = lock.lock() {
+            buffer.closed = true;
+        }
+        condvar.notify_all();
+    }
+}
+
 pub fn disconnect(state: &AppState, id: &str) {
+    close_shell(state, id);
+    if let Ok(mut inputs) = state.inputs.lock() {
+        inputs.remove(id);
+    }
     if let Ok(mut sessions) = state.sessions.lock() {
         sessions.remove(id);
+    }
+}
+
+pub fn remember_input(state: &AppState, input: &ConnectInput) {
+    if let Ok(mut inputs) = state.inputs.lock() {
+        inputs.insert(input.id.clone(), input.clone());
     }
 }
 

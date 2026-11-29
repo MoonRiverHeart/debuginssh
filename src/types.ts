@@ -77,7 +77,7 @@ export interface HistoryEntry {
   time: string
   date: string
   host: string
-  exitCode: number
+  exitCode: number | null
   duration: string
   pinned?: boolean
 }

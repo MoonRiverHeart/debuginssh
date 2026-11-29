@@ -16,13 +16,14 @@ import {
   Search,
   Send,
   Sparkles,
+  Square,
   X,
 } from 'lucide-react'
 import type { CommandTemplate, Connection, HistoryEntry, LogLevel, LogLine } from '../types'
 import { LOG_LEVEL_COLORS } from '../data'
 import { COMMAND_HISTORY_LIMIT, COMMAND_HISTORY_UI_LIMIT, LOG_LEVELS } from '../mechanics'
 import { CommandText, RichText } from '../format'
-import { backend, errorText, type AuthInput, type ConnectInfo } from '../api'
+import { backend, errorText, shellSupported, type AuthInput, type ConnectInfo } from '../api'
 import { loadState, saveState } from '../storage'
 
 const ALL_LEVELS: LogLevel[] = [...LOG_LEVELS]
@@ -32,6 +33,21 @@ const MAX_TERMINAL_LINES = 4000
    typed on a Windows host; a short hint is friendlier than the raw error. */
 const WINDOWS_COMMAND_MISS =
   /不是内部或外部命令|is not recognized as (?:an internal or external command|the name of a cmdlet|a name of a cmdlet)|CommandNotFoundException|无法将.+项识别为/i
+
+/* A PTY shell sends colour codes, a window title and cursor movement. The log
+   view is plain text, so drop the escape sequences instead of showing them. */
+const ANSI_ESCAPE =
+  /[\u001b\u009b](?:\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[[\]()#;?]*(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d\/#&.:=?%@~_]+)*)?\u0007|(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g
+
+function cleanShellText(text: string): string {
+  return text
+    .replace(ANSI_ESCAPE, '')
+    .replace(/\u009b/g, '')
+    .replace(/\r/g, '')
+    .replace(/\u0000/g, '')
+}
+
+const SHELL_LIVE_ID = 'shell-live'
 
 function countByLevel(lines: LogLine[]): Record<LogLevel, number> {
   const counts = { TRACE: 0, DEBUG: 0, INFO: 0, WARN: 0, ERROR: 0 } as Record<LogLevel, number>
@@ -116,6 +132,9 @@ export function TerminalView({
   const [paused, setPaused] = useState(false)
   const [running, setRunning] = useState(false)
   const [booted, setBooted] = useState(false)
+  const [shellMode, setShellMode] = useState(false)
+  const shellSeq = useRef(0)
+  const shellRev = useRef(0)
   const scrollRef = useRef<HTMLDivElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -197,6 +216,50 @@ export function TerminalView({
     setLines((prev) => [...prev, ...additions].slice(-MAX_TERMINAL_LINES))
   }
 
+  /* A PTY shell prints its own prompt and echoes what is typed, so the live
+     line under the cursor is kept as one line that is replaced as it grows
+     and only becomes final when the newline arrives. */
+  function appendShellChunk(lines: string[], tail: string) {
+    const stamp = clock()
+    const additions: LogLine[] = lines.map((rawLine) => {
+      lineId.current += 1
+      const text = cleanShellText(rawLine)
+      return {
+        id: `out-${Date.now()}-${lineId.current}`,
+        time: stamp,
+        level: inferLevel(text, false),
+        source: 'shell',
+        message: text || ' ',
+        raw: text,
+      }
+    })
+    const live = cleanShellText(tail)
+    if (
+      !windowsHintShown.current &&
+      additions.some((line) => WINDOWS_COMMAND_MISS.test(line.message))
+    ) {
+      windowsHintShown.current = true
+      appendSystem(
+        '这台主机运行 Windows：列目录用 dir，清屏用 cls，查看文件用 type，换盘符用 cd /d D:\\路径；ls、cat 是 Linux 命令。',
+      )
+    }
+    setLines((prev) => {
+      const kept = prev.filter((line) => line.id !== SHELL_LIVE_ID)
+      const next = [...kept, ...additions]
+      if (live) {
+        next.push({
+          id: SHELL_LIVE_ID,
+          time: clock(),
+          level: 'INFO',
+          source: 'shell',
+          message: live,
+          raw: live,
+        })
+      }
+      return next.slice(-MAX_TERMINAL_LINES)
+    })
+  }
+
   useEffect(() => {
     let cancelled = false
     async function start() {
@@ -228,18 +291,76 @@ export function TerminalView({
         appendSystem(
           `已连接到 ${connection.host}:${connection.port} · ${result.banner || 'SSH'} · ${result.latency_ms}ms`,
         )
-        appendSystem(`主机密钥指纹 ${result.fingerprint}
-输入命令并按回车执行。`)
+        appendSystem(`主机密钥指纹 ${result.fingerprint}`)
+
+        /* Interactive programs need a real terminal. When the local service
+           can open one, every line typed here goes to a persistent PTY shell,
+           so cmd, xmake, python and y/n prompts keep working and output
+           streams as it is produced. */
+        if (!shellSupported()) {
+          appendSystem('输入命令并按回车执行。')
+          return
+        }
+        try {
+          await backend.openShell(sessionId, 120, 32)
+          if (cancelled) {
+            backend.closeShell(sessionId).catch(() => undefined)
+            return
+          }
+          shellSeq.current = 0
+          shellRev.current = 0
+          setShellMode(true)
+          appendSystem('交互终端已就绪：cmd、xmake、python 等交互程序可以直接运行，Ctrl+C 可以中断。')
+          void pollShell()
+        } catch (error) {
+          appendSystem(`交互终端不可用，已改为逐条执行：${errorText(error)}`, 'WARN')
+        }
       } catch (error) {
         if (cancelled) return
         onStatus('closed')
         appendSystem(errorText(error), 'ERROR')
       }
     }
+
+    async function pollShell() {
+      while (!cancelled) {
+        try {
+          const chunk = await backend.readShell(
+            sessionId,
+            shellSeq.current,
+            shellRev.current,
+            20000,
+          )
+          if (cancelled) return
+          shellRev.current = chunk.rev
+          if (chunk.reset) {
+            shellSeq.current = 0
+            setLines((prev) => prev.filter((line) => line.source !== 'shell'))
+            appendSystem('终端输出太多，已丢弃最早的部分。', 'WARN')
+          }
+          shellSeq.current = chunk.seq
+          appendShellChunk(chunk.lines, chunk.tail)
+          if (chunk.closed) {
+            setShellMode(false)
+            appendSystem('交互终端已结束，命令会改为逐条执行。', 'WARN')
+            return
+          }
+        } catch (error) {
+          if (cancelled) return
+          setShellMode(false)
+          appendSystem(`交互终端已断开：${errorText(error)}`, 'ERROR')
+          return
+        }
+      }
+    }
+
     void start()
     return () => {
       cancelled = true
-      if (!local) backend.disconnect(sessionId).catch(() => undefined)
+      if (!local) {
+        backend.closeShell(sessionId).catch(() => undefined)
+        backend.disconnect(sessionId).catch(() => undefined)
+      }
     }
     // The tab owns this session for its whole lifetime.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -307,13 +428,41 @@ export function TerminalView({
 
   async function runCommand(raw: string) {
     const command = raw.trim()
-    if (!command || running) return
+    /* In a live shell an empty line is meaningful: it answers programs that
+       ask to press Enter. Outside it, there is nothing to execute. */
+    if (!command && !shellMode) return
     if (!booted) {
       onToast('连接尚未就绪')
       return
     }
     const now = new Date()
     const time = now.toLocaleTimeString('zh-CN', { hour12: false })
+    if (shellMode) {
+      setInput('')
+      setSuggestDismissed(true)
+      setShowTemplates(false)
+      try {
+        await backend.writeShell(sessionId, `${command}\r`)
+        /* A one-letter line is usually an answer to a running program's
+           question (xmake's y/n), not a command worth remembering. */
+        if (command.length > 1) {
+          onRecord({
+            id: `h-${Date.now()}`,
+            command,
+            time,
+            date: '今天',
+            host: connection.host,
+            exitCode: null,
+            duration: '—',
+          })
+        }
+      } catch (error) {
+        appendSystem(errorText(error), 'ERROR')
+      }
+      inputRef.current?.focus()
+      return
+    }
+    if (running) return
     setInput('')
     setShowTemplates(false)
     setRunning(true)
@@ -378,6 +527,16 @@ export function TerminalView({
     void runCommand(input)
   }
 
+  async function interrupt() {
+    if (!shellMode) return
+    try {
+      await backend.writeShell(sessionId, '\u0003')
+    } catch (error) {
+      appendSystem(errorText(error), 'ERROR')
+    }
+    inputRef.current?.focus()
+  }
+
   function exportLogs() {
     const content = filtered.map((l) => (l.detail ? `${l.raw}\n${l.detail}` : l.raw)).join('\n')
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
@@ -421,7 +580,7 @@ export function TerminalView({
         id: entry.id,
         command: entry.command,
         kind: 'history' as const,
-        meta: `${entry.host} · exit ${entry.exitCode} · ${entry.time}`,
+        meta: `${entry.host} · ${entry.exitCode === null ? '交互' : `exit ${entry.exitCode}`} · ${entry.time}`,
       }))
     const templateMatches = templates
       .filter((template) => template.command.toLowerCase().includes(query))
@@ -548,7 +707,12 @@ export function TerminalView({
                     <span>{h.time}</span>
                     <span>·</span>
                     <span>{h.host}</span>
-                    <span className={`exit-badge ${h.exitCode === 0 ? '' : 'fail'}`}>exit {h.exitCode}</span>
+                    <span
+                      className={`exit-badge ${h.exitCode === null || h.exitCode === 0 ? '' : 'fail'}`}
+                      title={h.exitCode === null ? '交互终端不单独上报退出码' : undefined}
+                    >
+                      {h.exitCode === null ? '交互' : `exit ${h.exitCode}`}
+                    </span>
                     <span style={{ marginLeft: 'auto' }}>{h.duration}</span>
                     {h.pinned ? <Pin size={11} className="pin-dot" /> : null}
                   </div>
@@ -878,11 +1042,13 @@ export function TerminalView({
       </div>
 
       <div className="command-bar" style={{ position: 'relative' }}>
-        <span className="prompt">
-          <span className="user">{connection.username}</span>@
-          <span className="user">{connection.host}</span>:
-          <span className="path">~</span>$
-        </span>
+        {shellMode ? null : (
+          <span className="prompt">
+            <span className="user">{connection.username}</span>@
+            <span className="user">{connection.host}</span>:
+            <span className="path">~</span>$
+          </span>
+        )}
         <div className="command-input">
           <input
             ref={inputRef}
@@ -892,6 +1058,14 @@ export function TerminalView({
               setSuggestDismissed(false)
             }}
             onKeyDown={(e) => {
+              if (shellMode && e.ctrlKey && (e.key === 'c' || e.key === 'C')) {
+                const selected = window.getSelection?.()?.toString()
+                if (!selected) {
+                  e.preventDefault()
+                  void interrupt()
+                  return
+                }
+              }
               if (suggestOpen) {
                 if (e.key === 'ArrowDown') {
                   e.preventDefault()
@@ -938,17 +1112,21 @@ export function TerminalView({
             aria-expanded={suggestOpen}
             aria-controls={suggestOpen ? 'cmd-suggestions' : undefined}
             placeholder={
-              running
-                ? '命令执行中，请稍候…'
-                : booted
-                  ? '输入命令并回车，会自动记录到命令历史…'
-                  : '连接尚未就绪…'
+              shellMode
+                ? '输入命令或回答提示，回车发送；Ctrl+C 中断…'
+                : running
+                  ? '命令执行中，请稍候…'
+                  : booted
+                    ? '输入命令并回车，会自动记录到命令历史…'
+                    : '连接尚未就绪…'
             }
             aria-label="命令输入"
             spellCheck={false}
-            disabled={!booted || running}
+            disabled={!booted || (!shellMode && running)}
           />
-          <span className="hint">{running ? '执行中…' : '↑ 上一条'}</span>
+          <span className="hint">
+            {shellMode ? 'Ctrl+C 中断' : running ? '执行中…' : '↑ 上一条'}
+          </span>
         </div>
         <button
           ref={templateButtonRef}
@@ -961,15 +1139,26 @@ export function TerminalView({
         >
           <Sparkles size={17} />
         </button>
+        {shellMode ? (
+          <button
+            type="button"
+            className="icon-btn"
+            title="中断当前命令 (Ctrl+C)"
+            aria-label="中断当前命令"
+            onClick={() => void interrupt()}
+          >
+            <Square size={15} />
+          </button>
+        ) : null}
         <button
           type="button"
           className="btn btn-primary"
           style={{ height: 38 }}
           onClick={() => void submit()}
-          disabled={!booted || running || !input.trim()}
+          disabled={!booted || (!shellMode && running) || !input.trim()}
         >
           <Send size={14} />
-          {running ? '执行中' : '发送'}
+          {!shellMode && running ? '执行中' : '发送'}
         </button>
 
         {suggestOpen ? (

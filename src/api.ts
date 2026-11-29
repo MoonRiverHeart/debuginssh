@@ -56,6 +56,16 @@ export interface BridgeInfo {
   app?: string
   version?: string
   native?: boolean
+  shell?: boolean
+}
+
+export interface ShellRead {
+  seq: number
+  rev: number
+  lines: string[]
+  tail: string
+  closed: boolean
+  reset?: boolean
 }
 let bridgeMeta: BridgeInfo = {}
 
@@ -70,6 +80,13 @@ export function canConnect(): boolean {
 
 export function runtimeMode(): RuntimeMode {
   return runtime
+}
+
+/* A live PTY shell is what makes interactive commands (cmd, xmake, y/n
+   prompts) work. Older local services and the static page only support
+   one-shot exec, so the terminal falls back to that. */
+export function shellSupported(): boolean {
+  return isDesktop || (runtime === 'bridge' && bridgeMeta.shell === true)
 }
 
 export function bridgeBase(): string {
@@ -136,12 +153,18 @@ async function checkOne(base: string): Promise<boolean> {
     const data = (await response.json()) as {
       ok?: boolean
       ssh?: boolean
+      shell?: boolean
       app?: string
       version?: string
       native?: boolean
     }
     if (data.ok === true && data.ssh === true) {
-      bridgeMeta = { app: data.app, version: data.version, native: data.native === true }
+      bridgeMeta = {
+        app: data.app,
+        version: data.version,
+        native: data.native === true,
+        shell: data.shell === true,
+      }
       return true
     }
     return false
@@ -190,6 +213,11 @@ const ENDPOINTS: Record<string, string> = {
   ssh_connect: '/api/connect',
   ssh_test: '/api/test',
   ssh_exec: '/api/exec',
+  ssh_shell_open: '/api/shell/open',
+  ssh_shell_read: '/api/shell/read',
+  ssh_shell_write: '/api/shell/write',
+  ssh_shell_resize: '/api/shell/resize',
+  ssh_shell_close: '/api/shell/close',
   ssh_disconnect: '/api/disconnect',
   ssh_list: '/api/list',
   local_list: '/api/local/list',
@@ -257,6 +285,15 @@ export const backend = {
   test: (input: ConnectInput) => invoke<ConnectInfo>('ssh_test', { input }),
   exec: (id: string, command: string) =>
     invoke<ExecResult>('ssh_exec', { id, command }),
+  openShell: (id: string, cols: number, rows: number) =>
+    invoke<{ ok: boolean }>('ssh_shell_open', { id, cols, rows }),
+  readShell: (id: string, seq: number, rev: number, timeout: number) =>
+    invoke<ShellRead>('ssh_shell_read', { id, seq, rev, timeout }),
+  writeShell: (id: string, data: string) =>
+    invoke<{ ok: boolean }>('ssh_shell_write', { id, data }),
+  resizeShell: (id: string, cols: number, rows: number) =>
+    invoke<{ ok: boolean }>('ssh_shell_resize', { id, cols, rows }),
+  closeShell: (id: string) => invoke<{ ok: boolean }>('ssh_shell_close', { id }),
   disconnect: (id: string) => invoke<{ ok: boolean }>('ssh_disconnect', { id }),
   listRemote: (id: string, path: string) =>
     invoke<DirListing>('ssh_list', { id, path }),

@@ -32,6 +32,9 @@ const MAX_OUTPUT = 8 * 1024 * 1024
 const EXEC_TIMEOUT_MS = 120_000
 
 const sessions = new Map()
+const shells = new Map()
+const MAX_SHELL_LINES = 5000
+const SHELL_POLL_MS = 20_000
 
 /* ------------------------------------------------------------------ */
 /* text decoding                                                       */
@@ -337,6 +340,162 @@ function runRemoteCommand(client, command, timeoutMs = EXEC_TIMEOUT_MS) {
   })
 }
 
+/* ------------------------------------------------------------------ */
+/* interactive shell                                                   */
+/* ------------------------------------------------------------------ */
+
+/* A command run with `exec` gets no terminal: programs that ask a question
+   (`xmake`, `cmd`, `python`, an installer's y/n) wait forever because their
+   stdin is not attached to anything, and their output is only delivered when
+   the channel closes. A real shell opened over a PTY keeps stdin, stdout and
+   stderr connected for the whole session, so interactive programs work and
+   their output streams line by line. */
+
+function shellTail(shell) {
+  if (!shell.partial.length) return ''
+  let text = decodeOutputBytes(shell.partial)
+  const cut = Math.max(text.lastIndexOf('\r'), text.lastIndexOf('\n'))
+  if (cut >= 0) text = text.slice(cut + 1)
+  text = text.replace(/\u0000/g, '')
+  let out = ''
+  for (const character of text) {
+    if (character === '\b') out = out.slice(0, -1)
+    else out += character
+  }
+  return out.slice(-4000)
+}
+
+function notifyShell(shell) {
+  const waiters = shell.waiters.splice(0)
+  for (const wake of waiters) wake()
+}
+
+function feedShell(shell, chunk) {
+  if (!chunk || !chunk.length) return
+  shell.rev += 1
+  let buffer = shell.partial.length ? Buffer.concat([shell.partial, chunk]) : chunk
+  let newline = buffer.indexOf(0x0a)
+  while (newline >= 0) {
+    let line = buffer.subarray(0, newline)
+    if (line.length && line[line.length - 1] === 0x0d) line = line.subarray(0, line.length - 1)
+    shell.lines.push(Buffer.from(line))
+    shell.seq += 1
+    buffer = buffer.subarray(newline + 1)
+    newline = buffer.indexOf(0x0a)
+  }
+  shell.partial = Buffer.from(buffer)
+  if (shell.lines.length > MAX_SHELL_LINES) {
+    const drop = shell.lines.length - MAX_SHELL_LINES
+    shell.lines.splice(0, drop)
+    shell.base += drop
+  }
+  notifyShell(shell)
+}
+
+function shellSnapshot(shell, seq) {
+  if (seq < shell.base) {
+    return {
+      seq: shell.seq,
+      rev: shell.rev,
+      lines: shell.lines.map((line) => decodeOutputBytes(line)),
+      tail: shellTail(shell),
+      closed: shell.closed,
+      reset: true,
+    }
+  }
+  const start = seq - shell.base
+  return {
+    seq: shell.seq,
+    rev: shell.rev,
+    lines: shell.lines.slice(start).map((line) => decodeOutputBytes(line)),
+    tail: shellTail(shell),
+    closed: shell.closed,
+    reset: false,
+  }
+}
+
+function waitForShell(shell, seq, rev, timeoutMs) {
+  if (shell.closed || shell.seq > seq || shell.rev > rev) return Promise.resolve()
+  return new Promise((resolve) => {
+    let timer = null
+    const wake = () => {
+      if (timer) clearTimeout(timer)
+      resolve()
+    }
+    timer = setTimeout(() => {
+      const index = shell.waiters.indexOf(wake)
+      if (index >= 0) shell.waiters.splice(index, 1)
+      resolve()
+    }, timeoutMs)
+    shell.waiters.push(wake)
+  })
+}
+
+function closeShell(id) {
+  const shell = shells.get(id)
+  if (!shell) return
+  shells.delete(id)
+  shell.closed = true
+  try {
+    shell.stream.close()
+  } catch {
+    /* already gone */
+  }
+  notifyShell(shell)
+}
+
+function openShell(id, cols, rows) {
+  const existing = shells.get(id)
+  if (existing && !existing.closed) return Promise.resolve({ ok: true, reused: true })
+  const session = sessionFor(id)
+  const width = Math.max(20, Math.min(400, Number(cols) || 120))
+  const height = Math.max(6, Math.min(200, Number(rows) || 32))
+  return new Promise((resolve, reject) => {
+    session.client.shell(
+      { term: 'xterm-256color', cols: width, rows: height, width: 0, height: 0 },
+      (error, stream) => {
+        if (error) {
+          reject(new Error(`无法打开交互终端：${error.message}`))
+          return
+        }
+        const shell = {
+          id,
+          stream,
+          lines: [],
+          base: 0,
+          seq: 0,
+          rev: 0,
+          partial: Buffer.alloc(0),
+          closed: false,
+          error: null,
+          waiters: [],
+        }
+        shells.set(id, shell)
+        stream.on('data', (chunk) => feedShell(shell, chunk))
+        if (stream.stderr) {
+          stream.stderr.on('data', (chunk) => feedShell(shell, chunk))
+        }
+        stream.on('close', () => {
+          if (shell.closed) return
+          if (shell.partial.length) {
+            shell.lines.push(Buffer.from(shell.partial))
+            shell.seq += 1
+            shell.partial = Buffer.alloc(0)
+          }
+          shell.closed = true
+          notifyShell(shell)
+        })
+        stream.on('error', (streamError) => {
+          shell.error = streamError.message
+          shell.closed = true
+          notifyShell(shell)
+        })
+        resolve({ ok: true, reused: false, cols: width, rows: height })
+      },
+    )
+  })
+}
+
 function getSftp(session) {
   if (session.sftp) return Promise.resolve(session.sftp)
   if (session.sftpPending) return session.sftpPending
@@ -464,6 +623,7 @@ async function handleApi(req, res, url) {
       version: APP_VERSION,
       ssh: true,
       sftp: true,
+      shell: true,
       platform: `${process.platform}-${process.arch}`,
       node: process.version,
     })
@@ -483,10 +643,12 @@ async function handleApi(req, res, url) {
       const { client, info } = await connectSsh(input)
       const previous = sessions.get(input.id)
       if (previous) {
+        closeShell(input.id)
         previous.client.end()
         sessions.delete(input.id)
       }
       client.on('close', () => {
+        closeShell(input.id)
         const current = sessions.get(input.id)
         if (current?.client === client) sessions.delete(input.id)
       })
@@ -506,7 +668,49 @@ async function handleApi(req, res, url) {
       json(res, 200, await runRemoteCommand(session.client, String(body.command ?? '')))
       return
     }
+    case 'shell/open': {
+      json(res, 200, await openShell(String(body.id ?? ''), body.cols, body.rows))
+      return
+    }
+    case 'shell/read': {
+      const shell = shells.get(String(body.id ?? ''))
+      if (!shell) throw new Error('交互终端没有启动，请重新连接')
+      const seq = Math.max(0, Number(body.seq) || 0)
+      const rev = Math.max(0, Number(body.rev) || 0)
+      const wait = Math.min(SHELL_POLL_MS, Math.max(0, Number(body.timeout) || SHELL_POLL_MS))
+      await waitForShell(shell, seq, rev, wait)
+      json(res, 200, shellSnapshot(shell, seq))
+      return
+    }
+    case 'shell/write': {
+      const shell = shells.get(String(body.id ?? ''))
+      if (!shell) throw new Error('交互终端已经结束，请重新连接')
+      const data = String(body.data ?? '')
+      if (data && !shell.closed) shell.stream.write(data)
+      json(res, 200, { ok: true })
+      return
+    }
+    case 'shell/resize': {
+      const shell = shells.get(String(body.id ?? ''))
+      if (shell && !shell.closed) {
+        const cols = Math.max(20, Math.min(400, Number(body.cols) || 120))
+        const rows = Math.max(6, Math.min(200, Number(body.rows) || 32))
+        try {
+          shell.stream.setWindow(rows, cols, 0, 0)
+        } catch {
+          /* resizing is best effort */
+        }
+      }
+      json(res, 200, { ok: true })
+      return
+    }
+    case 'shell/close': {
+      closeShell(String(body.id ?? ''))
+      json(res, 200, { ok: true })
+      return
+    }
     case 'disconnect': {
+      closeShell(String(body.id ?? ''))
       const session = sessions.get(body.id)
       if (session) {
         session.client.end()
