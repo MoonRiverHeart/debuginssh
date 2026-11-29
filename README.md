@@ -54,3 +54,11 @@ npx @tauri-apps/cli@^2 build
 - 浏览器无法直接发起裸 TCP/SSH 连接，所以网页版使用内置示例数据演示完整交互；真实 SSH/SFTP 需要 Tauri 桌面壳或一个 SSH WebSocket 网关。
 - 示例数据是虚构的，域名使用 `example.com` / 私有网段，不指向任何真实主机。
 - 本项目为独立重建版本，界面与交互参考同类 SSH 工作台的通用设计，未使用原应用的商标或素材。
+
+## 发布状态
+
+- **网页版**：`npm run build` 生成 `dist/`，可直接部署到任意静态托管；`vite.config.ts` 的 `base: './'` 让资源在子路径（如 GitHub Pages）下也能加载。
+- **Linux 便携版**：本机构建了 `release/DebugInSSH-linux-x86_64.tar.gz`（含一键安装脚本），解压后可免安装运行。
+- **Windows / Linux 安装包**：仓库内的 GitHub Actions 工作流会在推送 `v*` 标签后，用 Windows 与 Ubuntu 运行器分别构建 MSI/EXE 与 DEB/RPM/AppImage，并发布到 Releases。
+
+原生安装包需要在对应操作系统上构建；当前 Linux 开发机可以生成 Linux 版本，Windows 版本由云端 Windows 运行器生成。
