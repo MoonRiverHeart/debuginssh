@@ -21,7 +21,13 @@ import {
 import type { AuthInput, FileItem } from '../api'
 import { backend, canConnect, errorText } from '../api'
 import type { Connection, FileEntry, TransferTask } from '../types'
-import { retainTransferHistory, TRANSFER_HISTORY_LIMIT } from '../mechanics'
+import {
+  isTransientTransferError,
+  retainTransferHistory,
+  TRANSFER_HISTORY_LIMIT,
+  TRANSFER_RETRY_LIMIT,
+  transferRetryDelayMs,
+} from '../mechanics'
 import { FilterMode } from './ui'
 
 type PaneSource = 'local' | string
@@ -329,32 +335,73 @@ export function TransferView({
           status: 'running',
         }
         setTasks((current) => retainTransferHistory([task, ...current]))
-        try {
-          const bytes =
-            fromLeft && sessionId
-              ? await backend.upload(sessionId, entry.path ?? joinPath(leftPath, entry.name), targetPath)
-              : await backend.download(sessionId!, entry.path ?? joinPath(rightPath, entry.name), targetPath)
+        let transferred = 0
+        let failure: string | null = null
+        let retryAttempt = 0
+        for (;;) {
+          try {
+            transferred =
+              fromLeft && sessionId
+                ? await backend.upload(sessionId, entry.path ?? joinPath(leftPath, entry.name), targetPath)
+                : await backend.download(sessionId!, entry.path ?? joinPath(rightPath, entry.name), targetPath)
+            failure = null
+            break
+          } catch (err) {
+            const message = errorText(err)
+            if (retryAttempt >= TRANSFER_RETRY_LIMIT || !isTransientTransferError(message)) {
+              failure = message
+              break
+            }
+            retryAttempt += 1
+            const waitMs = transferRetryDelayMs(retryAttempt)
+            const waitSeconds = Math.round(waitMs / 100) / 10
+            setTasks((current) =>
+              current.map((item) =>
+                item.id === task.id
+                  ? {
+                      ...item,
+                      retryAttempt,
+                      speed: `第 ${retryAttempt}/${TRANSFER_RETRY_LIMIT} 次重试 · ${waitSeconds}s 后`,
+                    }
+                  : item,
+              ),
+            )
+            onToast(`${entry.name} 传输中断，${waitSeconds}s 后第 ${retryAttempt} 次重试`)
+            await new Promise((resolve) => setTimeout(resolve, waitMs))
+          }
+        }
+        if (failure !== null) {
           setTasks((current) =>
             current.map((item) =>
               item.id === task.id
                 ? {
                     ...item,
-                    progress: 100,
-                    status: 'done',
-                    size: formatSize(bytes, 'file'),
-                    speed: '完成',
+                    status: 'failed',
+                    retryAttempt,
+                    error: failure,
+                    speed: failure,
                   }
                 : item,
             ),
           )
-        } catch (err) {
-          setTasks((current) =>
-            current.map((item) =>
-              item.id === task.id ? { ...item, status: 'paused', speed: errorText(err) } : item,
-            ),
-          )
-          onToast(errorText(err))
+          onToast(`${entry.name} 传输失败：${failure}`)
+          continue
         }
+        setTasks((current) =>
+          current.map((item) =>
+            item.id === task.id
+              ? {
+                  ...item,
+                  progress: 100,
+                  status: 'done',
+                  size: formatSize(transferred, 'file'),
+                  speed: '完成',
+                  retryAttempt: retryAttempt || undefined,
+                  error: undefined,
+                }
+              : item,
+          ),
+        )
       }
       if (fromLeft) {
         setLocalSel(new Set())
@@ -382,7 +429,7 @@ export function TransferView({
           <div style={{ position: 'relative' }}>
             <select className="select" value={conflict} onChange={(e) => setConflict(e.target.value)} aria-label="同名文件处理">
               <option value="skip">同名跳过</option>
-              <option value="overwrite">同名覆盖</option>
+              <option value="replace">同名覆盖</option>
               <option value="rename">自动重命名</option>
             </select>
             <ChevronDown size={13} style={selectChevron} />
@@ -478,12 +525,18 @@ export function TransferView({
               <div className="task-top">
                 {t.direction === 'upload' ? <Upload size={12} color="var(--accent-2)" /> : <Download size={12} color="var(--success)" />}
                 <span className="task-name">{t.name}</span>
-                <span style={{ color: t.status === 'done' ? 'var(--success)' : 'var(--text-3)', fontSize: 10 }}>
-                  {t.status === 'done' ? '完成' : t.status === 'paused' ? '失败' : `${t.progress}%`}
+                <span style={{ color: t.status === 'done' ? 'var(--success)' : t.status === 'failed' ? 'var(--warning)' : 'var(--text-3)', fontSize: 10 }}>
+                  {t.status === 'done'
+                    ? '完成'
+                    : t.status === 'failed'
+                      ? `失败${t.retryAttempt ? ` · 重试 ${t.retryAttempt}/${TRANSFER_RETRY_LIMIT}` : ''}`
+                      : t.status === 'paused'
+                        ? '已暂停'
+                        : `${t.progress}%`}
                 </span>
                 {t.status === 'done' ? <Check size={11} color="var(--success)" /> : null}
               </div>
-              <div className={`progress ${t.status === 'done' ? 'done' : t.status === 'paused' ? 'paused' : ''}`}>
+              <div className={`progress ${t.status === 'done' ? 'done' : t.status === 'failed' || t.status === 'paused' ? 'paused' : ''}`}>
                 <i style={{ width: `${t.progress}%` }} />
               </div>
               <div className="task-sub">
@@ -491,7 +544,7 @@ export function TransferView({
                 <span>·</span>
                 <span>{t.direction === 'upload' ? '上传' : '下载'}</span>
                 <span>·</span>
-                <span>{t.speed}</span>
+                <span title={t.error}>{t.speed}</span>
               </div>
             </div>
           ))}

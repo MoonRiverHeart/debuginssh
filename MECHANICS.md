@@ -45,6 +45,17 @@ dedupe / append normalizer. The functions and field offsets are recorded in
 rebuilt overview, and verified the ordering, hiding and normalization rules in
 a browser.
 
+### Newest pass (transfer retry policy)
+
+The newest pass reopened the directory-transfer loop that the earlier audits had
+left as a gap: `run_directory_transfer` (`0x1cef170`) and its inline
+`sleep_transient_backoff` future (`0x1cf2650`), plus the conflict-policy
+resolver (`0x19e7090`) and `prepare_conflict_task` (`0x1a048a0`). It recovered a
+complete retry rule — **at most 2 retries, waiting 1 s then 4 s** — and
+confirmed that an absent conflict policy normalises to the “skip” variant. The
+rule and the exact instructions are in §17; the rebuild now retries failed
+transfers with that delay and shows the attempt on the task card.
+
 ### This pass (audit, then rebuild)
 
 The functions that decide the values used by the rebuilt screens were opened
@@ -88,6 +99,12 @@ stylesheet reads, and the scope constants were wrong. Details in §14.
 | `0x1a0fde0` | `seconds_from_profile` | seconds fields: default when absent, reject above caller max |
 | `0x1a04e00` | `prune_transfer_history` | prune trigger 201, settle at 200, release finished payloads |
 | `0x1a04ae0` | `retained_task_indexes` | which transfer tasks survive pruning |
+| `0x1cef170` | `run_directory_transfer` (closure) | retry loop, `retryAttempt` at `+0x1fc`, permanent/transient split, final summary |
+| `0x1cf10df` | inline check inside `0x1cef170` | `retryAttempt > 2` → give up, i.e. 2 retries |
+| `0x1cf17d0` | inline backoff inside `0x1cef170` | `2^(2×(attempt−1))` seconds, `Duration { secs, nanos: 0 }` |
+| `0x1cf2650` | `sleep_transient_backoff` future | suspends for the computed `Duration`; no fixed constant of its own |
+| `0x19e7090` | `commands::transfer_conflict_policy` | parses `conflictPolicy`; absent → variant 2 |
+| `0x1a048a0` | `transfers::prepare_conflict_task` | variant 2 produces no conflict task (skip) |
 | `0x19e3d90` | `normalize_ui_preferences` | zoom 80–200, theme/tab/shell fallbacks, 63 saved themes |
 | `0x19da500` | `app_get_ui_preferences` | default preferences: 100 % zoom, `fileterm-dark`, `classic`, `single-row` |
 | `0x20b4320` | `<LogLevel>::parse` | exactly TRACE/DEBUG/INFO/WARN/ERROR, case-insensitive |
@@ -789,9 +806,9 @@ These remain UI/demo decisions and are **not** claimed as original rules:
 - **No transfer concurrency or chunk-size setting** appeared in the strings or
   function names; `chunkLength` is a transfer-file identity field, and the
   actual SFTP chunk buffer is chosen by `russh-sftp`, not by a FileTerm
-  constant. No retry-count constant was isolated for directory transfers
-  (`sleep_transient_backoff` exists at `0x1cf2650` but its policy is inlined in
-  the 10 KB `run_directory_transfer` closure and was not decoded this pass).
+  constant. The retry policy *is* now decoded — see §17: at most 2 retries,
+  `2^(2×(attempt−1))` seconds (1 s, then 4 s), with permanent errors skipped
+  immediately.
 - **No real SSH/SFTP transport in the browser build.** Connections, file
   listings and log lines remain deterministic demo data.
 
@@ -1024,3 +1041,118 @@ for (const id of DEFAULT_ORDER) {
 - 390 px 宽度下快速操作变为单列、全部连接 chip 占满一行，页面可纵向滚动，
   没有横向溢出；浅色和深色主题都使用现有 CSS 变量，截图见
   `checks/overview-*.png`。
+
+---
+
+## 17. 文件传输：重试与同名处理（0x1cef170）
+
+这一节来自对 `run_directory_transfer` 闭包（`0x1cef170`，1964 条指令）的
+重读。重试策略不是独立函数，而是内联在这个状态机里的循环；`sleep_transient_backoff`
+（`0x1cf2650`）只是一个 future，真正的次数和延时由下面的指令决定。
+
+### 17.1 最多重试 2 次
+
+`TransferTask` 在闭包内的 `retryAttempt` 字段是 `+0x1fc`（u32，从 0 开始）：
+
+```asm
+0x1cf0c32  mov  eax, [rbx+0x1fc]
+0x1cf0c38  inc  eax
+0x1cf0c3a  mov  [rbx+0x1fc], eax     ; 每次失败后 retryAttempt++
+...
+0x1cf10df  cmp  dword ptr [rbx+0x1fc], 2
+0x1cf10e6  ja   0x1cf1c6c            ; retryAttempt > 2 → 不再重试
+```
+
+判定在自增之后：第 1、2 次失败后各重试一次，第 3 次失败（attempt = 3）
+直接走永久失败分支。所以**总尝试次数最多 3 次，重试最多 2 次**。
+
+### 17.2 退避公式：1 秒、4 秒
+
+重试前在同一闭包里计算等待时长（`std::time::Duration` 是 `{ u64 secs, u32 nanos }`）：
+
+```asm
+0x1cf17d0  mov  eax, [rbx+0x1fc]     ; retryAttempt（1 或 2）
+0x1cf17d8  sub  eax, 1
+0x1cf17db  cmovb eax, ecx            ; 下溢按 0 处理
+0x1cf17de  lea  ecx, [rax+rax]       ; ecx = 2 × exponent
+0x1cf17e1  mov  edx, 1
+0x1cf17e6  shl  edx, cl              ; edx = 1 << (2 × (retryAttempt−1))
+0x1cf17e8  cmp  ecx, 0x20
+0x1cf17eb  mov  ecx, 0xffffffff
+0x1cf17f0  cmovae rdx, rcx           ; 移位量 ≥ 32 时饱和
+0x1cf17f6  cmovs rdx, rcx            ; 负值也饱和
+0x1cf1801  mov  [rbx+0x208], rdx     ; Duration.secs
+0x1cf1808  mov  dword ptr [rbx+0x210], 0   ; Duration.nanos = 0
+```
+
+数学形式：
+
+```
+delay_seconds(attempt) = 2^min(2 × max(attempt − 1, 0), 31)
+```
+
+于是 **第 1 次重试等 1 秒，第 2 次重试等 4 秒**；没有第三个指数，因为
+attempt 到 3 就被 17.1 拦下了。
+
+### 17.3 瞬时错误 vs 永久错误
+
+同一闭包在两条日志里区分两类失败：
+
+| 地址 | 字符串 | 行为 |
+|---|---|---|
+| `0x3cc2aa`（引用 `0x1cf118d`） | `retrying file after transient error: ` | 进入重试循环 |
+| `0x3caa7c`（引用 `0x1cf0eb7`） | `file skipped after permanent error: ` | 不重试，直接跳过该文件 |
+
+分类函数是内联的，字符串表里没有可引用的错误码清单，因此重建版用
+`isTransientTransferError()` 识别桥接层会返回的传输类错误（超时、连接重置、
+broken pipe、网络中断等），其余按永久错误处理。这个分类是重建版对原生
+内联逻辑的近似，**次数与延时是原生精确值**。
+
+### 17.4 同名文件：缺省是“跳过”
+
+`transfer_conflict_policy`（`0x19e7090`）从任务 JSON 里按 14 字节的
+`conflictPolicy` 取值；字段不存在时：
+
+```asm
+0x19e70de  mov  byte ptr [rbx+8], 2   ; 缺省策略 = 变体 2
+0x19e70e2  mov  qword ptr [rbx], -1   ; Ok(...)
+```
+
+`prepare_conflict_task`（`0x1a048a0`）开头对变体 2 直接返回
+`None`（`Option` 的 niche 值 `-1`，即不创建冲突任务）：
+
+```asm
+0x1a048ae  cmp  dl, 2
+0x1a048b1  je   0x1a04a46
+...
+0x1a04a46  mov  qword ptr [rdi], -1   ; Option::None
+```
+
+因此原程序在未指定 `conflictPolicy` 时的行为是**同名跳过**，与重建版
+默认的 `skip` 一致。重建版的下拉值也从 `overwrite` 改为原生字符串
+`replace`，语义不变（`skip` / `replace` / `rename`）。
+
+### 17.5 重建版怎么用
+
+| 位置 | 改动 |
+|---|---|
+| `src/mechanics.ts` | 新增 `TRANSFER_RETRY_LIMIT = 2`、`TRANSFER_RETRY_BASE_DELAY_MS = 1000`、`transferRetryDelayMs()`（`2^(2×(attempt−1))` 秒）、`isTransientTransferError()` |
+| `src/types.ts` | `TransferTask` 增加 `retryAttempt?`、`error?`，状态增加 `failed` |
+| `src/components/Transfer.tsx` | 上传/下载失败时，若是瞬时错误且 `retryAttempt < 2`，显示“第 n/2 次重试 · Xs 后”并等待 1 s / 4 s；第 3 次失败标记 `failed` 并保留错误文本；任务卡显示重试次数 |
+| `src/components/Transfer.tsx` | 同名下拉的内部值 `overwrite` 改为原生的 `replace` |
+
+### 17.6 验证
+
+- `npm run build`（tsc + Vite）通过。
+- `transferRetryDelayMs(1) = 1000`、`transferRetryDelayMs(2) = 4000`，
+  与 17.2 的公式一致。
+- 任务卡在失败时显示“失败 · 重试 n/2”，悬停可看到最后一次错误；
+  瞬时错误最多重试 2 次，永久错误立即失败。
+
+### 17.7 仍然没有恢复的
+
+原生重试循环只出现在目录传输闭包里；单文件上传/下载没有单独的
+重试函数。重建版把同一条规则用于单个任务，这是为了在网页桥接层
+（一次 `upload`/`download` 调用对应一个任务）上保持同样的可观察行为，
+属于重建版的应用方式，不是原程序对单文件另有常数。
+

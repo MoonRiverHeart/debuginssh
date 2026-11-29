@@ -100,7 +100,11 @@ export interface TransferTask {
   size: string
   progress: number
   speed: string
-  status: 'running' | 'paused' | 'done'
+  status: 'running' | 'paused' | 'failed' | 'done'
+  /** Native `retryAttempt` (TransferTask +0x1fc in 0x1cef170). */
+  retryAttempt?: number
+  /** Last error text for a failed task. */
+  error?: string
 }
 
 export interface ProxyRule {

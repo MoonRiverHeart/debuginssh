@@ -483,6 +483,47 @@ export function retainTransferHistory<T extends { status: string }>(
   return tasks.filter((task) => task.status !== 'done' || keep.has(task))
 }
 
+/* ── Transfer retries (0x1cf10df / 0x1cf17d0) ─────────────────────────────── */
+
+/**
+ * `run_directory_transfer` (0x1cef170) retries a file after a transient error:
+ *   0x1cf0c32  inc dword [rbx+0x1fc]       ; retryAttempt++
+ *   0x1cf10df  cmp dword [rbx+0x1fc], 2
+ *   0x1cf10e6  ja 0x1cf1c6c                ; attempt > 2 → give up (2 retries)
+ *   0x1cf17d0  eax = retryAttempt; eax -= 1
+ *   0x1cf17de  lea ecx, [rax+rax]          ; shift count = 2 × (attempt − 1)
+ *   0x1cf17e6  shl edx, cl                ; edx = 1 << (2 × (attempt − 1))
+ *   0x1cf1801  mov [rbx+0x208], rdx        ; Duration::from_secs (secs)
+ *   0x1cf1808  mov dword [rbx+0x210], 0    ; nanos = 0
+ * The first failure waits 1 s, the second 4 s, and the third failure is logged
+ * as “file skipped after permanent error” (0x3caa7c) instead of retried.
+ */
+export const TRANSFER_RETRY_LIMIT = 2
+export const TRANSFER_RETRY_BASE_DELAY_MS = 1_000
+/** The 32-bit `shl` uses all five bits of CL; ≥ 32 saturates to u64::MAX. */
+export const TRANSFER_RETRY_EXPONENT_CAP = 31
+
+/** Native backoff for a 1-based retry attempt: 2^(2 × (attempt − 1)) seconds. */
+export function transferRetryDelayMs(retryAttempt: number): number {
+  const attempt = Math.max(1, Math.floor(finiteOr(retryAttempt, 1)))
+  const exponent = Math.min(TRANSFER_RETRY_EXPONENT_CAP, (attempt - 1) * 2)
+  return TRANSFER_RETRY_BASE_DELAY_MS * 2 ** exponent
+}
+
+/**
+ * The native loop only retries errors it classifies as transient; everything
+ * else goes straight to “skipped after permanent error”. That classifier is
+ * inlined and has no string table, so the rebuild recognises the transport
+ * failures the bridge can report (timeouts, resets, broken pipes, dropped
+ * connections) and treats the rest as permanent.
+ */
+const TRANSIENT_TRANSFER_ERROR =
+  /timed? ?out|timeout|reset|broken pipe|econn|epipe|enotconn|network|temporar|unavailable|closed|disconnect|超时|重置|断开|网络|中断/i
+
+export function isTransientTransferError(message: string): boolean {
+  return TRANSIENT_TRANSFER_ERROR.test(message)
+}
+
 /* ── Keepalive rules ──────────────────────────────────────────────────────── */
 
 export interface KeepalivePolicy {
