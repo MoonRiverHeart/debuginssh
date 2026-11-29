@@ -58,7 +58,8 @@ npx @tauri-apps/cli@^2 build
 ## 发布状态
 
 - **网页版**：`npm run build` 生成 `dist/`，可直接部署到任意静态托管；`vite.config.ts` 的 `base: './'` 让资源在子路径（如 GitHub Pages）下也能加载。
-- **Linux 便携版**：本机构建了 `release/DebugInSSH-linux-x86_64.tar.gz`（含一键安装脚本），解压后可免安装运行。
+- **Windows 便携版**：`release/DebugInSSH-windows-x86_64.zip`，解压后双击 `DebugInSSH.exe`；需要系统自带的 Edge WebView2 运行时（Windows 11 已内置）。
+- **Linux 便携版**：`release/DebugInSSH-linux-x86_64.tar.gz`（含一键安装脚本），解压后可免安装运行。
 - **Windows / Linux 安装包**：仓库内的 GitHub Actions 工作流会在推送 `v*` 标签后，用 Windows 与 Ubuntu 运行器分别构建 MSI/EXE 与 DEB/RPM/AppImage，并发布到 Releases。
 
-原生安装包需要在对应操作系统上构建；当前 Linux 开发机可以生成 Linux 版本，Windows 版本由云端 Windows 运行器生成。
+当前两个便携版都已在本机构建通过；带签名的 MSI/EXE 与 DEB/RPM/AppImage 安装包由云端构建。
