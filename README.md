@@ -46,6 +46,8 @@ npx @tauri-apps/cli@^2 build
 
 `src-tauri/tauri.conf.json` 已配置好窗口、CSP 与图标。推送到 GitHub 后，`.github/workflows/release.yml` 会自动构建网页版、两个平台的安装包，并在打 `v*` 标签时发布到 Releases。
 
+> 当前桌面壳加载的仍是同一套演示前端；真正的 SSH/SFTP 传输层尚未接入，安装包用于验证窗口、离线资源与发布链路。
+
 ## 说明与边界
 
 - 浏览器无法直接发起裸 TCP/SSH 连接，所以网页版使用内置示例数据演示完整交互；真实 SSH/SFTP 需要 Tauri 桌面壳或一个 SSH WebSocket 网关。

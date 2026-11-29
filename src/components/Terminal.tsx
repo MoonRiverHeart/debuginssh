@@ -30,6 +30,8 @@ export function TerminalView({
   status,
   history,
   templates,
+  seedCommand,
+  onSeedUsed,
   onRecord,
   onToast,
 }: {
@@ -37,6 +39,8 @@ export function TerminalView({
   status: 'connecting' | 'online' | 'closed'
   history: HistoryEntry[]
   templates: CommandTemplate[]
+  seedCommand?: string
+  onSeedUsed?: () => void
   onRecord: (entry: HistoryEntry) => void
   onToast: (text: string) => void
 }) {
@@ -91,6 +95,13 @@ export function TerminalView({
   useEffect(() => {
     inputRef.current?.focus()
   }, [])
+
+  useEffect(() => {
+    if (!seedCommand) return
+    setInput(seedCommand)
+    inputRef.current?.focus()
+    onSeedUsed?.()
+  }, [seedCommand, onSeedUsed])
 
   function submit() {
     const command = input.trim()

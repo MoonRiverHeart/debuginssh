@@ -60,6 +60,7 @@ export default function App() {
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null)
   const toastTimer = useRef<number | null>(null)
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null)
+  const [seed, setSeed] = useState<{ tabId: string; command: string } | null>(null)
   const connectingTimers = useRef<Record<string, number>>({})
 
   const activeTab = tabs.find((t) => t.id === activeId) ?? tabs[0]
@@ -137,7 +138,7 @@ export default function App() {
       const existing = tabs.find((t) => t.kind === 'terminal' && t.connectionId === conn.id && t.status !== 'closed')
       if (existing) {
         setActiveId(existing.id)
-        return
+        return existing.id
       }
       const id = `term-${conn.id}-${Date.now()}`
       const tab: Tab = { id, kind: 'terminal', title: conn.name, connectionId: conn.id, status: 'connecting' }
@@ -148,6 +149,7 @@ export default function App() {
         delete connectingTimers.current[id]
       }, 850)
       connectingTimers.current[id] = timer
+      return id
     },
     [tabs],
   )
@@ -238,7 +240,8 @@ export default function App() {
         showToast('请先创建一个连接')
         return
       }
-      openTerminal(target)
+      const tabId = openTerminal(target)
+      setSeed({ tabId, command: cmd.command })
       setHistory((prev) => [
         {
           id: `h-${Date.now()}`,
@@ -251,7 +254,7 @@ export default function App() {
         },
         ...prev,
       ])
-      showToast(`已发送到 ${target.name} · 并记录到命令历史`)
+      showToast(`已填入 ${target.name} 的终端输入框 · 并记录到命令历史`)
     },
     [connections, openTerminal, showToast],
   )
@@ -376,6 +379,8 @@ export default function App() {
           status={activeTab.status ?? 'online'}
           history={history}
           templates={commands}
+          seedCommand={seed?.tabId === activeTab.id ? seed.command : undefined}
+          onSeedUsed={() => setSeed(null)}
           onRecord={(entry) => setHistory((prev) => [entry, ...prev])}
           onToast={showToast}
         />
