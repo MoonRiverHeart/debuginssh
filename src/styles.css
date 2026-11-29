@@ -6957,6 +6957,317 @@ input[type='range'] {
   flex-wrap: wrap;
 }
 
+
+/* ---------- One-click local service ---------- */
+.bridge-launch {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 15px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+  border-radius: 11px;
+  background:
+    linear-gradient(135deg, color-mix(in srgb, var(--accent) 14%, transparent), color-mix(in srgb, var(--accent-2) 7%, transparent));
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, transform 140ms ease, background 140ms ease;
+}
+
+.bridge-launch:hover:not(:disabled) {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.bridge-launch:disabled {
+  cursor: progress;
+  opacity: 0.92;
+}
+
+.bridge-launch-icon {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 auto;
+  border-radius: 11px;
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.bridge-launch.waiting .bridge-launch-icon {
+  background: var(--accent-soft);
+  color: var(--accent-2);
+  box-shadow: none;
+}
+
+.bridge-launch-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.bridge-launch-copy b {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.bridge-launch-copy small {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.bridge-launch > svg {
+  flex: 0 0 auto;
+  color: var(--accent-2);
+}
+
+.bridge-launch-dots {
+  display: inline-flex;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding-right: 3px;
+}
+
+.bridge-launch-dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent-2);
+  animation: bridge-dot 1s ease-in-out infinite;
+}
+
+.bridge-launch-dots i:nth-child(2) { animation-delay: 120ms; }
+.bridge-launch-dots i:nth-child(3) { animation-delay: 240ms; }
+
+@keyframes bridge-dot {
+  0%, 100% { opacity: 0.35; transform: translateY(0); }
+  50% { opacity: 1; transform: translateY(-2px); }
+}
+
+.bridge-downloads {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text) 1.8%, transparent);
+  padding: 12px;
+  transition: opacity 160ms ease;
+}
+
+.bridge-downloads.muted {
+  opacity: 0.72;
+}
+
+.bridge-downloads-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-bottom: 10px;
+}
+
+.bridge-downloads-badge {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent-2);
+}
+
+.bridge-downloads-head b {
+  display: block;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text);
+}
+
+.bridge-downloads-head small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
+.bridge-download-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.bridge-download {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--input);
+  color: var(--text);
+  text-decoration: none;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.bridge-download:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--input));
+}
+
+.bridge-download.recommended {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.bridge-download-icon {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--text-2);
+}
+
+.bridge-download-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.bridge-download-copy b {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 560;
+}
+
+.bridge-download-copy em {
+  margin-left: 4px;
+  color: var(--text-3);
+  font-size: 9.5px;
+  font-style: normal;
+  font-weight: 400;
+}
+
+.bridge-download-copy small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 9.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bridge-download > svg {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+
+.bridge-download-tag {
+  position: absolute;
+  top: -7px;
+  right: 8px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.bridge-download-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 9px;
+  color: var(--text-3);
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.bridge-download-note svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--accent-2);
+}
+
+.bridge-alt a {
+  color: var(--accent-2);
+  text-decoration: none;
+}
+
+.bridge-alt a:hover {
+  text-decoration: underline;
+}
+.bridge-installed-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 9px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-2);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.bridge-installed-link:hover {
+  text-decoration: underline;
+}
+
+
+.bridge-auto {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--success) 24%, var(--border));
+  background: var(--success-soft);
+}
+
+.bridge-advanced {
+  border-top: 1px dashed var(--border);
+  padding-top: 10px;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.bridge-advanced summary {
+  cursor: pointer;
+  user-select: none;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.bridge-advanced summary:hover {
+  color: var(--text-2);
+}
+
+.bridge-advanced .bridge-command {
+  margin-top: 9px;
+}
+
+.bridge-advanced p {
+  margin: 6px 0 0;
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+@media (max-width: 700px) {
+  .bridge-download-grid {
+    grid-template-columns: 1fr;
+  }
+  .bridge-sheet {
+    width: min(96vw, 680px);
+  }
+}
+
 /* ---------- Matched history above the command box ---------- */
 
 .cmd-suggest {

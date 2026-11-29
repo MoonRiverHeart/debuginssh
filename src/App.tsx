@@ -17,7 +17,7 @@ import {
   type MonitoringSettings,
 } from './mechanics'
 import { COMMAND_FOLDERS, COMMAND_TEMPLATES } from './data'
-import { backend, canConnect, isDesktop, probeBridge, bridgeAddress, type AuthInput } from './api'
+import { backend, canConnect, isDesktop, probeBridge, bridgeAddress, bridgeInfo, type AuthInput } from './api'
 import { TopBar } from './components/TopBar'
 import { TabBar } from './components/TabBar'
 import { Home } from './components/Home'
@@ -193,6 +193,15 @@ export default function App() {
   useEffect(() => {
     saveState('termFontWeight', fontWeight)
   }, [fontWeight])
+
+  /* Both values come from the original's UiPreferences: terminalFontSize
+     (renderer store, 8–28, default 12) and terminalFontWeight (u16 at +0x75c,
+     only 400/500/600). The stylesheet reads them as --term-font/--term-weight. */
+  useEffect(() => {
+    const root = document.documentElement
+    root.style.setProperty('--term-font', `${fontSize}px`)
+    root.style.setProperty('--term-weight', String(fontWeight))
+  }, [fontSize, fontWeight])
 
   useEffect(() => {
     saveState('monitoringEnabled', monitoring.enabled)
@@ -744,6 +753,7 @@ export default function App() {
         <BridgeDialog
           state={bridge}
           address={bridgeAddress()}
+          native={bridgeInfo().native === true}
           onClose={() => setBridgeOpen(false)}
           onRetry={retryBridge}
           onToast={showToast}

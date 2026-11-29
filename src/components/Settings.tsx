@@ -16,6 +16,7 @@ import {
   clampTerminalFontWeight,
   COMMAND_HISTORY_LIMIT,
   COMMAND_HISTORY_UI_LIMIT,
+  COMMAND_SEND_SELECTED_LIMIT,
   IDLE_LOCK_MINUTES_ALLOWED,
   KEEPALIVE_INTERVAL_DEFAULT,
   KEEPALIVE_MAX_MISSES_DEFAULT,
@@ -33,6 +34,9 @@ import {
   reconnectBackoff,
   resolveKeepalive,
   resolveReconnectPolicy,
+  SEND_SCOPE_DEFAULT,
+  SEND_SCOPE_LABELS,
+  SEND_SCOPES,
   TERMINAL_FONT_MAX,
   TERMINAL_FONT_MIN,
   TERMINAL_FONT_WEIGHT_DEFAULT,
@@ -407,6 +411,29 @@ export function Settings({
             </div>
             <div className="setting-note">
               原版只接受 400 / 500 / 600，保存的其他值会归一为 {TERMINAL_FONT_WEIGHT_DEFAULT}（常规）。
+            </div>
+          </section>
+
+          <section className="setting-group">
+            <div className="setting-group-head">
+              <h3>命令发送范围</h3>
+              <span>原版默认 · {SEND_SCOPE_LABELS[SEND_SCOPE_DEFAULT]}</span>
+            </div>
+            <div className="choice-grid three">
+              {SEND_SCOPES.map((scope) => (
+                <div
+                  key={scope}
+                  className={`choice-tile compact ${scope === SEND_SCOPE_DEFAULT ? 'on' : ''}`}
+                >
+                  {SEND_SCOPE_LABELS[scope]}
+                  <small className="mono">{scope}</small>
+                </div>
+              ))}
+            </div>
+            <div className="setting-note">
+              原版把发送范围存为 <code>selected-ssh</code> / <code>current</code> /{' '}
+              <code>all-ssh</code>；缺少或非法时回落到 <code>{SEND_SCOPE_DEFAULT}</code>。
+              已选标签写入前会过滤空值并截到 {COMMAND_SEND_SELECTED_LIMIT} 个。
             </div>
           </section>
 

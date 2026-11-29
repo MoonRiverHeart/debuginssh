@@ -29,21 +29,31 @@ npm run preview    # 预览 dist/
 
 `dist/` 可以部署到任意静态托管（GitHub Pages、Netlify、Nginx 等）。页面地址支持 `?page=connections`、`?page=commands` 等直达链接。
 
-## 网页版连接真实服务器（本地连接服务）
+## 网页版连接真实服务器（一键本地服务）
 
-浏览器本身不能打开 SSH 连接，所以仓库里带了一个**没有界面**的本地小程序。运行一次：
+浏览器出于安全不能直接打开 SSH，所以网页版需要一个小程序在本机转接。**不需要终端、不需要 npm，也不需要找安装路径：**
+
+1. 打开网页，点右上角的「一键启动服务」。
+2. 第一次使用，点「下载本地服务」，选 Windows 或 Linux。
+3. 解压后双击一次。它会安装到用户目录、注册开机启动和 `debuginssh://` 网页唤起，然后自动打开网页。
+4. 以后打开网页，点「一键启动服务」即可；本地服务已经随电脑启动时，网页会自动连上，什么都不用点。
+
+它只监听 `127.0.0.1:17822`，SSH 密码和私钥口令只在内存中使用，不写入磁盘。默认只允许本机页面和 `https://moonriverheart.github.io` 调用接口；其他来源可用环境变量 `DEBUGINSSH_ORIGINS` 追加。
+
+### 开发时运行
 
 ```bash
-npm run app
+npm run app          # 构建网页 + 用 Node 启动本地服务并打开浏览器
+npm run service      # 构建网页 + 编译无 Node 依赖的原生本地服务
 ```
 
-它会构建网页、在 `127.0.0.1:17822` 启动服务并自动打开网页。也可以直接双击 `bridge/start-bridge.cmd`（Windows）或执行 `bridge/start-bridge.sh`（Linux/macOS）。服务启动后：
+也可以直接双击 `bridge/start-bridge.cmd`（Windows）或执行 `bridge/start-bridge.sh`（Linux/macOS）。原生服务在 `local-service/`，产物是单个 `debuginssh-bridge` 可执行文件，发布页会提供 Windows / Linux 两个版本。
 
-- 网页里的「新建连接」会真的登录服务器，命令在远端执行，文件经 SFTP 传输；
-- 页面右上角显示「本地服务已连接」，没有启动时显示「启动本地服务」；
-- 静态托管上的网页也会自动探测本机服务；也可以在弹窗里手动填写地址后重新检测；
-- 服务只监听本机回环地址，凭据只放在内存中，关闭命令行窗口即停止；
-- 默认只允许本机和 `https://moonriverheart.github.io` 调用接口；其他来源可用环境变量 `DEBUGINSSH_ORIGINS` 追加。
+### 卸载本地服务
+
+- Windows：在「设置 > 应用 > 启动」里关闭 DebugInSSH，或删除 `%LOCALAPPDATA%\DebugInSSH` 和注册表项 `HKCU\Software\Classes\debuginssh`。
+- Linux：删除 `~/.config/autostart/debuginssh.desktop`、`~/.local/share/applications/debuginssh-handler.desktop` 和 `~/.local/share/debuginssh`。
+- 也可以在启动器所在目录运行 `debuginssh-bridge --uninstall`。
 
 桌面版（Tauri）不需要这个服务，它直接使用内置的 Rust SSH/SFTP 引擎。
 
@@ -76,9 +86,9 @@ npx @tauri-apps/cli@^2 build
 
 ## 发布状态
 
-- **网页版**：`npm run build` 生成 `dist/`，可直接部署到任意静态托管；`vite.config.ts` 的 `base: './'` 让资源在子路径（如 GitHub Pages）下也能加载。需要真实 SSH 时运行 `npm run app` 启动本地连接服务。
-- **Windows 便携版**：`release/DebugInSSH-windows-x86_64.zip`，解压后双击 `DebugInSSH.exe`；需要系统自带的 Edge WebView2 运行时（Windows 11 已内置）。
-- **Linux 便携版**：`release/DebugInSSH-linux-x86_64.tar.gz`（含一键安装脚本），解压后可免安装运行。
-- **Windows / Linux 安装包**：仓库内的 GitHub Actions 工作流会在推送 `v*` 标签后，用 Windows 与 Ubuntu 运行器分别构建 MSI/EXE 与 DEB/RPM/AppImage，并发布到 Releases。
+- **网页版**：`npm run build` 生成 `dist/`；仓库的 GitHub Actions 会在推送到 `main` 时部署到 GitHub Pages。`vite.config.ts` 的 `base: './'` 让资源在子路径下也能加载。
+- **本地服务（网页版真实 SSH）**：`v*` 标签会构建 `DebugInSSH-local-service-windows-x86_64.zip` 与 `DebugInSSH-local-service-linux-x86_64.tar.gz`，网页上的下载按钮直接指向它们。
+- **Windows / Linux 安装包**：同一工作流用 Windows 与 Ubuntu 运行器分别构建 MSI/EXE 与 DEB/RPM/AppImage，并发布到 Releases。
+- **便携版**：`release/` 下保留了本机构建的 Windows / Linux 免安装包；它们与安装包功能相同。
 
-当前两个便携版都已在本机构建通过；带签名的 MSI/EXE 与 DEB/RPM/AppImage 安装包由云端构建。
+本地服务与桌面版都只用本机回环地址，不会把连接信息上传到任何服务器。

@@ -287,8 +287,34 @@ export const SAVED_THEME_NAME_MAX = 128
 
 export const LOG_LEVELS = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR'] as const
 
-/** Command send scope: selected | current | all-ssh (0x19edab0). */
-export const SEND_SCOPES = ['selected', 'current', 'all-ssh'] as const
+/**
+ * Native command-send scopes, read from the byte comparisons at 0x19edab0:
+ *   len 12 -> "selected" + "-ssh"  = "selected-ssh"
+ *   len 7  -> "curr" + "ent"       = "current"
+ *   len 7  -> "all-" + "-ssh"      = "all-ssh"
+ * The getter at 0x19ed670 falls back to "current" when the stored value is
+ * neither of these, and its no-file default is also "current".
+ */
+export const SEND_SCOPES = ['selected-ssh', 'current', 'all-ssh'] as const
+export type SendScope = (typeof SEND_SCOPES)[number]
+export const SEND_SCOPE_DEFAULT: SendScope = 'current'
+export const SEND_SCOPE_LABELS: Record<SendScope, string> = {
+  'selected-ssh': '已选 SSH 标签',
+  current: '当前标签',
+  'all-ssh': '所有 SSH 标签',
+}
+/** `command-send-preferences.json` (29 bytes, 0x1d) at 0x19ed670 / 0x19edab0. */
+export const COMMAND_SEND_PREFERENCES_FILE = 'command-send-preferences.json'
+/** selectedTabIds is filtered, then `take(0xc8)` — at most 200 ids. */
+export const COMMAND_SEND_SELECTED_LIMIT = 200
+
+/** Any unknown/absent scope reads as the native "current" default. */
+export function normalizeSendScope(value: string): SendScope {
+  const scope = value.trim()
+  return (SEND_SCOPES as readonly string[]).includes(scope)
+    ? (scope as SendScope)
+    : SEND_SCOPE_DEFAULT
+}
 
 /* ── Command history rules ────────────────────────────────────────────────── */
 

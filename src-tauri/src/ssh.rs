@@ -187,6 +187,35 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Remote output is bytes: Linux hosts speak UTF-8, Chinese Windows hosts
+/// (cmd.exe, ipconfig, PowerShell host programs) speak GBK/CP936. Decode
+/// strictly as UTF-8 first and fall back to GB18030 (a GBK superset) so
+/// Chinese labels are readable instead of U+FFFD mojibake.
+fn decode_output(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => {
+            // A Windows host can mix encodings in one session: cmd.exe's own
+            // messages are UTF-8 while legacy tools print in GBK. Decode line
+            // by line so the readable half stays readable.
+            let mut out = String::new();
+            for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+                if index > 0 {
+                    out.push('\n');
+                }
+                match std::str::from_utf8(line) {
+                    Ok(text) => out.push_str(text),
+                    Err(_) => {
+                        let (decoded, _, _) = encoding_rs::GB18030.decode(line);
+                        out.push_str(&decoded);
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
 pub fn exec(state: &AppState, id: &str, command: &str) -> Result<ExecResult, String> {
     let sessions = state.sessions.lock().map_err(|_| "会话列表已损坏")?;
     let session = sessions
@@ -224,8 +253,8 @@ pub fn exec(state: &AppState, id: &str, command: &str) -> Result<ExecResult, Str
     channel.wait_close().map_err(|e| e.to_string())?;
 
     Ok(ExecResult {
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stdout: decode_output(&stdout),
+        stderr: decode_output(&stderr),
         exit_code: channel.exit_status().unwrap_or(-1),
         duration_ms: start.elapsed().as_millis() as u64,
     })
@@ -304,7 +333,10 @@ pub fn list_remote(state: &AppState, id: &str, path: &str) -> Result<DirListing,
         if name == "." || name == ".." || name.is_empty() {
             continue;
         }
-        items.push(sftp_file_item(item_path, &stat));
+        // `readdir` may return names relative to the opened directory. Build an
+        // absolute child path so the file pane can navigate into it.
+        let full = format!("{}/{}", resolved.trim_end_matches('/'), name);
+        items.push(sftp_file_item(PathBuf::from(full), &stat));
     }
     items.sort_by(|a, b| {
         let ad = a.kind == "dir";
@@ -526,8 +558,8 @@ pub fn exec_local(command: &str) -> Result<ExecResult, String> {
     let output = std::process::Command::new("sh").arg("-c").arg(command).output();
     let output = output.map_err(|e| describe(e, "无法启动本机 Shell"))?;
     Ok(ExecResult {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        stdout: decode_output(&output.stdout),
+        stderr: decode_output(&output.stderr),
         exit_code: output.status.code().unwrap_or(-1),
         duration_ms: start.elapsed().as_millis() as u64,
     })

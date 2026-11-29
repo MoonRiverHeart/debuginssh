@@ -75,12 +75,12 @@ export function Home({
                     ? '本地连接服务已就绪'
                     : bridge === 'checking'
                       ? '正在检测本地连接服务…'
-                      : '网页版需要本地连接服务'}
+                      : '网页版需要一键启动本地服务'}
                 </b>
                 <small>
                   {bridge === 'online'
                     ? '现在可以登录真实服务器、执行命令和传文件'
-                    : '浏览器不能直接打开 SSH，启动本机小程序后即可真实连接'}
+                    : '第一次下载一次，之后随电脑启动，网页会自动连上'}
                 </small>
               </span>
               <ArrowRight size={15} className="home-bridge-arrow" />

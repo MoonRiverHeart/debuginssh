@@ -302,7 +302,7 @@ export function TopBar(props: TopBarProps) {
           type="button"
           className={`bridge-pill ${props.bridge}`}
           onClick={props.onOpenBridge}
-          title="网页版通过本机的小程序连接真实服务器"
+          title="网页版通过本机的一键启动小程序连接真实服务器"
         >
           <span className="bridge-pill-dot" />
           <PlugZap size={13} />
@@ -311,7 +311,7 @@ export function TopBar(props: TopBarProps) {
               ? '本地服务已连接'
               : props.bridge === 'checking'
                 ? '检测本地服务'
-                : '启动本地服务'}
+                : '一键启动服务'}
           </span>
         </button>
       ) : null}

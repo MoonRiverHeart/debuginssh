@@ -13,3 +13,5 @@ release/
 
 # Generated on Windows by the Tauri CLI
 src-tauri/gen/schemas/windows-schema.json
+local-service/target/
+.tmp/

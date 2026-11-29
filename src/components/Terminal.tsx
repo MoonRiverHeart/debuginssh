@@ -28,6 +28,11 @@ import { loadState, saveState } from '../storage'
 const ALL_LEVELS: LogLevel[] = [...LOG_LEVELS]
 const MAX_TERMINAL_LINES = 4000
 
+/* cmd.exe and PowerShell both say "not recognized" when a Linux command is
+   typed on a Windows host; a short hint is friendlier than the raw error. */
+const WINDOWS_COMMAND_MISS =
+  /不是内部或外部命令|is not recognized as (?:an internal or external command|the name of a cmdlet|a name of a cmdlet)|CommandNotFoundException|无法将.+项识别为/i
+
 function countByLevel(lines: LogLine[]): Record<LogLevel, number> {
   const counts = { TRACE: 0, DEBUG: 0, INFO: 0, WARN: 0, ERROR: 0 } as Record<LogLevel, number>
   for (const line of lines) counts[line.level] += 1
@@ -120,6 +125,7 @@ export function TerminalView({
   const templatePopRef = useRef<HTMLDivElement>(null)
   const stickToBottom = useRef(true)
   const lineId = useRef(0)
+  const windowsHintShown = useRef(false)
 
   const allOn = levels.size === ALL_LEVELS.length
   const levelCounts = useMemo(() => countByLevel(lines), [lines])
@@ -332,6 +338,16 @@ export function TerminalView({
         : await backend.exec(sessionId, command)
       appendOutput(result.stdout, false)
       appendOutput(result.stderr, true)
+      if (
+        !local &&
+        !windowsHintShown.current &&
+        WINDOWS_COMMAND_MISS.test(result.stderr)
+      ) {
+        windowsHintShown.current = true
+        appendSystem(
+          '这台主机运行 Windows：列目录用 dir，清屏用 cls，查看文件用 type，换盘符用 cd /d D:\\路径；ls、cat 是 Linux 命令。',
+        )
+      }
       onRecord({
         id: `h-${Date.now()}`,
         command,

@@ -1,0 +1,27 @@
+[package]
+name = "debuginssh-local"
+version = "1.0.0"
+edition = "2021"
+description = "DebugInSSH local companion: serves the web app and its SSH/SFTP bridge on loopback"
+license = "MIT"
+
+[[bin]]
+name = "debuginssh-bridge"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ssh2 = "0.9"
+sha2 = "0.10"
+encoding_rs = "0.8"
+tiny_http = "0.12"
+percent-encoding = "2"
+include_dir = "0.7"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "app": "npm run build && node bridge/server.mjs",
-    "bridge": "node bridge/server.mjs"
+    "bridge": "node bridge/server.mjs",
+    "service": "npm run build && cargo build --release --manifest-path local-service/Cargo.toml"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",

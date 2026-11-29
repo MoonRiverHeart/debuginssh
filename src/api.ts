@@ -52,6 +52,13 @@ type Invoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>
  */
 type RuntimeMode = 'desktop' | 'bridge' | 'offline'
 
+export interface BridgeInfo {
+  app?: string
+  version?: string
+  native?: boolean
+}
+let bridgeMeta: BridgeInfo = {}
+
 const DEFAULT_BRIDGE = 'http://127.0.0.1:17822'
 let runtime: RuntimeMode = isDesktop ? 'desktop' : 'offline'
 let activeBase = ''
@@ -67,6 +74,10 @@ export function runtimeMode(): RuntimeMode {
 
 export function bridgeBase(): string {
   return activeBase
+}
+
+export function bridgeInfo(): BridgeInfo {
+  return bridgeMeta
 }
 
 export function bridgeAddress(): string {
@@ -122,8 +133,18 @@ async function checkOne(base: string): Promise<boolean> {
     if (!response.ok) return false
     const type = response.headers.get('content-type') || ''
     if (!type.includes('application/json')) return false
-    const data = (await response.json()) as { ok?: boolean; ssh?: boolean }
-    return data.ok === true && data.ssh === true
+    const data = (await response.json()) as {
+      ok?: boolean
+      ssh?: boolean
+      app?: string
+      version?: string
+      native?: boolean
+    }
+    if (data.ok === true && data.ssh === true) {
+      bridgeMeta = { app: data.app, version: data.version, native: data.native === true }
+      return true
+    }
+    return false
   } catch {
     return false
   } finally {
@@ -139,6 +160,7 @@ export async function probeBridge(force = false, address?: string): Promise<bool
   if (runtime === 'bridge' && !force && !address) return true
   if (probing && !address) return probing
   probing = (async () => {
+    bridgeMeta = {}
     for (const base of bridgeCandidates(address)) {
       // eslint-disable-next-line no-await-in-loop
       if (await checkOne(base)) {
@@ -154,6 +176,7 @@ export async function probeBridge(force = false, address?: string): Promise<bool
     }
     activeBase = ''
     runtime = 'offline'
+    bridgeMeta = {}
     return false
   })()
   try {
@@ -197,7 +220,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 
   if (runtime !== 'bridge' || !activeBase) {
     throw new Error(
-      '网页版需要先启动本地连接服务。点顶部的「连接服务」查看启动方法，服务启动后会自动连上。',
+      '网页版需要先启动本地连接服务。点顶部的「一键启动服务」；第一次使用只需下载一次，之后会自动连上。',
     )
   }
 

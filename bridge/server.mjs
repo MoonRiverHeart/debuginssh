@@ -33,6 +33,52 @@ const EXEC_TIMEOUT_MS = 120_000
 
 const sessions = new Map()
 
+/* ------------------------------------------------------------------ */
+/* text decoding                                                       */
+/* ------------------------------------------------------------------ */
+
+/* Command output arrives as raw bytes. Linux hosts speak UTF-8, but Chinese
+   Windows hosts (cmd.exe / ipconfig / PowerShell host programs) speak
+   GBK/CP936, so a plain UTF-8 conversion turns every Chinese label into
+   mojibake. Decode by trying strict UTF-8 first and falling back to GB18030
+   (a superset of GBK) when the bytes are not valid UTF-8. */
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true })
+let GB18030 = null
+try {
+  GB18030 = new TextDecoder('gb18030')
+} catch {
+  /* very old Node builds ship without full ICU; UTF-8 remains the fallback */
+}
+
+function decodeOutputBytes(value) {
+  if (!value || value.length === 0) return ''
+  const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value)
+  try {
+    return UTF8_STRICT.decode(bytes)
+  } catch {
+    /* A Windows host can mix encodings in one session: cmd.exe's own messages
+       are UTF-8 while legacy tools such as ipconfig print in GBK. Decode line
+       by line so the readable half is not turned into mojibake. A newline is
+       never part of a multi-byte sequence in either encoding. */
+    const decoder = GB18030 || new TextDecoder('utf-8')
+    let out = ''
+    let start = 0
+    for (let index = 0; index <= bytes.length; index += 1) {
+      if (index === bytes.length || bytes[index] === 0x0a) {
+        const line = bytes.subarray(start, index)
+        try {
+          out += UTF8_STRICT.decode(line)
+        } catch {
+          out += decoder.decode(line)
+        }
+        if (index < bytes.length) out += '\n'
+        start = index + 1
+      }
+    }
+    return out
+  }
+}
+
 /* Only loopback pages and the published GitHub Pages site may call the API.
    Extra origins can be added with DEBUGINSSH_ORIGINS=a,b. */
 const EXTRA_ORIGINS = (process.env.DEBUGINSSH_ORIGINS || '')
@@ -243,8 +289,10 @@ function connectSsh(input) {
 function runRemoteCommand(client, command, timeoutMs = EXEC_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const started = Date.now()
-    let stdout = ''
-    let stderr = ''
+    const stdoutChunks = []
+    const stderrChunks = []
+    let stdoutBytes = 0
+    let stderrBytes = 0
     let exited = false
     const timer = setTimeout(() => {
       if (exited) return
@@ -259,18 +307,22 @@ function runRemoteCommand(client, command, timeoutMs = EXEC_TIMEOUT_MS) {
         return
       }
       stream.on('data', (chunk) => {
-        if (stdout.length < MAX_OUTPUT) stdout += chunk.toString('utf8')
+        if (stdoutBytes >= MAX_OUTPUT) return
+        stdoutChunks.push(chunk)
+        stdoutBytes += chunk.length
       })
       stream.stderr.on('data', (chunk) => {
-        if (stderr.length < MAX_OUTPUT) stderr += chunk.toString('utf8')
+        if (stderrBytes >= MAX_OUTPUT) return
+        stderrChunks.push(chunk)
+        stderrBytes += chunk.length
       })
       stream.on('close', (code) => {
         if (exited) return
         exited = true
         clearTimeout(timer)
         resolve({
-          stdout,
-          stderr,
+          stdout: decodeOutputBytes(Buffer.concat(stdoutChunks)),
+          stderr: decodeOutputBytes(Buffer.concat(stderrChunks)),
           exit_code: typeof code === 'number' ? code : 0,
           duration_ms: Date.now() - started,
         })
@@ -363,7 +415,13 @@ function localExec(command) {
     const started = Date.now()
     execChild(
       command,
-      { timeout: EXEC_TIMEOUT_MS, maxBuffer: MAX_OUTPUT, windowsHide: true },
+      {
+        timeout: EXEC_TIMEOUT_MS,
+        maxBuffer: MAX_OUTPUT,
+        windowsHide: true,
+        /* Keep raw bytes: a Windows bridge machine answers in GBK too. */
+        encoding: 'buffer',
+      },
       (error, stdout, stderr) => {
         const code =
           error && typeof error.code === 'number'
@@ -371,9 +429,13 @@ function localExec(command) {
             : error
               ? 1
               : 0
+        const out = decodeOutputBytes(stdout)
+        const err =
+          decodeOutputBytes(stderr) ||
+          (error && typeof error.code !== 'number' ? error.message : '')
         resolve({
-          stdout: String(stdout ?? ''),
-          stderr: String(stderr ?? '') || (error && typeof error.code !== 'number' ? error.message : ''),
+          stdout: out,
+          stderr: err,
           exit_code: code,
           duration_ms: Date.now() - started,
         })

@@ -35,6 +35,34 @@ below. The monitoring and font-weight functions were read in this pass with
 `native_function_disassemble` / `native_bytes_show`. Addresses are virtual
 addresses in the unrelocated PIE image.
 
+### This pass (audit, then rebuild)
+
+The functions that decide the values used by the rebuilt screens were opened
+again and read end to end with `native_function_pseudocode`; every call was
+waited for before the build was touched. The re-read set was:
+
+```
+0x19cb650  KeepalivePolicy::from_profile
+0x19c4070  ReconnectPolicy::from_profile
+0x19c4260  ReconnectPolicy::delay_for_attempt
+0x19e3d90  normalize_ui_preferences
+0x19ffd30  is_supported_idle_lock_minutes
+0x1a1ed70  <SshConnectionDefaults as Default>::default
+0x19ed450  monitoring_enabled_for_profile
+0x1a04e00  prune_transfer_history
+0x1a04ae0  retained_task_indexes
+0x19ede90  app_set_terminal_command_history
+0x19ed670  app_get_command_send_preferences
+0x19edab0  app_set_command_send_preferences
+```
+
+The numbers matched the document, with one real exception: the command-send
+scope is **`selected-ssh`**, not `selected` — the setter compares 12 bytes
+(`"selected"` + `"-ssh"`) at `0x19edbff`. That is corrected in §7 and in
+`mechanics.ts`. Two wiring gaps were also found and fixed in the build: the
+saved terminal font size/weight were never written to the CSS variables the
+stylesheet reads, and the scope constants were wrong. Details in §14.
+
 ### Functions used as evidence
 
 | Address | Symbol | What it establishes |
@@ -53,7 +81,8 @@ addresses in the unrelocated PIE image.
 | `0x19e3d90` | `normalize_ui_preferences` | zoom 80–200, theme/tab/shell fallbacks, 63 saved themes |
 | `0x19da500` | `app_get_ui_preferences` | default preferences: 100 % zoom, `fileterm-dark`, `classic`, `single-row` |
 | `0x20b4320` | `<LogLevel>::parse` | exactly TRACE/DEBUG/INFO/WARN/ERROR, case-insensitive |
-| `0x19edab0` | `app_set_command_send_preferences` | 200 selected tabs, send-scope values |
+| `0x19ed670` | `app_get_command_send_preferences` | no-file default: scope `current`, rememberSelections false; invalid stored scope falls back to `current` |
+| `0x19edab0` | `app_set_command_send_preferences` | 200 selected tabs, scope strings `selected-ssh` / `current` / `all-ssh`, file `command-send-preferences.json` |
 | `0x1a1ed70` | `<SshConnectionDefaults>::default` | monitoring defaults: interval 1 s, empty-password off, exec on, monitoring on; two metric lists |
 | `0x19f1e90` | `resolve_profile_with_connection_defaults` | which keys are injected into a profile and the JSON types |
 | `0x19f13d0` | `default_resource_monitoring_metrics` | the exact 7 metrics enabled by default |
@@ -431,6 +460,11 @@ CSS font weight applied to the terminal text (`--term-weight`).
   `DEFAULT_TAB_BAR_LAYOUT = 'single-row'`, `SAVED_THEMES_LIMIT = 63`,
   `SAVED_THEME_NAME_MAX = 128`.
 - Terminal font default 12, range 8–28 (`clampTerminalFont()`).
+- **Applied to the page:** `App.tsx` writes the saved, clamped values to
+  `--term-font` (px) and `--term-weight` on `<html>`; `.log-line`,
+  `.command-input` and the history list read those variables. Before this pass
+  the settings were persisted but never reached the stylesheet, so changing
+  them had no visible effect.
 
 ---
 
@@ -451,9 +485,37 @@ The application message is
 `诊断日志级别无效，仅支持 TRACE/DEBUG/INFO/WARN/ERROR`.
 `normalizeLogLevel()` exposes exactly this rule.
 
-`CommandSendPreferences` at `0x19edab0` validates the scope string against
-`selected` (8 bytes), `current` (7) and `all-ssh` (7); those are exported as
-`SEND_SCOPES`.
+`CommandSendPreferences` is written by `app_set_command_send_preferences`
+(**`0x19edab0`**) and read by `app_get_command_send_preferences`
+(**`0x19ed670`**).
+
+The scope test at `0x19edae6`–`0x19edc1c` is byte-exact:
+
+```
+0x19edae6  mov eax, 0x72727563    ; "curr"
+0x19edaef  mov ecx, 0x746e6572    ; "ent"        -> "current"   (7)
+0x19edafd  mov eax, 0x2d6c6c61    ; "all-"
+0x19edb06  mov ecx, 0x6873732d    ; "-ssh"       -> "all-ssh"   (7)
+0x19edbff  mov rax, 0x64657463656c6573 ; "selected"
+0x19edc12  xor rcx, 0x6873732d          ; "-ssh"   -> "selected-ssh" (12)
+```
+
+So the accepted values are **`selected-ssh`**, **`current`** and **`all-ssh`**.
+The earlier reading of `selected` was wrong: the setter's first branch requires
+length **12**, and the second four bytes are compared to `-ssh`.
+
+`selectedTabIds` is filtered and then capped with
+`mov qword ptr [rsp+0x30], 0xc8` (**200**) at `0x19edb40`. The preference file is
+**`command-send-preferences.json`** (29 bytes, `0x1d`, passed at `0x19edbdb`).
+
+The getter's no-file branch (`0x19ed7cf`) builds the literal **`current`** and
+sets `rememberSelections = false`; when a stored scope is neither of the three,
+it also rebuilds **`current`**. `SEND_SCOPE_DEFAULT = 'current'`,
+`normalizeSendScope()` and the 200-id limit mirror that.
+
+Settings → 终端字重 now shows a read-only **命令发送范围** reference with the
+three native strings and the default; the values live in `mechanics.ts` so no
+screen can drift back to the old `selected` spelling.
 
 ---
 
@@ -725,7 +787,7 @@ These remain UI/demo decisions and are **not** claimed as original rules:
 
 ---
 
-## 13. Changes made for this pass
+## 13. Changes made in earlier passes
 
 | File | Change |
 |---|---|
@@ -751,20 +813,78 @@ These remain UI/demo decisions and are **not** claimed as original rules:
 | `src/styles.css` | `select` shares the connection-field styling |
 | `dist/` | rebuilt with `npm run build` |
 
-Verification: `npm run build` (tsc + Vite) exits 0. This pass emitted
-`dist/index.html`, `dist/assets/index-CnjrVS0X.css` and
-`dist/assets/index-DjHET9sb.js`.
+Verification: `npm run build` (tsc + Vite) exits 0. The latest build emitted
+`dist/index.html`, `dist/assets/index-DIktG94m.css` and
+`dist/assets/index-ChvLme2-.js`.
 
-Browser verification on the built site (`http://127.0.0.1:45533/`), driven over
-CDP:
+Browser verification on the latest build (`http://127.0.0.1:43167/`), driven
+over CDP with `web_walkthrough_record`:
+
+- on load the root carries the saved values — in the test profile
+  `style="--term-font: 12px; --term-weight: 600;"` after the weight was changed;
+- choosing **600** under 终端字重 rewrites it to `--term-weight: 600`;
+- choosing **16px** under 终端字号 rewrites it to `--term-font: 16px`;
+- the new 命令发送范围 block renders `selected-ssh` / `current` / `all-ssh`
+  with `current` marked as the native default and the 200-id note.
+
+Earlier browser checks of the monitoring and connection-dialog copy:
 
 - the overview starts at `资源监控 每 1s 7/11 项`;
 - choosing **10s** changes it to `每 10s 7/11 项`;
 - enabling the **GPU** chip changes it to `每 10s 8/11 项`;
 - turning monitoring **off** shows `资源监控 已关闭`, and back **on** restores
   `每 10s 8/11 项` (the choices persist in local storage);
-- the **终端字重** control changes the saved value to `600`, which sets the
-  `--term-weight` CSS variable used by log lines and the command input;
 - in the connection dialog, an SSH/SFTP connection shows
   `资源监控：默认开启 · 每 1s · 7/11 项`, while Telnet shows
   `资源监控：此连接类型不启用（原生只对 ssh 类型生效）`.
+
+---
+
+## 14. Audit log for the latest decompilation pass
+
+Each row is a function that was opened with `native_function_pseudocode` in this
+run, what the pseudo-C/disassembly actually showed, and whether the rebuild
+already matched it.
+
+| Function | Re-read evidence | Rebuild |
+|---|---|---|
+| `KeepalivePolicy::from_profile` `0x19cb650` | `ecx = 0x1e` default interval; `5` lower bound; `0xe10` = 3600 upper; `0x20` = 32 max misses; `eax = 3` misses fallback; `-1` disabled sentinel | unchanged, `resolveKeepalive()` already matched |
+| `ReconnectPolicy::from_profile` `0x19c4070` | `r13d = 2` s default initial; `0xfa` = 250 ms floor; `0x493e0` = 300000 ms ceiling; absent max delay floors at `0x1e` = 30 s; `0x19c41d8` clamps a supplied max delay to 300000 and `0x19c41e7` raises it to at least the initial delay | unchanged, `resolveReconnectPolicy()` matched |
+| `ReconnectPolicy::delay_for_attempt` `0x19c4260` | `sub esi,1`; `cmp esi,8`; `shl eax,cl`; multiply by `[rdi+8]` (initial delay); compare with `[rdi+0x18]` (max delay) | unchanged, `reconnectDelayMs()` uses `initial × 2^min(attempt−1, 8)` capped by max delay |
+| `normalize_ui_preferences` `0x19e3d90` | `+0x75c` compared with `0x190` / `0x1f4` / `0x258`; anything else stored as `0x190`; zoom fallback `0x64`, lower `0x50`, upper `0xc8` | values unchanged; **wiring fixed** — the saved font size/weight were never written to CSS |
+| `is_supported_idle_lock_minutes` `0x19ffd30` | 90-entry jump table; for 120–180, `value-120 <= 60` and bit test `0x1000000040000001` (bits 0, 30, 60) | unchanged, the 13-value list is exact |
+| `<SshConnectionDefaults as Default>::default` `0x1a1ed70` | 7-metric vector built first, 11-metric vector second; `[rbx+0x60] = 1`; `[rbx+0x68] = 0x10100` | unchanged |
+| `monitoring_enabled_for_profile` `0x19ed450` | type must equal `ssh`; `deviceMode` length 14 `network-device` → false; `enableExecChannel` length 0x11 false → false; otherwise `enableResourceMonitoring`, absent → true | unchanged |
+| `prune_transfer_history` `0x1a04e00` | prune only when `len >= 0xc9` (201); final cap `0xc8` (200); finished tasks lose manifest/chunk vectors unless `+0x2a0` (resumable) or `+0x2a1` (cleanupPending) | unchanged |
+| `retained_task_indexes` `0x1a04ae0` | non-`done`/`failed`/`cancelled` tasks kept; finished kept only while resumable/cleanup-pending; remaining slots filled by timestamp-sorted finished tasks up to `200 − required` | unchanged for this build's `running/paused/done` model |
+| `app_set_terminal_command_history` `0x19ede90` | `mov qword ptr [rsp+0x70], 0x1f4` before the filter/take collector; `command-history.json` length `0x14` | unchanged, 500/trim/blank rules already applied |
+| `app_get_command_send_preferences` `0x19ed670` | no-file branch writes `current` and `rememberSelections = false`; unknown stored scope also rewritten to `current` | new `SEND_SCOPE_DEFAULT` / `normalizeSendScope()` |
+| `app_set_command_send_preferences` `0x19edab0` | length 12 branch compares `selected` + `-ssh`; length 7 branches compare `current` and `all-ssh`; `take(0xc8)` = 200; file length `0x1d` | **corrected** `SEND_SCOPES` and added the 200 limit |
+
+Build changes for this pass:
+
+| File | Change |
+|---|---|
+| `src/mechanics.ts` | `SEND_SCOPES` corrected to `selected-ssh` / `current` / `all-ssh`; added `SEND_SCOPE_DEFAULT = 'current'`, `SEND_SCOPE_LABELS`, `normalizeSendScope()`, `COMMAND_SEND_SELECTED_LIMIT = 200`, `COMMAND_SEND_PREFERENCES_FILE` |
+| `src/App.tsx` | one effect writes the clamped `fontSize` and `fontWeight` to `--term-font` / `--term-weight` on `<html>`; previously the stylesheet never received them |
+| `src/components/Settings.tsx` | read-only 命令发送范围 reference using the corrected native strings, default and 200-id cap |
+
+
+## 15. 网页版本地服务（重建版增强）
+
+原程序是桌面应用，浏览器无法直接打开 SSH。重建版为网页版补了一个本地小程序，规则如下：
+
+- 只监听 `127.0.0.1:17822`，不监听局域网；Host 头只接受 `127.0.0.1` / `localhost` / `::1`。
+- 允许的来源：本机任意端口页面、`https://moonriverheart.github.io`，以及 `DEBUGINSSH_ORIGINS` 里追加的来源。
+- 界面首次使用显示「下载本地服务（首次安装）」；下载并双击一次后，程序会：
+  - 复制到 `%LOCALAPPDATA%\DebugInSSH`（Windows）或 `~/.local/share/debuginssh`（Linux）；
+  - 写入当前用户的开机启动项（不请求管理员权限）；
+  - 注册 `debuginssh://` 网页唤起（Windows 注册表 HKCU，Linux xdg-mime）；
+  - 打开 `http://127.0.0.1:17822/`。
+- 之后网页上的「一键启动服务」通过 `debuginssh://start` 唤起它；服务已在运行时网页每 7 秒探测一次并自动连上。
+- API 与 `bridge/server.mjs` 一致：`/api/health`、`connect`、`test`、`exec`、`disconnect`、`list`、`local/*`、`mkdir`、`delete`、`upload`、`download`；另外有 `shutdown` 和 `uninstall`。
+- 凭据只存在进程内存；`/api/health` 不含任何凭据，响应不可缓存。
+- 静态网页被编译进本地服务二进制（`include_dir`），所以下载后不需要 Node、npm 或项目源码。
+- Linux 官方发布包由 Ubuntu 24.04 构建（OpenSSL 3）；本机构建的测试包使用当前系统的 OpenSSL 4，只用于本机验证，不作为发布资产。
+
+这一段是重建版为解决「浏览器不能启动本地程序」增加的能力，不属于原程序反编译出的行为。
