@@ -40,6 +40,13 @@ export interface DirListing {
   entries: FileItem[]
 }
 
+export interface AiAnalyzeResult {
+  text: string
+  stderr?: string
+  exit_code: number
+  duration_ms: number
+}
+
 export const isDesktop =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
@@ -263,6 +270,7 @@ const ENDPOINTS: Record<string, string> = {
   mkdir_remote: '/api/mkdir',
   delete_local: '/api/local/delete',
   delete_remote: '/api/delete',
+  ai_analyze: '/api/ai/analyze',
 }
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -377,6 +385,8 @@ export const backend = {
   deleteLocal: (path: string) => invoke<{ ok: boolean }>('delete_local', { path }),
   deleteRemote: (id: string, path: string) =>
     invoke<{ ok: boolean }>('delete_remote', { id, path }),
+  aiAnalyze: (text: string, command: string, timeoutSeconds: number) =>
+    invoke<AiAnalyzeResult>('ai_analyze', { text, command, timeoutSeconds }),
 }
 
 export function errorText(error: unknown): string {

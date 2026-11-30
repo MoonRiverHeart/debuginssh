@@ -365,14 +365,31 @@ export function normalizeOverviewSectionOrder(order: readonly string[]): Overvie
   return out
 }
 
-/** `app_get_ui_preferences` (0x19da500) writes 0x01010101 at +0x765, which
- *  makes filePanelRememberRatio and overviewShowStats/Recent/AllConnections
- *  true; the following byte +0x769 makes overviewShowQuickActions true. */
+/**
+ * The native getter at 0x19da500 defaults every section to visible, but issue
+ * #20 asks the rebuilt overview to open on the useful part only: the recent
+ * connection history. The other three start collapsed (off) and can be turned
+ * back on in 设置 → 概览; the stored order is still the native one.
+ */
+export const OVERVIEW_DEFAULTS_VERSION = 2
+
 export function defaultOverviewPreferences(): OverviewPreferences {
   return {
     order: [...DEFAULT_OVERVIEW_SECTION_ORDER],
-    visible: { stats: true, recent: true, allConnections: true, quickActions: true },
+    visible: { stats: false, recent: true, allConnections: false, quickActions: false },
   }
+}
+
+/**
+ * One-time migration from the old all-visible default. A profile the person
+ * already customised (any section off) is left exactly as it is; only the old
+ * untouched 1.0.x default is moved to the new recent-only view.
+ */
+export function migrateOverviewPreferences(input: unknown, defaultsVersion: number): OverviewPreferences {
+  const prefs = normalizeOverviewPreferences(input)
+  if (defaultsVersion >= OVERVIEW_DEFAULTS_VERSION) return prefs
+  const oldDefault = OVERVIEW_SECTIONS.every((section) => prefs.visible[section])
+  return oldDefault ? defaultOverviewPreferences() : prefs
 }
 
 export function normalizeOverviewPreferences(input: unknown): OverviewPreferences {
@@ -710,4 +727,88 @@ export function clampTerminalFontWeight(value: number): number {
 export function normalizeLogLevel(value: string): (typeof LOG_LEVELS)[number] | null {
   const upper = value.trim().toUpperCase()
   return (LOG_LEVELS as readonly string[]).includes(upper) ? (upper as (typeof LOG_LEVELS)[number]) : null
+}
+
+/* ── Command templates and folders (0x19e29b0 / 0x2170c20 / 0x216b7c0) ───── */
+
+/** commands.json is the command-template store (0x1423fb4, 13 bytes). */
+export const COMMAND_TEMPLATE_FILE = 'commands.json'
+/** command-folders.json holds the folder entities (0x1423fa0, 20 bytes). */
+export const COMMAND_FOLDER_FILE = 'command-folders.json'
+/** `type` written by create_command_template (0x3f2210, 16 bytes). */
+export const COMMAND_TEMPLATE_TYPE = 'command-template'
+/** `type` written by create_command_folder (0x1423f92, 14 bytes). */
+export const COMMAND_FOLDER_TYPE = 'command-folder'
+/** id prefixes built by the two creators: "cmd" (0x1423fdf) and "cmd-folder" (0x1423fc1). */
+export const COMMAND_TEMPLATE_ID_PREFIX = 'cmd'
+export const COMMAND_FOLDER_ID_PREFIX = 'cmd-folder'
+/**
+ * create_command_template inserts `appendCarriageReturn: true` when the record
+ * has no such key: 0x2171ac0 stores the serde Bool tag 1 + value 1 (0x101).
+ * app_execute_command_template reads it with Option::or_else, defaulting true.
+ */
+export const COMMAND_TEMPLATE_APPEND_CR_DEFAULT = true
+/** An absent parentId means "root": both creators default it to the empty string. */
+export const COMMAND_ROOT_PARENT_ID = ''
+/**
+ * `order` is a Unix epoch milliseconds number written by create_command_template
+ * (0x217132b: SystemTime::now, secs × 1000 + nanos / 1e6) and by
+ * create_command_folder (the same conversion at the later `order` insert).
+ */
+export function commandEntityOrder(now = Date.now()): number {
+  return Math.max(0, Math.floor(now))
+}
+
+/**
+ * The original's placeholder grammar, read from .rodata at 0x13fc176 (11
+ * bytes): `\[p#(\d+)\]`. render_command_template (0x19e29b0) builds this regex
+ * once (panic text at 0x13fc181, "constant placeholder regex must compile").
+ */
+export const COMMAND_PLACEHOLDER_REGEX_SOURCE = '\\[p#(\\d+)\\]'
+const COMMAND_PLACEHOLDER_REGEX = new RegExp(COMMAND_PLACEHOLDER_REGEX_SOURCE, 'g')
+
+/** Number of positional values a template asks for: the largest `[p#N]`. */
+export function commandTemplateParameterCount(command: string): number {
+  let count = 0
+  for (const match of command.matchAll(COMMAND_PLACEHOLDER_REGEX)) {
+    const index = Number(match[1])
+    if (Number.isSafeInteger(index) && index > count) count = index
+  }
+  return count
+}
+
+/**
+ * Mirrors render_command_template (0x19e29b0):
+ *   - each `[p#N]` is 1-based and is replaced by params[N − 1];
+ *   - N = 0, a parse failure, or N > params.len() leaves the token unchanged
+ *     (the `rax--; cmp rax, len; jae leave` path at 0x19e302e);
+ *   - everything between matches is copied through unchanged.
+ */
+export function renderCommandTemplate(command: string, params: readonly string[]): string {
+  return command.replace(COMMAND_PLACEHOLDER_REGEX, (token: string, digits: string) => {
+    const index = Number(digits)
+    if (!Number.isSafeInteger(index) || index < 1 || index > params.length) return token
+    return params[index - 1]
+  })
+}
+
+/**
+ * delete_command_folder (0x216c9f0) removes the folder and rewrites every
+ * entity whose parentId equals it to the deleted folder's own parentId, so
+ * commands and sub-folders move one level up instead of being orphaned.
+ */
+export function removeCommandFolder<
+  C extends { parentId: string },
+  F extends { id: string; parentId: string },
+>(commands: readonly C[], folders: readonly F[], id: string): { commands: C[]; folders: F[] } {
+  const removed = folders.find((folder) => folder.id === id)
+  const parentId = removed?.parentId ?? COMMAND_ROOT_PARENT_ID
+  return {
+    commands: commands.map((command) =>
+      command.parentId === id ? { ...command, parentId } : command,
+    ),
+    folders: folders
+      .filter((folder) => folder.id !== id)
+      .map((folder) => (folder.parentId === id ? { ...folder, parentId } : folder)),
+  }
 }

@@ -39,7 +39,7 @@ function makeInitial(initial: Connection | null): Connection {
       port: 22,
       username: 'deploy',
       type: 'SSH/SFTP',
-      group: '生产环境',
+      group: '默认分组',
       note: '',
       remotePath: '~',
       auth: 'key',
@@ -197,7 +197,7 @@ export function ConnectionDialog({
                 />
               </label>
               <div className="conn-field">
-                <span>分组</span>
+                <span>分组 / 所属类型</span>
                 <div className="conn-group-chips">
                   {groups.map((group) => (
                     <button
@@ -211,6 +211,22 @@ export function ConnectionDialog({
                     </button>
                   ))}
                 </div>
+                <input
+                  list="conn-group-options"
+                  className="conn-group-input"
+                  value={form.group}
+                  placeholder="输入自定义分组，例如：测试环境、客户 A"
+                  aria-label="自定义连接分组"
+                  onChange={(e) => set('group', e.target.value)}
+                />
+                <datalist id="conn-group-options">
+                  {groups.map((group) => (
+                    <option value={group.name} key={group.id} />
+                  ))}
+                </datalist>
+                <small className="conn-foot-hint">
+                  分组可以自由输入，保存后会出现在连接筛选里；不再限制为「生产环境」。
+                </small>
               </div>
             </div>
 

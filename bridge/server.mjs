@@ -27,7 +27,7 @@ import ssh2 from 'ssh2'
 const { Client } = ssh2
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const DIST = path.resolve(HERE, '..', 'dist')
-const APP_VERSION = '1.0.1'
+const APP_VERSION = '1.0.2'
 const MAX_BODY = 1024 * 1024
 const MAX_OUTPUT = 8 * 1024 * 1024
 const EXEC_TIMEOUT_MS = 120_000
@@ -1011,6 +1011,84 @@ async function withSftp(session, action) {
   }
 }
 
+const MAX_AI_PROMPT = 200_000
+const MAX_AI_OUTPUT = 2 * 1024 * 1024
+
+/**
+ * Run the configured headless DSH command and feed it the terminal excerpt on
+ * stdin. The task never becomes part of a shell command line, so long logs and
+ * quotes are safe. The child is killed when the caller's timeout expires.
+ */
+function runAiAnalyze(input) {
+  const text = String(input?.text || '').slice(0, MAX_AI_PROMPT)
+  const command = String(input?.command || 'dsh headless').trim().slice(0, 300)
+  const timeoutSeconds = Math.min(900, Math.max(20, Number(input?.timeoutSeconds) || 180))
+  if (!text.trim()) return Promise.reject(new Error('没有可分析的终端内容'))
+  if (!command) return Promise.reject(new Error('请先在设置里填写 DSH 无头模式命令'))
+  return new Promise((resolve, reject) => {
+    const started = Date.now()
+    let child
+    try {
+      child = spawn(command, {
+        shell: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch (error) {
+      reject(new Error(`无法启动 AI 分析命令：${error?.message || error}`))
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        /* already gone */
+      }
+    }, timeoutSeconds * 1000)
+    const finish = (error, result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (error) reject(error)
+      else resolve(result)
+    }
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < MAX_AI_OUTPUT) stdout += chunk.toString('utf8')
+    })
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < MAX_AI_OUTPUT) stderr += chunk.toString('utf8')
+    })
+    child.on('error', (error) => finish(new Error(`无法启动 AI 分析命令：${error.message}`)))
+    child.on('close', (code) => {
+      if (timedOut) {
+        finish(new Error(`AI 分析超过 ${timeoutSeconds} 秒，已中止`))
+        return
+      }
+      const answer = stdout.trim()
+      if (!answer) {
+        finish(new Error(stderr.trim() || `AI 分析命令退出（code ${code}），没有返回内容`))
+        return
+      }
+      finish(null, {
+        text: answer,
+        stderr: stderr.trim().slice(0, 4000),
+        exit_code: typeof code === 'number' ? code : -1,
+        duration_ms: Date.now() - started,
+      })
+    })
+    try {
+      child.stdin.end(text, 'utf8')
+    } catch (error) {
+      finish(new Error(`无法把终端内容交给 AI：${error?.message || error}`))
+    }
+  })
+}
+
 async function handleApi(req, res, url) {
   const route = url.pathname.replace(/^\/api\//, '')
 
@@ -1038,6 +1116,15 @@ async function handleApi(req, res, url) {
   const body = await readBody(req)
 
   switch (route) {
+    case 'ai/analyze': {
+      try {
+        const result = await runAiAnalyze(body)
+        json(res, 200, result)
+      } catch (error) {
+        json(res, 502, { error: String(error?.message || error) })
+      }
+      return
+    }
     case 'connect': {
       const input = body.input || body
       const { client, info } = await connectSsh(input)

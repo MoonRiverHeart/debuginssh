@@ -1,6 +1,6 @@
 [package]
 name = "debuginssh"
-version = "1.0.1"
+version = "1.0.2"
 description = "DebugInSSH — SSH workspace for connections, terminal logs, command history and file transfer"
 authors = ["DebugInSSH"]
 edition = "2021"

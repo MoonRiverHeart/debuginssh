@@ -195,6 +195,21 @@ export function RichText({
           const marked = markMatches(token.text, query, mode)
           return <span key={index}>{marked}</span>
         }
+        if (token.kind === 'url' && /^https?:\/\//i.test(token.text)) {
+          return (
+            <a
+              key={index}
+              className="tok tok-url"
+              href={token.text}
+              target="_blank"
+              rel="noreferrer noopener"
+              title={`在新标签页打开 ${token.text}`}
+              onClick={(event) => event.stopPropagation()}
+            >
+              {markMatches(token.text, query, mode)}
+            </a>
+          )
+        }
         return (
           <span key={index} className={`tok tok-${token.kind}`}>
             {markMatches(token.text, query, mode)}

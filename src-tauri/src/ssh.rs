@@ -116,6 +116,14 @@ pub struct ExecResult {
 }
 
 #[derive(Serialize)]
+pub struct AiAnalyzeResult {
+    pub text: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+}
+
+#[derive(Serialize)]
 pub struct DirListing {
     pub path: String,
     pub entries: Vec<FileItem>,
@@ -1192,6 +1200,104 @@ pub fn exec_local(command: &str) -> Result<ExecResult, String> {
     })
 }
 
+
+/// Run the configured DSH headless command, feeding the terminal excerpt on
+/// stdin so long logs and quotes never reach a shell command line. The child is
+/// killed when the timeout expires.
+pub fn analyze_with_dsh(text: &str, command: &str, timeout_secs: u64) -> Result<AiAnalyzeResult, String> {
+    const MAX_OUTPUT: usize = 2 * 1024 * 1024;
+    let command = command.trim();
+    if command.is_empty() {
+        return Err("请先在设置里填写 DSH 无头模式命令".into());
+    }
+    if text.trim().is_empty() {
+        return Err("没有可分析的终端内容".into());
+    }
+    let timeout = timeout_secs.clamp(20, 900);
+    let start = Instant::now();
+
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg(command)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| describe(error, "无法启动 AI 分析命令"))?;
+    #[cfg(not(windows))]
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| describe(error, "无法启动 AI 分析命令"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut reader) = stdout {
+            let _ = reader.by_ref().take(MAX_OUTPUT as u64).read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut reader) = stderr {
+            let _ = reader.by_ref().take(MAX_OUTPUT as u64).read_to_end(&mut buffer);
+        }
+        buffer
+    });
+
+    let mut timed_out = false;
+    let mut exit_code = -1;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status.code().unwrap_or(-1);
+                break;
+            }
+            Ok(None) => {
+                if start.elapsed() >= Duration::from_secs(timeout) {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(error) => return Err(describe(error, "等待 AI 分析失败")),
+        }
+    }
+
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if timed_out {
+        return Err(format!("AI 分析超过 {timeout} 秒，已中止"));
+    }
+    let answer = decode_output(&stdout);
+    if answer.trim().is_empty() {
+        let error = decode_output(&stderr);
+        return Err(if error.trim().is_empty() {
+            format!("AI 分析命令退出（code {exit_code}），没有返回内容")
+        } else {
+            error
+        });
+    }
+    Ok(AiAnalyzeResult {
+        text: answer,
+        stderr: decode_output(&stderr).chars().take(4000).collect(),
+        exit_code,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
 
 /* ------------------------------------------------------------------ */
 /* Telnet (plain TCP + IAC negotiation)                                */

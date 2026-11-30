@@ -82,11 +82,19 @@ npx @tauri-apps/cli@^2 build
 
 - 浏览器无法直接发起裸 TCP/SSH 连接：网页版启动 `npm run app` 后通过本机的小程序连接真实服务器；不启动时仍可管理连接、命令模板、历史与设置，但不会用假数据冒充连接。
 - 桌面版的主机密钥只显示 SHA256 指纹，首次连接请自行核对；项目不会把凭据上传到任何服务器。
+- AI 分析使用本机已安装并登录的 DSH 无头模式（设置 → AI 分析，默认 `dsh headless`），终端内容通过标准输入交给该命令；不配置时功能保持关闭，不会上传任何内容。
 - 本项目为独立重建版本，界面与交互参考同类 SSH 工作台的通用设计，未使用原应用的商标或素材。
 
 ## 发布状态
 
-- **v1.0.1 已发布**：<https://github.com/MoonRiverHeart/debuginssh/releases/tag/v1.0.1>
+- **v1.0.2 已发布**：<https://github.com/MoonRiverHeart/debuginssh/releases/tag/v1.0.2>
+  - 新增：#10 自定义连接分组、#11 可调终端行距（默认最窄）、#12 按命令折叠/展开的命令单元与暂存区、
+    #13 可点击链接与连续 INFO 合并、#15 个人配置导入导出与升级继承、#16 自定义背景图/透明度/模糊、
+    #17 默认关闭的错误提示音、#18 过滤历史与 ↑↓ 选择、#19 DSH 无头模式 AI 分析、
+    #20 概览默认只显示最近连接。
+  - 发布数据保持干净：#14 新安装不再预置演示命令和分类；旧配置仍可导入。
+  - Windows / Linux 安装包、网页版 zip 与两个平台的本地服务包随标签构建。
+- **v1.0.1**：<https://github.com/MoonRiverHeart/debuginssh/releases/tag/v1.0.1>
   - Windows：`DebugInSSH_1.0.1_x64-setup.exe`、`DebugInSSH_1.0.1_x64_en-US.msi`
   - Linux：`DebugInSSH_1.0.1_amd64.AppImage`、`.deb`、`.rpm`
   - 网页版安装包与 Windows / Linux 本地服务包同名版本。

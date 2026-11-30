@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { RotateCw, Terminal } from 'lucide-react'
-import type { CommandTemplate, Connection, HistoryEntry, PageId, ProxyRule, Tab } from './types'
+import type { AiAnalysisSettings, BackgroundSettings, CommandFolder, CommandTemplate, Connection, HistoryEntry, PageId, ProxyRule, StagedEntry, Tab } from './types'
 import { loadState, saveState } from './storage'
 import {
   appendCommandHistory,
@@ -14,13 +14,31 @@ import {
   normalizeMonitoringInterval,
   normalizeMonitoringMetrics,
   normalizeOverviewPreferences,
+  commandTemplateParameterCount,
+  migrateOverviewPreferences,
+  OVERVIEW_DEFAULTS_VERSION,
   TERMINAL_FONT_DEFAULT,
   TERMINAL_FONT_WEIGHT_DEFAULT,
   type MonitoringSettings,
   type OverviewPreferences,
 } from './mechanics'
-import { COMMAND_FOLDERS, COMMAND_TEMPLATES } from './data'
+import {
+  COMMAND_FOLDER_RECORDS,
+  COMMAND_TEMPLATES,
+  hydrateCommandFolders,
+  hydrateCommandTemplates,
+} from './data'
 import { backend, canConnect, isDesktop, probeBridge, bridgeAddress, bridgeInfo, type AuthInput } from './api'
+import {
+  clampLineHeight,
+  normalizeAiSettings,
+  normalizeBackground,
+  normalizeStagedEntries,
+  TERMINAL_LINE_HEIGHT_DEFAULT,
+  AI_COMMAND_DEFAULT,
+  AI_TIMEOUT_DEFAULT,
+} from './features'
+import { importPersonalConfig, readPersonalConfig } from './config'
 import { TopBar } from './components/TopBar'
 import { TabBar } from './components/TabBar'
 import { Home } from './components/Home'
@@ -77,7 +95,10 @@ export default function App() {
     normalizeCommandHistory(loadState('history', [])),
   )
   const [commands, setCommands] = useState<CommandTemplate[]>(() =>
-    loadState('commands', COMMAND_TEMPLATES),
+    hydrateCommandTemplates(loadState('commands', COMMAND_TEMPLATES)),
+  )
+  const [commandFolders, setCommandFolders] = useState<CommandFolder[]>(() =>
+    hydrateCommandFolders(loadState('commandFolders', COMMAND_FOLDER_RECORDS)),
   )
   const [proxies, setProxies] = useState<ProxyRule[]>(() => loadState('proxies', []))
   const [editingConnection, setEditingConnection] = useState<Connection | null | undefined>(undefined)
@@ -97,7 +118,31 @@ export default function App() {
     clampTerminalFontWeight(loadState('termFontWeight', TERMINAL_FONT_WEIGHT_DEFAULT)),
   )
   const [overview, setOverview] = useState<OverviewPreferences>(() =>
-    normalizeOverviewPreferences(loadState('overviewPreferences', defaultOverviewPreferences())),
+    migrateOverviewPreferences(
+      loadState('overviewPreferences', defaultOverviewPreferences()),
+      loadState('overviewDefaultsVersion', 0),
+    ),
+  )
+  const [termLineHeight, setTermLineHeight] = useState<number>(() =>
+    clampLineHeight(loadState('termLineHeight', TERMINAL_LINE_HEIGHT_DEFAULT)),
+  )
+  const [background, setBackground] = useState<BackgroundSettings>(() =>
+    normalizeBackground(loadState('background', { image: '', opacity: 0.28, blur: 6 })),
+  )
+  const [errorSound, setErrorSound] = useState<boolean>(() =>
+    loadState('errorSoundEnabled', false),
+  )
+  const [ai, setAi] = useState<AiAnalysisSettings>(() =>
+    normalizeAiSettings(
+      loadState('aiAnalysis', {
+        enabled: false,
+        command: AI_COMMAND_DEFAULT,
+        timeoutSeconds: AI_TIMEOUT_DEFAULT,
+      }),
+    ),
+  )
+  const [staging, setStaging] = useState<StagedEntry[]>(() =>
+    normalizeStagedEntries(loadState('staging', [])),
   )
   const [monitoring, setMonitoring] = useState<MonitoringSettings>(() => {
     const base = defaultMonitoringSettings()
@@ -194,6 +239,10 @@ export default function App() {
   }, [commands])
 
   useEffect(() => {
+    saveState('commandFolders', commandFolders)
+  }, [commandFolders])
+
+  useEffect(() => {
     saveState('proxies', proxies)
   }, [proxies])
 
@@ -220,7 +269,29 @@ export default function App() {
 
   useEffect(() => {
     saveState('overviewPreferences', overview)
+    saveState('overviewDefaultsVersion', OVERVIEW_DEFAULTS_VERSION)
   }, [overview])
+
+  useEffect(() => {
+    saveState('termLineHeight', termLineHeight)
+    document.documentElement.style.setProperty('--term-line-height', String(termLineHeight))
+  }, [termLineHeight])
+
+  useEffect(() => {
+    saveState('background', background)
+  }, [background])
+
+  useEffect(() => {
+    saveState('errorSoundEnabled', errorSound)
+  }, [errorSound])
+
+  useEffect(() => {
+    saveState('aiAnalysis', ai)
+  }, [ai])
+
+  useEffect(() => {
+    saveState('staging', staging)
+  }, [staging])
 
   useEffect(() => {
     saveState('monitoringEnabled', monitoring.enabled)
@@ -481,6 +552,39 @@ export default function App() {
     [mergeImportedConnections, showToast],
   )
 
+  const exportPersonalConfig = useCallback(() => {
+    const profile = readPersonalConfig()
+    const blob = new Blob([JSON.stringify(profile, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `debuginssh-profile-v${profile.configVersion}-${new Date().toISOString().slice(0, 10)}.json`
+    link.click()
+    URL.revokeObjectURL(url)
+    showToast('个人配置已导出（不含密码）')
+  }, [showToast])
+
+  const importPersonalConfigFile = useCallback(
+    (file: File) => {
+      const reader = new FileReader()
+      reader.onload = () => {
+        try {
+          const result = importPersonalConfig(JSON.parse(String(reader.result)))
+          showToast(
+            `已导入 ${result.imported.length} 项配置` +
+              (result.ignored.length ? `，忽略 ${result.ignored.length} 个未知项` : '') +
+              '，正在重新载入…',
+          )
+          window.setTimeout(() => window.location.reload(), 650)
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : '配置导入失败')
+        }
+      }
+      reader.readAsText(file)
+    },
+    [showToast],
+  )
+
   const saveConnection = useCallback(
     (conn: Connection) => {
       setConnections((prev) => {
@@ -506,7 +610,10 @@ export default function App() {
     (cmd: CommandTemplate) => {
       setCommands((prev) => {
         const exists = prev.some((c) => c.id === cmd.id)
-        return exists ? prev.map((c) => (c.id === cmd.id ? cmd : c)) : [cmd, ...prev]
+        const next = exists ? prev.map((c) => (c.id === cmd.id ? cmd : c)) : [...prev, cmd]
+        /* create_command_template writes order = Unix epoch milliseconds; the
+           list keeps that native order. */
+        return [...next].sort((a, b) => a.order - b.order)
       })
       setEditingCommand(undefined)
       showToast(editingCommand ? '快捷命令已更新' : '快捷命令已保存')
@@ -514,8 +621,39 @@ export default function App() {
     [editingCommand, showToast],
   )
 
+  const createCommandFolder = useCallback(
+    (folder: CommandFolder) => {
+      setCommandFolders((prev) => [...prev, folder])
+      showToast(`分类「${folder.name}」已创建`)
+    },
+    [showToast],
+  )
+
+  /* delete_command_folder at 0x216c9f0: every entity whose parentId is the
+     deleted folder is rewritten to the folder's own parentId. */
+  const deleteCommandFolder = useCallback(
+    (id: string) => {
+      const target = commandFolders.find((folder) => folder.id === id)
+      const parentId = target?.parentId ?? ''
+      setCommands((prev) =>
+        prev.map((command) => (command.parentId === id ? { ...command, parentId } : command)),
+      )
+      setCommandFolders((prev) =>
+        prev
+          .filter((folder) => folder.id !== id)
+          .map((folder) => (folder.parentId === id ? { ...folder, parentId } : folder)),
+      )
+      showToast(
+        parentId
+          ? `分类「${target?.name ?? id}」已删除，内容移到上一级分类`
+          : `分类「${target?.name ?? id}」已删除，内容移到未分类`,
+      )
+    },
+    [commandFolders, showToast],
+  )
+
   const sendCommand = useCallback(
-    async (cmd: CommandTemplate) => {
+    async (cmd: CommandTemplate, rendered?: string) => {
       const target = connections.find((c) => c.status === 'online') ?? connections[0]
       if (!target) {
         showToast('请先创建一个连接')
@@ -523,8 +661,17 @@ export default function App() {
       }
       const tabId = await openTerminal(target)
       if (!tabId) return
-      setSeed({ tabId, command: cmd.command })
-      showToast(`已填入 ${target.name} 的终端输入框，回车后执行`)
+      const command = rendered ?? cmd.command
+      setSeed({ tabId, command })
+      setCommands((prev) =>
+        prev.map((item) => (item.id === cmd.id ? { ...item, uses: item.uses + 1 } : item)),
+      )
+      const params = commandTemplateParameterCount(cmd.command)
+      showToast(
+        params
+          ? `已填入参数化命令（${params} 个占位符）到 ${target.name} 的终端输入框`
+          : `已填入 ${target.name} 的终端输入框，回车后执行`,
+      )
     },
     [connections, openTerminal, showToast],
   )
@@ -591,12 +738,15 @@ export default function App() {
         return (
           <Commands
             commands={commands}
+            folders={commandFolders}
             onNew={() => setEditingCommand(null)}
             onEdit={(c) => setEditingCommand(c)}
             onDelete={(id) => {
               setCommands((prev) => prev.filter((c) => c.id !== id))
               showToast('快捷命令已删除')
             }}
+            onCreateFolder={createCommandFolder}
+            onDeleteFolder={deleteCommandFolder}
             onSend={sendCommand}
             onToast={showToast}
           />
@@ -632,7 +782,7 @@ export default function App() {
           />
         )
     }
-  }, [bridge, commands, connections, deleteConnection, groups, history.length, monitoring, navigate, openLocalTerminal, openTerminal, openTransfer, overview, page, proxies, sendCommand, showToast])
+  }, [bridge, commandFolders, commands, connections, createCommandFolder, deleteCommandFolder, deleteConnection, groups, history.length, monitoring, navigate, openLocalTerminal, openTerminal, openTransfer, overview, page, proxies, sendCommand, showToast])
 
   function renderTerminal(tab: Tab) {
     const local = tab.connectionId === LOCAL_CONNECTION.id
@@ -679,6 +829,10 @@ export default function App() {
         historySeed={historySeed === tab.id}
         onHistorySeedUsed={() => setHistorySeed(null)}
         onRecord={(entry) => setHistory((prev) => appendCommandHistory(prev, entry))}
+        staging={staging}
+        onStagingChange={setStaging}
+        errorSound={errorSound}
+        ai={ai}
         onToast={showToast}
         onReconnect={() => void reconnectTab(tab.id)}
         onAuthFailed={() => {
@@ -717,7 +871,18 @@ export default function App() {
   }
 
   return (
-    <div className="app">
+    <div className={`app ${background.image ? 'has-background' : ''}`}>
+      {background.image ? (
+        <div
+          className="app-background"
+          aria-hidden="true"
+          style={{
+            backgroundImage: `url(${background.image})`,
+            opacity: background.opacity,
+            filter: `blur(${background.blur}px)`,
+          }}
+        />
+      ) : null}
       <TopBar
         active={navActive}
         sessionCount={tabs.filter((t) => t.kind === 'terminal').length}
@@ -799,7 +964,7 @@ export default function App() {
       {editingCommand !== undefined ? (
         <CommandDialog
           initial={editingCommand}
-          folders={COMMAND_FOLDERS.filter((f) => f.id !== 'all').map((f) => f.name)}
+          folders={commandFolders}
           onSave={saveCommand}
           onClose={() => setEditingCommand(undefined)}
         />
@@ -856,6 +1021,16 @@ export default function App() {
           }
           idleLockMinutes={idleLockMinutes}
           onIdleLockMinutes={(minutes) => setIdleLockMinutes(normalizeIdleLockMinutes(minutes))}
+          lineHeight={termLineHeight}
+          onLineHeight={(value) => setTermLineHeight(clampLineHeight(value))}
+          background={background}
+          onBackgroundChange={setBackground}
+          errorSound={errorSound}
+          onErrorSound={setErrorSound}
+          ai={ai}
+          onAiChange={setAi}
+          onExportConfig={exportPersonalConfig}
+          onImportConfig={importPersonalConfigFile}
           onLockNow={() => {
             setSettingsOpen(false)
             setLocked(true)

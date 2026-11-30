@@ -59,6 +59,49 @@ export interface LogLine {
   message: string
   detail?: string
   raw: string
+  /** Command unit this line belongs to (issue #12). */
+  unitId?: string
+  /** Set only on the marker line that starts a unit. */
+  unitCommand?: string
+  /** Carried by the marker so a unit can report its own exit status. */
+  unitExit?: number | null
+}
+
+/** One saved block in the terminal staging area (issue #12). */
+export interface StagedEntry {
+  id: string
+  title: string
+  command: string
+  host: string
+  time: string
+  content: string
+  lineCount: number
+  level: LogLevel
+  createdAt: number
+}
+
+/** Page background image settings (issue #16). */
+export interface BackgroundSettings {
+  image: string
+  opacity: number
+  blur: number
+}
+
+/** Headless DSH analysis configuration (issue #19). */
+export interface AiAnalysisSettings {
+  enabled: boolean
+  command: string
+  timeoutSeconds: number
+}
+
+export interface CommandFolder {
+  /** Native folder id: "cmd-folder" + a counter (0x216b7c0). */
+  id: string
+  name: string
+  /** Parent folder id, "" for a root folder (native default). */
+  parentId: string
+  /** Unix epoch milliseconds, written by the native creator. */
+  order: number
 }
 
 export interface CommandTemplate {
@@ -66,7 +109,12 @@ export interface CommandTemplate {
   name: string
   command: string
   description: string
-  folder: string
+  /** Parent folder id, "" when the command sits at the root. */
+  parentId: string
+  /** Unix epoch milliseconds, written by create_command_template. */
+  order: number
+  /** Native default true; the original sends a carriage return after the command. */
+  appendCarriageReturn: boolean
   favorite?: boolean
   uses: number
 }

@@ -1,16 +1,23 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { APP_VERSION } from '../version'
 import {
+  Bot,
   Check,
   ChevronDown,
   ChevronUp,
+  Download,
+  Image as ImageIcon,
   Lock,
   Moon,
   Pencil,
   Settings2,
+  Sparkles,
   Sun,
   Terminal,
   Trash2,
+  Upload,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react'
 import {
@@ -55,6 +62,22 @@ import {
   type OverviewPreferences,
 } from '../mechanics'
 import { loadState, saveState } from '../storage'
+import {
+  AI_COMMAND_DEFAULT,
+  AI_TIMEOUT_DEFAULT,
+  AI_TIMEOUT_MAX,
+  AI_TIMEOUT_MIN,
+  BACKGROUND_BLUR_MAX,
+  BACKGROUND_OPACITY_MAX,
+  TERMINAL_LINE_HEIGHT_MAX,
+  TERMINAL_LINE_HEIGHT_MIN,
+  TERMINAL_LINE_HEIGHT_PRESETS,
+  clampBackgroundBlur,
+  clampBackgroundOpacity,
+  clampLineHeight,
+} from '../features'
+import type { AiAnalysisSettings, BackgroundSettings } from '../types'
+import { readBackgroundImage } from '../background'
 
 const FONT_PRESETS = [12, 13, 14, 15, 16]
 const FONT_WEIGHT_LABELS: Record<number, string> = { 400: '常规', 500: '中等', 600: '半粗' }
@@ -168,6 +191,16 @@ export function Settings({
   onMonitoringChange,
   idleLockMinutes,
   onIdleLockMinutes,
+  lineHeight,
+  onLineHeight,
+  background,
+  onBackgroundChange,
+  errorSound,
+  onErrorSound,
+  ai,
+  onAiChange,
+  onExportConfig,
+  onImportConfig,
   onLockNow,
   onClose,
   onClearHistory,
@@ -187,6 +220,16 @@ export function Settings({
   onMonitoringChange: (next: MonitoringSettings) => void
   idleLockMinutes: number
   onIdleLockMinutes: (minutes: number) => void
+  lineHeight: number
+  onLineHeight: (value: number) => void
+  background: BackgroundSettings
+  onBackgroundChange: (next: BackgroundSettings) => void
+  errorSound: boolean
+  onErrorSound: (on: boolean) => void
+  ai: AiAnalysisSettings
+  onAiChange: (next: AiAnalysisSettings) => void
+  onExportConfig: () => void
+  onImportConfig: (file: File) => void
   onLockNow: () => void
   onClose: () => void
   onClearHistory: () => void
@@ -238,6 +281,9 @@ export function Settings({
   const diagnosticVersion = normalizeDiagnosticLogDefaultsVersion(
     loadState('diagnosticLogDefaultsVersion', DIAGNOSTIC_LOG_DEFAULTS_VERSION),
   )
+  const backgroundInputRef = useRef<HTMLInputElement>(null)
+  const configInputRef = useRef<HTMLInputElement>(null)
+  const [backgroundBusy, setBackgroundBusy] = useState(false)
 
   const keepalive = resolveKeepalive(keepaliveEnabled, interval, misses)
   const reconnect = resolveReconnectPolicy(reconnectOn, attempts, initialDelay, maxDelay)
@@ -285,6 +331,20 @@ export function Settings({
   useEffect(() => {
     saveState('defaultRemotePath', defaultPath || '~')
   }, [defaultPath])
+
+  async function pickBackground(file: File) {
+    setBackgroundBusy(true)
+    try {
+      const image = await readBackgroundImage(file)
+      onBackgroundChange({ ...background, image })
+      onToast('背景图片已应用，可以继续调整透明度和模糊')
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : '背景图片读取失败')
+    } finally {
+      setBackgroundBusy(false)
+      if (backgroundInputRef.current) backgroundInputRef.current.value = ''
+    }
+  }
 
   function applyCustomFont() {
     const next = clampTerminalFont(Number(fontDraft))
@@ -367,6 +427,99 @@ export function Settings({
 
           <section className="setting-group">
             <div className="setting-group-head">
+              <h3>页面背景</h3>
+              <span>{background.image ? '已启用自定义图片' : '默认纯色'}</span>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>背景图片</span>
+                <small>支持 JPG / PNG / WebP，自动压缩后只保存在本机</small>
+              </div>
+              <div className="setting-inline-value">
+                <input
+                  ref={backgroundInputRef}
+                  type="file"
+                  accept="image/*"
+                  style={{ display: 'none' }}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0]
+                    if (file) void pickBackground(file)
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-ghost tiny"
+                  disabled={backgroundBusy}
+                  onClick={() => backgroundInputRef.current?.click()}
+                >
+                  <ImageIcon size={12} /> {backgroundBusy ? '处理中…' : background.image ? '更换图片' : '选择图片'}
+                </button>
+                {background.image ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost tiny danger-text"
+                    onClick={() => onBackgroundChange({ ...background, image: '' })}
+                  >
+                    <Trash2 size={12} /> 移除
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            {background.image ? (
+              <>
+                <div className="setting-inline">
+                  <div className="setting-inline-label">
+                    <span>透明度</span>
+                    <small>{Math.round(background.opacity * 100)}% · 越低越不抢文字</small>
+                  </div>
+                  <div className="setting-inline-value bg-slider">
+                    <input
+                      type="range"
+                      min={0}
+                      max={BACKGROUND_OPACITY_MAX * 100}
+                      step={1}
+                      value={Math.round(background.opacity * 100)}
+                      aria-label="背景图片透明度"
+                      onChange={(event) =>
+                        onBackgroundChange({
+                          ...background,
+                          opacity: clampBackgroundOpacity(Number(event.target.value) / 100),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="setting-inline">
+                  <div className="setting-inline-label">
+                    <span>模糊</span>
+                    <small>{background.blur}px · 让背景退到内容后面</small>
+                  </div>
+                  <div className="setting-inline-value bg-slider">
+                    <input
+                      type="range"
+                      min={0}
+                      max={BACKGROUND_BLUR_MAX}
+                      step={1}
+                      value={background.blur}
+                      aria-label="背景图片模糊"
+                      onChange={(event) =>
+                        onBackgroundChange({
+                          ...background,
+                          blur: clampBackgroundBlur(Number(event.target.value)),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              </>
+            ) : null}
+            <div className="setting-note">
+              背景层固定在窗口最底层，不影响终端、弹窗和文字对比度；透明度和模糊可以随时调整。
+            </div>
+          </section>
+
+          <section className="setting-group">
+            <div className="setting-group-head">
               <h3>概览</h3>
               <span>4 个原生区块 · 顺序可调</span>
             </div>
@@ -415,7 +568,7 @@ export function Settings({
             <div className="setting-note">
               原生规则：区块 id 只能是 stats / recent / allConnections / quickActions。
               未知项与重复项会被丢弃，缺失项按 stats → recent → allConnections → quickActions
-              补回；四个开关默认全部开启。
+              补回；新安装默认只打开「最近连接」，其他区块由你按需开启。
             </div>
           </section>
 
@@ -503,6 +656,48 @@ export function Settings({
             </div>
             <div className="setting-note">
               原版只接受 400 / 500 / 600，保存的其他值会归一为 {TERMINAL_FONT_WEIGHT_DEFAULT}（常规）。
+            </div>
+          </section>
+
+          <section className="setting-group">
+            <div className="setting-group-head">
+              <h3>终端行距</h3>
+              <span>当前 {lineHeight.toFixed(2)}×</span>
+            </div>
+            <div className="choice-grid four">
+              {TERMINAL_LINE_HEIGHT_PRESETS.map((value) => (
+                <button
+                  type="button"
+                  key={value}
+                  data-testid={`line-height-${value}`}
+                  className={`choice-tile compact ${Math.abs(lineHeight - value) < 0.005 ? 'on' : ''}`}
+                  aria-pressed={Math.abs(lineHeight - value) < 0.005}
+                  onClick={() => onLineHeight(value)}
+                >
+                  {value === TERMINAL_LINE_HEIGHT_PRESETS[0] ? '最窄' : `${value}×`}
+                  <small className="mono">{value}</small>
+                </button>
+              ))}
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>自定义行距</span>
+                <small>{TERMINAL_LINE_HEIGHT_MIN}–{TERMINAL_LINE_HEIGHT_MAX}×，默认最窄，只留出辨认行与行的空隙</small>
+              </div>
+              <div className="setting-inline-value bg-slider">
+                <input
+                  type="range"
+                  min={TERMINAL_LINE_HEIGHT_MIN * 100}
+                  max={TERMINAL_LINE_HEIGHT_MAX * 100}
+                  step={1}
+                  value={Math.round(lineHeight * 100)}
+                  aria-label="终端行距"
+                  onChange={(event) => onLineHeight(clampLineHeight(Number(event.target.value) / 100))}
+                />
+              </div>
+            </div>
+            <div className="setting-note">
+              <Terminal size={12} /> 行距只影响日志与终端输出，不影响按钮和标题；默认 1.12× 比原版更紧凑。
             </div>
           </section>
 
@@ -893,6 +1088,170 @@ export function Settings({
               onSave={(next) => setDefaultPath(next || '~')}
             />
             </> : null}
+          </section>
+
+          <section className="setting-group">
+            <div className="setting-group-head">
+              <h3>错误提示音</h3>
+              <span>默认关闭</span>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>出现 ERROR 时轻响一声</span>
+                <small>很短、音量低，2 秒内最多一次；不会打断正在输入的命令</small>
+              </div>
+              <div className="choice-grid two inline-choices">
+                <button
+                  type="button"
+                  data-testid="error-sound-on"
+                  className={`choice-tile compact ${errorSound ? 'on' : ''}`}
+                  aria-pressed={errorSound}
+                  onClick={() => {
+                    onErrorSound(true)
+                    onToast('已开启错误提示音')
+                  }}
+                >
+                  <Volume2 size={13} /> 开启
+                </button>
+                <button
+                  type="button"
+                  data-testid="error-sound-off"
+                  className={`choice-tile compact ${!errorSound ? 'on' : ''}`}
+                  aria-pressed={!errorSound}
+                  onClick={() => {
+                    onErrorSound(false)
+                    onToast('已关闭错误提示音')
+                  }}
+                >
+                  <VolumeX size={13} /> 关闭
+                </button>
+              </div>
+            </div>
+            <div className="setting-note">
+              提示音使用浏览器自己的音频接口生成，不加载外部声音文件；默认关闭，避免打断工作。
+            </div>
+          </section>
+
+          <section className="setting-group">
+            <div className="setting-group-head">
+              <h3>AI 分析（DSH 无头模式）</h3>
+              <span>{ai.enabled ? '已启用' : '未启用'}</span>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>允许一键分析</span>
+                <small>在命令单元或暂存区点「AI 分析」，调用本机已安装并登录的 dsh</small>
+              </div>
+              <div className="choice-grid two inline-choices">
+                <button
+                  type="button"
+                  data-testid="ai-on"
+                  className={`choice-tile compact ${ai.enabled ? 'on' : ''}`}
+                  aria-pressed={ai.enabled}
+                  onClick={() => onAiChange({ ...ai, enabled: true })}
+                >
+                  开启
+                </button>
+                <button
+                  type="button"
+                  data-testid="ai-off"
+                  className={`choice-tile compact ${!ai.enabled ? 'on' : ''}`}
+                  aria-pressed={!ai.enabled}
+                  onClick={() => onAiChange({ ...ai, enabled: false })}
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>无头模式命令</span>
+                <small>默认 `dsh headless`；任务文本通过标准输入传入</small>
+              </div>
+              <div className="setting-inline-value ai-command-field">
+                <input
+                  className="mono"
+                  value={ai.command}
+                  placeholder={AI_COMMAND_DEFAULT}
+                  aria-label="DSH 无头模式命令"
+                  onChange={(event) => onAiChange({ ...ai, command: event.target.value })}
+                  onBlur={() => {
+                    if (!ai.command.trim()) onAiChange({ ...ai, command: AI_COMMAND_DEFAULT })
+                  }}
+                />
+              </div>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>超时</span>
+                <small>{AI_TIMEOUT_MIN}–{AI_TIMEOUT_MAX} 秒；超时会中止本次分析</small>
+              </div>
+              <div className="setting-inline-value">
+                <label className="mini-field">
+                  <span>秒</span>
+                  <input
+                    type="number"
+                    min={AI_TIMEOUT_MIN}
+                    max={AI_TIMEOUT_MAX}
+                    value={ai.timeoutSeconds}
+                    className="mono"
+                    onChange={(event) => {
+                      const value = Number(event.target.value)
+                      if (Number.isFinite(value)) {
+                        onAiChange({
+                          ...ai,
+                          timeoutSeconds: Math.round(Math.min(AI_TIMEOUT_MAX, Math.max(AI_TIMEOUT_MIN, value))),
+                        })
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+            <div className="setting-note">
+              <Bot size={12} /> 需要本机已安装 DSH 并完成登录（`dsh headless "问题"` 能直接回答）。
+              分析在本地进程里运行，终端内容会作为任务文本传给该命令；结果只显示在当前终端，不会自动执行任何命令。
+            </div>
+          </section>
+
+          <section className="setting-group">
+            <div className="setting-group-head">
+              <h3>个人配置备份</h3>
+              <span>导入 / 导出</span>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>配置文件</span>
+                <small>包含连接、命令、外观、终端、AI 与暂存区；不包含保存的密码</small>
+              </div>
+              <div className="setting-inline-value">
+                <button type="button" className="btn btn-ghost tiny" onClick={onExportConfig}>
+                  <Download size={12} /> 导出
+                </button>
+                <input
+                  ref={configInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  style={{ display: 'none' }}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0]
+                    if (file) onImportConfig(file)
+                    if (configInputRef.current) configInputRef.current.value = ''
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-ghost tiny"
+                  onClick={() => configInputRef.current?.click()}
+                >
+                  <Upload size={12} /> 导入
+                </button>
+              </div>
+            </div>
+            <div className="setting-note">
+              <Sparkles size={12} /> 配置带版本号：旧版本导出的文件导入新版本时，缺失的新设置会自动使用默认值；
+              已有设置不会被覆盖成演示数据。导出文件可直接留作升级前的备份。
+            </div>
           </section>
 
           <section className="setting-group">

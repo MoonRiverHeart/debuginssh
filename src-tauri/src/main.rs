@@ -95,6 +95,15 @@ fn ssh_disconnect(state: State<'_, ssh::AppState>, id: String) -> SimpleResult {
 }
 
 #[tauri::command(async)]
+fn ai_analyze(
+    text: String,
+    command: String,
+    timeout_seconds: Option<u64>,
+) -> Result<ssh::AiAnalyzeResult, String> {
+    ssh::analyze_with_dsh(&text, &command, timeout_seconds.unwrap_or(180))
+}
+
+#[tauri::command(async)]
 fn ssh_list(
     state: State<'_, ssh::AppState>,
     id: String,
@@ -304,7 +313,8 @@ fn main() {
             mkdir_local,
             mkdir_remote,
             delete_local,
-            delete_remote
+            delete_remote,
+            ai_analyze
         ])
         .run(tauri::generate_context!())
         .expect("error while running DebugInSSH");

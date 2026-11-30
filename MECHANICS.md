@@ -67,6 +67,19 @@ disables the policy even when the enabled flag is true, because the original
 stores the `-1` sentinel. Both are now in the build; details and instruction
 quotes are in §18.
 
+### Newest pass (command templates and folders)
+
+This pass opened the native command-template store behind the rebuilt
+命令管理器: `render_command_template` (`0x19e29b0`), `create_command_template`
+(`0x2170c20`), `delete_command_template` (`0x2171f80`), the folder creators /
+updaters / deleter (`0x216b7c0`, `0x216d7b0`, `0x216c9f0`) and
+`heal_command_templates` (`0x216e2e0`). It recovered the `[p#N]` placeholder
+grammar, the record fields and defaults (`command-template` / `command-folder`,
+`order` = Unix epoch milliseconds, `parentId` root = `""`,
+`appendCarriageReturn` default true), and the delete-folder rule that moves
+children up one level. Details and instruction quotes are in §20; the rebuild
+now uses a real folder record plus a parameter dialog.
+
 ### This pass (audit, then rebuild)
 
 The functions that decide the values used by the rebuilt screens were opened
@@ -138,6 +151,13 @@ stylesheet reads, and the scope constants were wrong. Details in §14.
 | `0x19e7770` | `app_set_security_settings` | validates/normalises the incoming security config |
 | `0x292fe50` | `backup_crypto::validate_password` | lock password: ≥ 8 chars, upper + lower case |
 | `0x2170c20` | `profile_ops::create_command_template` | quick-command JSON shape and defaults |
+| `0x19e29b0` | `commands::render_command_template` | `[p#N]` regex, 1-based substitution, out-of-range tokens kept |
+| `0x2171f80` | `profile_ops::delete_command_template` | removes the matching id from commands.json and saves |
+| `0x216b7c0` | `profile_ops::create_command_folder` | folder type/id/parentId/order/name defaults |
+| `0x216d7b0` | `profile_ops::update_command_folder` | patch merge keeps unspecified fields |
+| `0x216c9f0` | `profile_ops::delete_command_folder` | children with the deleted parentId are reparented |
+| `0x216e2e0` | `profile_ops::heal_command_templates` | missing `command` / `appendCarriageReturn` are patched |
+| `0x2311ea0` | `commands::app_execute_command_template` closure | reads `appendCarriageReturn`, renders, sends terminal input |
 
 ---
 
@@ -1492,3 +1512,187 @@ proxy and doing a list again: both backends reconnect and return entries.
 - `test/browser-check.mjs` (8) and `test/browser-telnet.mjs` (5): real browser
   runs for prompt formatting, command execution, ↑ history, status dot,
   reconnect bar, double-click reconnect, Telnet login and no IAC leak.
+
+---
+
+## 20. 命令模板与命令文件夹（`0x19e29b0` / `0x2170c20` / `0x216b7c0`）
+
+这一节是本次反编译新增的：重建版的「命令管理器」原来把分类当成模板上的一个
+自由文本字段，也没有参数。原版其实有两份独立存储、一套 `[p#N]` 占位符语法，
+以及“删除分类时子项上移”的规则。
+
+### 20.1 本次读取的函数
+
+| 地址 | 符号 | 读出了什么 |
+|---|---|---|
+| `0x19e29b0` | `fileterm_lib::commands::render_command_template` | 占位符正则、1 基下标、越界保留原样 |
+| `0x2170c20` | `fileterm_lib::services::profile_ops::create_command_template` | 模板字段、类型、id 前缀、`order`、`appendCarriageReturn` 默认值 |
+| `0x2171f80` | `profile_ops::delete_command_template` | 按 id 从 `commands.json` 删除并保存 |
+| `0x216b7c0` | `profile_ops::create_command_folder` | 文件夹字段、类型、id 前缀、根 `parentId`、`order` |
+| `0x216d7b0` | `profile_ops::update_command_folder` | 读取旧记录、替换补丁字段、两份存储一起保存 |
+| `0x216c9f0` | `profile_ops::delete_command_folder` | 子命令/子文件夹的 `parentId` 改成被删文件夹的父级 |
+| `0x216e2e0` | `profile_ops::heal_command_templates` | 缺 `command` 补空串、缺 `appendCarriageReturn` 补 true |
+| `0x2311ea0` | `commands::app_execute_command_template` 闭包 | 读取 `appendCarriageReturn`、渲染并发送终端输入 |
+
+### 20.2 占位符语法：`[p#N]`
+
+`.rodata` 的 `0x13fc176` 处有 11 个字节，就是原版编译好的正则：
+
+```
+5c 5b 70 23 28 5c 64 2b 29 5c 5d     \[p#(\d+)\]
+```
+
+`render_command_template`（`0x19e29b0`）在启动时编译这个正则；`0x13fc181`
+的 39 字节 panic 文本是 `"constant placeholder regex must compile"`，说明它
+是常量正则而不是运行时拼接的。
+
+替换规则（从 `0x19e2d77`…`0x19e302e` 的匹配循环读出）：
+
+| 情况 | 结果 |
+|---|---|
+| `[p#N]`，`1 ≤ N ≤ params.len()` | 替换为 `params[N−1]`（**1 基**） |
+| `N = 0` | 原样保留（`dec rax` 后为 0，直接走 leave 路径） |
+| `N > params.len()` | 原样保留 |
+| 数字溢出 / 不是数字 | 不匹配，原样保留 |
+| 参数值是空串 | 替换成空串（参数是普通字符串） |
+| 两个占位符之间的文本 | 原样复制 |
+
+因此“参数个数”就是模板里出现过的最大 `N`；重建版用
+`commandTemplateParameterCount()` 求这个值，再弹窗要求填 N 个值。
+
+### 20.3 存储文件与记录字段
+
+两份文件的名字在 `0x1423fa0` / `0x1423fb4`：
+
+| 文件 | 地址 | 长度 |
+|---|---|---|
+| `command-folders.json` | `0x1423fa0` | 20 |
+| `commands.json` | `0x1423fb4` | 13 |
+
+`create_command_template`（`0x2170c20`）写入的字段：
+
+| 字段 | 默认值 / 来源 | 证据 |
+|---|---|---|
+| `id` | 前缀 `cmd`（`0x1423fdf`，3 字节）+ 生成的后缀 | `0x2170d83` 先建 `"id"`，再 `format!` |
+| `type` | `"command-template"`（`0x3f2210`，16 字节） | `movups xmm0,[0x3f2210]` |
+| `order` | `SystemTime::now()` 的 Unix 毫秒 | `0x217132b`：`secs×1000 + nanos/1e6`（魔数 `0x431bde83 >> 0x32` 即除 1e6） |
+| `command` | 缺省空串 `""` | `0x21716ab` 建 7 字节 `"command"`，插入空 String |
+| `appendCarriageReturn` | 缺省 `true` | `0x2171ac0` 写入 `0x101`（serde Bool 标签 1 + 值 1） |
+| `name` | 缺省空串 `""` | `0x21717c0` 建 7 字节 `"name"`，插入空 String |
+
+文件夹记录由 `create_command_folder`（`0x216b7c0`）写入：
+
+| 字段 | 默认值 / 来源 | 证据 |
+|---|---|---|
+| `id` | 前缀 `cmd-folder`（`0x1423fc1`，10 字节）+ 后缀 | `0x216b7c0` 的 `format!` |
+| `type` | `"command-folder"`（14 字节） | `0x216bb5a` 用两个立即数拼出 `command-` + `folder` |
+| `parentId` | 缺省 `""`（根） | `0x216bd4b` 插入空 String |
+| `order` | Unix 毫秒，算法同上 | `0x216c599` 的 `order` 插入 |
+| `name` | 调用方传入 | `0x216be5e` 建 4 字节 `"name"` |
+
+`heal_command_templates`（`0x216e2e0`）调用
+`heal_typed_entities(..., "command-template", 16)`，然后给每条记录补两个键：
+
+* 缺 `command`（7 字节）→ 插入空字符串；
+* 缺 `appendCarriageReturn`（20 字节）→ 插入 `true`。
+
+原版新建模板时**不写** `parentId`；没有这个键的记录不属于任何文件夹（根级）。
+`delete_command_folder` 只按 `parentId` 字符串相等来找子项，所以缺键自然不会被
+误认成某个文件夹的子项。
+
+### 20.4 删除文件夹：子项上移一级
+
+`delete_command_folder`（`0x216c9f0`）先读两份存储，再遍历所有对象：
+
+```
+parentId == 被删文件夹 id  →  parentId = 被删文件夹自己的 parentId
+```
+
+也就是命令和子文件夹都移动到上一级；随后从 `command-folders.json` 删除该文件夹。
+如果被删的是根文件夹（`parentId == ""`），子项就变成根级。重建版的
+`removeCommandFolder()` 与 App 的删除处理照这个规则实现，删除确认框会写明
+“命令会移动到上一级，不会被删除”。
+
+`update_command_folder`（`0x216d7b0`）先按 id 找到旧对象，只替换补丁里出现的
+字段（`name`、`parentId` 等），未出现的字段保留，然后两份存储一起保存。
+
+### 20.5 重建版怎么用
+
+`src/mechanics.ts`：
+
+* `COMMAND_TEMPLATE_FILE` / `COMMAND_FOLDER_FILE`、两个 `*_TYPE`、两个 id 前缀；
+* `COMMAND_TEMPLATE_APPEND_CR_DEFAULT = true`；
+* `COMMAND_PLACEHOLDER_REGEX_SOURCE = '\\[p#(\\d+)\\]'`；
+* `commandTemplateParameterCount()`、`renderCommandTemplate()`；
+* `commandEntityOrder()`（`Date.now()` 取整）与 `removeCommandFolder()`。
+
+`src/components/Commands.tsx`：
+
+* 分类 chip 现在来自 `CommandFolder[]`（`command-folders.json` 模型），不再从
+  模板的自由文本里猜；
+* 「新建分类」/「删除分类」会写入/删除文件夹记录；删除时按 `0x216c9f0` 把
+  该分类里的命令 `parentId` 改成它的父级；
+* 模板编辑器的分类下拉框存 `parentId`，保存时保留 `order`，新模板用当前
+  毫秒；分类下拉项包含“未分类”（`parentId = ""`）；
+* 带 `[p#N]` 的命令发送前弹出参数对话框：按最大 N 生成输入框，实时预览
+  `renderCommandTemplate()` 的结果，越界/无效占位符原样保留；
+* 卡片显示“需要 N 个参数”，发送后 `uses` 加一。
+
+**没有接上的部分（明确说明）**：`appendCarriageReturn` 已按原版默认值 `true`
+存储并在编辑器里可改，但网页版的“发送”只把渲染后的命令填进终端输入框，不会
+自动发送回车。原版 `app_execute_command_template`（`0x2311ea0`）会读取这个
+字段并直接发送终端输入；网页版保留“填入后再按回车”的交互，因此该字段目前
+只影响保存的数据，不影响自动执行。
+
+### 20.6 验证
+
+* 单元测试 `test/mechanics.test.ts`：1 基替换、越界保留、`[p#0]`/非数字保留、
+  前导零、空参数、最大 N、删除分类上移、毫秒取整；`npm test` 17 项全过。
+* 浏览器（`checks/commands-pass/`，1280×800 与 1440/390）：
+  * 9 条命令、4 个分类正常渲染，新增的 `[p#1]` 示例卡片显示“需要 1 个参数”；
+  * 点“发送”弹出参数框；填入 `22` 后预览为
+    `ss -lntp | grep ":22"`；
+  * 新建分类「测试分类」后 chip 与 `debuginssh.v3.commandFolders` 同时出现，
+    刷新后仍在；选中后删除，chip、存储和对话框状态都恢复，命令未删除。
+* `npm run build` 通过（本次产物 `index-BHkmQ6BX.js`）。
+
+---
+
+## 21. v1.0.2 — 11 open issues (2026-11-30)
+
+This pass implements the eleven issues opened after v1.0.1 (#10–#20). The
+values that decide behaviour live in `src/features.ts` (pure helpers, covered by
+`test/features.test.ts`), `src/config.ts` (profile schema) and the components.
+
+| Issue | Cause / gap in v1.0.1 | Change |
+|---|---|---|
+| #10 | The connection dialog only offered groups that already existed and the new-connection default was the literal `生产环境`; an empty profile had no way to name a group. | The dialog now has a free-text `分组 / 所属类型` input backed by a `<datalist>` of existing groups. Saving a new name adds it to the connection record, the filter chips and the home overview. |
+| #11 | `.log-line` used a fixed `line-height: 1.72` and 3 px vertical padding. | `--term-line-height` (default **1.12**, range 1–2) plus 1 px padding. Settings → 终端行距 has four presets and a slider; the value is persisted as `termLineHeight`. |
+| #12 | The log was a flat list; there was no command boundary, collapse action or staging area. | Each submitted command writes a `unitCommand` marker (`beginUnit`); `buildLogUnits()` groups the following rows into a unit. The terminal renders one collapsible card per unit with hover actions 暂存 / 导出 / 复制 / AI, plus 全部折叠 / 全部展开. Staging is persisted (`staging`), searchable, deletable, exportable per item or all at once. |
+| #13 | `RichText` tokenised URLs but rendered them as `<span>`; consecutive rows always repeated time/level/source. | URL tokens render as `<a target="_blank" rel="noreferrer noopener">`. `groupLogLines()` hides metadata on consecutive INFO rows of the same source; ERROR / WARN rows keep their own metadata and now colour the message text as well. |
+| #14 | `COMMAND_TEMPLATES` seeded nine demo commands and four demo folders on first run. | Both default arrays are empty. Existing profiles keep their saved commands through `hydrateCommandTemplates` / `hydrateCommandFolders`; a fresh release install opens empty. |
+| #15 | Only connections could be imported/exported; there was no profile schema or migration path. | `src/config.ts` exports all 32 non-secret `debuginssh.v3.*` keys under a versioned envelope (`configVersion: 2`). Import validates each key, ignores unknown keys, fills absent new keys with defaults, and reloads. `ensureConfigDefaults()` runs at start-up and only fills absent keys, so an upgrade inherits existing choices. Passwords are excluded. |
+| #16 | The shell painted an opaque `--canvas`. | `BackgroundSettings { image, opacity, blur }`; the image is resized to ≤1920 px and JPEG-compressed in `src/background.ts`, stored as a data URL, and drawn in a fixed `.app-background` layer behind the app. Settings offers pick/replace/remove plus 0–100 % opacity and 0–40 px blur. |
+| #17 | No notification path for errors. | `errorSoundEnabled` defaults **false**. When on, a 660 Hz sine at gain 0.035 plays for 0.12 s on a new ERROR line, throttled to once per 2 s; it is created with Web Audio and never loads an external file. |
+| #18 | The filter box kept no history and had no keyboard selection. | `filterHistory` (max 20, newest-first, de-duplicated) is saved in `src/features.ts` and stored. The filter box remembers Enter submissions, opens a dropdown with ↑/↓ + Enter, and the history button shows all entries even when the current query only matches some. |
+| #19 | No AI path. | Settings → AI 分析 enables a user-configured headless command (default `dsh headless`) and timeout (20–900 s). `buildAiPrompt()` sends the unit/staged content on **stdin** to `/api/ai/analyze`; the Node bridge (`spawn` with shell + kill timer), the Tauri command (`ai_analyze`) and the native local service (`ai/analyze`) all feed stdin and cap the answer. The unit and staging panels show a pulsing loading state and then a click-to-open result with copy. |
+| #20 | `defaultOverviewPreferences()` returned all four sections visible, and `normalizeOverviewPreferences` preserved that. | New installs default to **最近连接 only**. `migrateOverviewPreferences()` runs once for profiles without `overviewDefaultsVersion: 2`: the old untouched all-visible default becomes recent-only; a profile with any custom choice is left alone. |
+
+### 21.1 Verification
+
+* `npm test` — 25/25: the original 17 plus 8 feature tests (line height,
+  background clamps, filter history, INFO grouping, unit split/status,
+  staging normalisation, AI prompt/settings, overview migration).
+* `npm run build` — `tsc -b && vite build` passes.
+* Browser/CDP at 1440×900 and 390 (`checks/new-issues/`):
+  * units split on `printf …` and `echo …`, 全部折叠 leaves 3 headers / 0 bodies,
+    暂存 adds one item whose preview matches the unit, search/export/delete render;
+  * `grouped` rows hide the repeated time/level/source; `https://example.com/health`
+    is an anchor with `target="_blank"`;
+  * AI result renders `AI-ANALYSIS-OK` from a stub headless command;
+  * custom group `客户 A` appears on the card and filter chip;
+  * background picker stores a data URL and mounts `.app-background`;
+  * config export writes `configVersion: 2` with 33 keys and no commands; importing
+    it with `theme: light` reloads into the light theme;
+  * an old all-visible overview with no `overviewDefaultsVersion` reloads to only
+    `最近连接`.

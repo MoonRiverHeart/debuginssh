@@ -370,6 +370,15 @@ fn dispatch(route: &str, body: &Value, state: &Arc<ssh::AppState>) -> Result<Val
             let result = ssh::exec_local(string(body, "command").as_str())?;
             Ok(serde_json::to_value(result).map_err(|error| error.to_string())?)
         }
+        "ai/analyze" => {
+            let timeout = body.get("timeoutSeconds").and_then(Value::as_u64).unwrap_or(180);
+            let result = ssh::analyze_with_dsh(
+                string(body, "text").as_str(),
+                string(body, "command").as_str(),
+                timeout,
+            )?;
+            Ok(serde_json::to_value(result).map_err(|error| error.to_string())?)
+        }
         "local/mkdir" => {
             ssh::mkdir_local(string(body, "path").as_str())?;
             Ok(json!({ "ok": true }))

@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+const {
+  AI_COMMAND_DEFAULT,
+  BACKGROUND_BLUR_DEFAULT,
+  BACKGROUND_OPACITY_DEFAULT,
+  FILTER_HISTORY_LIMIT,
+  STAGING_LIMIT,
+  TERMINAL_LINE_HEIGHT_DEFAULT,
+  buildAiPromptFromText,
+  buildLogUnits,
+  clampBackgroundBlur,
+  clampBackgroundOpacity,
+  clampLineHeight,
+  createStagedEntry,
+  filterStagedEntries,
+  groupLogLines,
+  matchFilterHistory,
+  normalizeAiSettings,
+  normalizeBackground,
+  normalizeFilterHistory,
+  normalizeStagedEntries,
+  pushFilterHistory,
+  unitPlainText,
+} = await import('../src/features.ts')
+
+const { defaultOverviewPreferences, migrateOverviewPreferences } = await import('../src/mechanics.ts')
+
+function line(id, message, extra = {}) {
+  return {
+    id,
+    time: '10:00:00.000',
+    level: 'INFO',
+    source: 'shell',
+    message,
+    raw: message,
+    ...extra,
+  }
+}
+
+test('line height defaults to the narrowest readable value and clamps', () => {
+  assert.equal(TERMINAL_LINE_HEIGHT_DEFAULT, 1.12)
+  assert.equal(clampLineHeight(0.2), 1)
+  assert.equal(clampLineHeight(9), 2)
+  assert.equal(clampLineHeight(1.257), 1.26)
+  assert.equal(clampLineHeight(Number.NaN), 1.12)
+})
+
+test('background settings clamp opacity/blur and reject non-data images', () => {
+  assert.equal(BACKGROUND_OPACITY_DEFAULT, 0.28)
+  assert.equal(BACKGROUND_BLUR_DEFAULT, 6)
+  assert.equal(clampBackgroundOpacity(-1), 0)
+  assert.equal(clampBackgroundOpacity(2), 1)
+  assert.equal(clampBackgroundBlur(-4), 0)
+  assert.equal(clampBackgroundBlur(999), 40)
+  const kept = normalizeBackground({ image: 'data:image/jpeg;base64,abc', opacity: 2, blur: 5.6 })
+  assert.equal(kept.image, 'data:image/jpeg;base64,abc')
+  assert.equal(kept.opacity, 1)
+  assert.equal(kept.blur, 6)
+  assert.equal(normalizeBackground({ image: 'https://example.com/a.jpg' }).image, '')
+})
+
+test('filter history is newest-first, de-duplicated and limited', () => {
+  let history = []
+  history = pushFilterHistory(history, 'error')
+  history = pushFilterHistory(history, 'timeout')
+  history = pushFilterHistory(history, 'ERROR')
+  assert.deepEqual(history, ['ERROR', 'timeout'])
+  for (let index = 0; index < FILTER_HISTORY_LIMIT + 5; index += 1) {
+    history = pushFilterHistory(history, `q-${index}`)
+  }
+  assert.equal(history.length, FILTER_HISTORY_LIMIT)
+  assert.equal(history[0], `q-${FILTER_HISTORY_LIMIT + 4}`)
+  assert.deepEqual(matchFilterHistory(['timeout', 'error'], 'time'), ['timeout'])
+  assert.deepEqual(normalizeFilterHistory([' a ', 'A', 2, 'b']), ['a', 'b'])
+})
+
+test('consecutive INFO rows from the same source share one meta row', () => {
+  const rows = [
+    line('1', 'one'),
+    line('2', 'two'),
+    line('3', 'warn', { level: 'WARN' }),
+    line('4', 'warn 2', { level: 'WARN' }),
+    line('5', 'three'),
+  ]
+  assert.deepEqual(groupLogLines(rows), [true, false, true, true, true])
+  const otherSource = [line('1', 'one'), line('2', 'two', { source: 'local' })]
+  assert.deepEqual(groupLogLines(otherSource), [true, true])
+  const later = [line('1', 'one'), { ...line('2', 'two'), time: '10:00:05.000' }]
+  assert.deepEqual(groupLogLines(later), [true, false])
+})
+
+test('log lines are split into one unit per submitted command', () => {
+  const rows = [
+    line('banner', '已连接'),
+    {
+      ...line('mark-1', 'df -h'),
+      source: 'prompt',
+      unitId: 'u1',
+      unitCommand: 'df -h',
+      unitExit: 0,
+    },
+    line('out-1', 'Filesystem', { unitId: 'u1' }),
+    {
+      ...line('mark-2', 'false'),
+      source: 'prompt',
+      unitId: 'u2',
+      unitCommand: 'false',
+      unitExit: 1,
+    },
+    line('out-2', 'boom', { unitId: 'u2', level: 'ERROR' }),
+  ]
+  const units = buildLogUnits(rows)
+  assert.equal(units.length, 3)
+  assert.equal(units[0].id, 'session')
+  assert.equal(units[0].lines.length, 1)
+  assert.equal(units[1].command, 'df -h')
+  assert.equal(units[1].status, 'done')
+  assert.equal(units[2].status, 'failed')
+  assert.equal(units[2].level, 'ERROR')
+  assert.equal(unitPlainText(units[1]), '$ df -h\nFilesystem')
+})
+
+test('staging entries round-trip, filter and cap', () => {
+  const unit = buildLogUnits([
+    { ...line('m', 'tail app.log'), source: 'prompt', unitId: 'u', unitCommand: 'tail app.log' },
+    line('l1', 'ERROR timeout', { unitId: 'u', level: 'ERROR' }),
+  ])[0]
+  const entry = createStagedEntry(unit, 'host-1', 123)
+  assert.equal(entry.title, 'tail app.log')
+  assert.equal(entry.lineCount, 1)
+  assert.equal(entry.level, 'ERROR')
+  assert.match(entry.content, /ERROR timeout/)
+  assert.equal(filterStagedEntries([entry], 'host-1').length, 1)
+  assert.equal(filterStagedEntries([entry], 'nothing').length, 0)
+  const normalized = normalizeStagedEntries([entry, { content: '' }, null])
+  assert.equal(normalized.length, 1)
+  const many = Array.from({ length: STAGING_LIMIT + 4 }, (_, index) => ({
+    ...entry,
+    id: `s-${index}`,
+  }))
+  assert.equal(normalizeStagedEntries(many).length, STAGING_LIMIT)
+})
+
+test('AI settings normalise and the prompt carries the command and output', () => {
+  assert.equal(normalizeAiSettings({}).command, AI_COMMAND_DEFAULT)
+  assert.equal(normalizeAiSettings({}).enabled, false)
+  assert.equal(normalizeAiSettings({ enabled: true, timeoutSeconds: 5 }).timeoutSeconds, 20)
+  assert.equal(normalizeAiSettings({ command: '  ' }).command, AI_COMMAND_DEFAULT)
+  const prompt = buildAiPromptFromText('systemctl status', 'failed: api.service', 'prod-1')
+  assert.match(prompt, /prod-1/)
+  assert.match(prompt, /systemctl status/)
+  assert.match(prompt, /failed: api\.service/)
+  assert.match(prompt, /排查/)
+})
+
+test('overview opens on the recent connections only and keeps custom choices', () => {
+  const fresh = defaultOverviewPreferences()
+  assert.equal(fresh.visible.recent, true)
+  assert.equal(fresh.visible.stats, false)
+  assert.equal(fresh.visible.allConnections, false)
+  assert.equal(fresh.visible.quickActions, false)
+  assert.equal(migrateOverviewPreferences(fresh, 2).visible.recent, true)
+  const oldDefault = {
+    order: ['stats', 'recent', 'allConnections', 'quickActions'],
+    visible: { stats: true, recent: true, allConnections: true, quickActions: true },
+  }
+  const migrated = migrateOverviewPreferences(oldDefault, 1)
+  assert.equal(migrated.visible.recent, true)
+  assert.equal(migrated.visible.stats, false)
+  const custom = {
+    order: ['recent', 'stats', 'allConnections', 'quickActions'],
+    visible: { stats: true, recent: true, allConnections: false, quickActions: false },
+  }
+  assert.deepEqual(migrateOverviewPreferences(custom, 1).visible, custom.visible)
+})

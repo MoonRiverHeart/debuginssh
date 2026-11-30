@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDownToLine,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Copy,
   CornerDownLeft,
+  FileDown,
   Filter,
   History,
+  Inbox,
   ListFilter,
   Pause,
   Pin,
@@ -17,15 +20,31 @@ import {
   Send,
   Sparkles,
   Square,
+  Trash2,
   X,
 } from 'lucide-react'
-import type { CommandTemplate, Connection, HistoryEntry, LogLevel, LogLine } from '../types'
+import type { AiAnalysisSettings, CommandTemplate, Connection, HistoryEntry, LogLevel, LogLine, StagedEntry } from '../types'
+import type { LogUnit } from '../features'
 import { LOG_LEVEL_COLORS } from '../data'
 import { COMMAND_HISTORY_LIMIT, COMMAND_HISTORY_UI_LIMIT, LOG_LEVELS } from '../mechanics'
 import { CommandText, RichText } from '../format'
 import { backend, errorText, localShellSupported, shellSupported, telnetSupported, type AuthInput, type ConnectInfo } from '../api'
 import { renderTerminalLine } from '../term'
 import { loadState, saveState } from '../storage'
+import {
+  buildAiPrompt,
+  buildAiPromptFromText,
+  buildLogUnits,
+  createStagedEntry,
+  filterStagedEntries,
+  groupLogLines,
+  matchFilterHistory,
+  normalizeFilterHistory,
+  pushFilterHistory,
+  STAGING_LIMIT,
+  unitDurationLabel,
+  unitPlainText,
+} from '../features'
 
 const ALL_LEVELS: LogLevel[] = [...LOG_LEVELS]
 const MAX_TERMINAL_LINES = 4000
@@ -94,6 +113,10 @@ export function TerminalView({
   historySeed,
   onHistorySeedUsed,
   onRecord,
+  staging,
+  onStagingChange,
+  errorSound,
+  ai,
   onToast,
   onReconnect,
   onAuthFailed,
@@ -111,6 +134,10 @@ export function TerminalView({
   historySeed?: boolean
   onHistorySeedUsed?: () => void
   onRecord: (entry: HistoryEntry) => void
+  staging: StagedEntry[]
+  onStagingChange: (next: StagedEntry[]) => void
+  errorSound: boolean
+  ai: AiAnalysisSettings
   onToast: (text: string) => void
   onReconnect?: () => void
   onAuthFailed?: () => void
@@ -131,6 +158,24 @@ export function TerminalView({
   const [input, setInput] = useState('')
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [historyQuery, setHistoryQuery] = useState('')
+  const [filterHistory, setFilterHistory] = useState<string[]>(() =>
+    normalizeFilterHistory(loadState('filterHistory', [])),
+  )
+  const [filterOpen, setFilterOpen] = useState(false)
+  const [filterIndex, setFilterIndex] = useState(-1)
+  const [filterHistoryAll, setFilterHistoryAll] = useState(false)
+  const [collapsedUnits, setCollapsedUnits] = useState<Set<string>>(new Set())
+  const [stagingOpen, setStagingOpen] = useState(false)
+  const [stagingQuery, setStagingQuery] = useState('')
+  const [aiResults, setAiResults] = useState<
+    Record<string, { status: 'running' | 'done' | 'error'; text: string; at: number }>
+  >({})
+  const [openAnalysis, setOpenAnalysis] = useState<string | null>(null)
+  const currentUnitId = useRef('session')
+  const unitSeq = useRef(0)
+  const lastErrorId = useRef<string | null>(null)
+  const audioRef = useRef<AudioContext | null>(null)
+  const lastBeep = useRef(0)
   const [paused, setPaused] = useState(false)
   const [running, setRunning] = useState(false)
   const [booted, setBooted] = useState(false)
@@ -156,6 +201,45 @@ export function TerminalView({
     saveState('historyPinned', historyPinned)
   }, [historyPinned])
 
+  useEffect(() => {
+    saveState('filterHistory', filterHistory)
+  }, [filterHistory])
+
+  /* A quiet beep on a fresh ERROR line. Off by default (issue #17); the
+     oscillator is created only when the setting is on, and a 2 s throttle
+     keeps a burst of errors from turning into an alarm. */
+  useEffect(() => {
+    const newest = [...lines].reverse().find((line) => line.level === 'ERROR')
+    if (!newest) return
+    if (lastErrorId.current === newest.id) return
+    lastErrorId.current = newest.id
+    if (!errorSound) return
+    if (Date.now() - lastBeep.current < 2000) return
+    lastBeep.current = Date.now()
+    try {
+      const Ctor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      if (!Ctor) return
+      const ctx = audioRef.current ?? new Ctor()
+      audioRef.current = ctx
+      if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined)
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.value = 660
+      gain.gain.setValueAtTime(0.0001, ctx.currentTime)
+      gain.gain.exponentialRampToValueAtTime(0.035, ctx.currentTime + 0.01)
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.11)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start()
+      osc.stop(ctx.currentTime + 0.12)
+    } catch {
+      /* browsers without Web Audio simply stay silent */
+    }
+  }, [lines, errorSound])
+
   const regexError = useMemo(() => {
     if (mode !== 'regex' || !query) return ''
     try {
@@ -180,11 +264,37 @@ export function TerminalView({
       }
     }
     return lines.filter((l) => {
+      /* Command markers are boundaries, not log rows: keep them even when the
+         current text filter only matches the output below them. */
+      if (l.unitCommand !== undefined) return true
       if (!levels.has(l.level)) return false
       if (!query) return true
       return re ? re.test(`${l.message} ${l.source} ${l.raw} ${l.detail ?? ''}`) : false
     })
   }, [lines, levels, mode, query, regexError])
+
+  const units = useMemo(() => buildLogUnits(filtered), [filtered])
+  const visibleUnits = useMemo(() => {
+    const needle = query.trim().toLowerCase()
+    return units.filter(
+      (unit) =>
+        unit.lines.length > 0 ||
+        Boolean(needle && unit.command && unit.command.toLowerCase().includes(needle)),
+    )
+  }, [query, units])
+  const filterMatches = useMemo(
+    () =>
+      filterOpen
+        ? filterHistoryAll
+          ? filterHistory
+          : matchFilterHistory(filterHistory, query)
+        : [],
+    [filterHistory, filterHistoryAll, filterOpen, query],
+  )
+  const visibleStaged = useMemo(
+    () => filterStagedEntries(staging, stagingQuery),
+    [staging, stagingQuery],
+  )
 
   function appendSystem(text: string, level: LogLevel = 'INFO') {
     lineId.current += 1
@@ -195,6 +305,7 @@ export function TerminalView({
       source: local ? 'local' : 'ssh',
       message: text,
       raw: text,
+      unitId: currentUnitId.current,
     }
     setLines((prev) => [...prev, line].slice(-MAX_TERMINAL_LINES))
   }
@@ -217,9 +328,42 @@ export function TerminalView({
         source: stderr ? 'stderr' : 'shell',
         message: part || ' ',
         raw: part,
+        unitId: currentUnitId.current,
       }
     })
     setLines((prev) => [...prev, ...additions].slice(-MAX_TERMINAL_LINES))
+  }
+
+  /**
+   * Start a command unit (issue #12). The marker is stored in the same stream
+   * so it survives filtering, copying and export, but the renderer draws it as
+   * a compact unit header instead of a normal log row.
+   */
+  function beginUnit(command: string): string {
+    unitSeq.current += 1
+    const id = `unit-${Date.now()}-${unitSeq.current}`
+    currentUnitId.current = id
+    lineId.current += 1
+    const marker: LogLine = {
+      id: `mark-${Date.now()}-${lineId.current}`,
+      time: clock(),
+      level: 'INFO',
+      source: 'prompt',
+      message: command,
+      raw: command,
+      unitId: id,
+      unitCommand: command,
+    }
+    setLines((prev) => [...prev, marker].slice(-MAX_TERMINAL_LINES))
+    return id
+  }
+
+  function finishUnit(id: string, exitCode: number | null) {
+    setLines((prev) =>
+      prev.map((line) =>
+        line.unitId === id && line.unitCommand !== undefined ? { ...line, unitExit: exitCode } : line,
+      ),
+    )
   }
 
   /* A PTY shell prints its own prompt and echoes what is typed, so the live
@@ -237,6 +381,7 @@ export function TerminalView({
         source: 'shell',
         message: text || ' ',
         raw: text,
+        unitId: currentUnitId.current,
       }
     })
     const live = cleanShellText(tail)
@@ -260,6 +405,7 @@ export function TerminalView({
           source: 'shell',
           message: live,
           raw: live,
+          unitId: currentUnitId.current,
         })
       }
       return next.slice(-MAX_TERMINAL_LINES)
@@ -567,8 +713,10 @@ export function TerminalView({
       setInput('')
       setSuggestDismissed(true)
       setShowTemplates(false)
+      const unitId = command ? beginUnit(command) : ''
       try {
         await writeChannel(`${command}\r`)
+        if (unitId) window.setTimeout(() => finishUnit(unitId, 0), 600)
         /* A one-letter line is usually an answer to a running program's
            question (xmake's y/n), not a command worth remembering. */
         if (command.length > 1) {
@@ -592,21 +740,7 @@ export function TerminalView({
     setInput('')
     setShowTemplates(false)
     setRunning(true)
-    const prompt = `${connection.username}@${connection.host}:~$ ${command}`
-    lineId.current += 1
-    setLines((prev) =>
-      [
-        ...prev,
-        {
-          id: `cmd-${Date.now()}-${lineId.current}`,
-          time: clock(),
-          level: 'INFO',
-          source: local ? 'local' : 'shell',
-          message: prompt,
-          raw: prompt,
-        } as LogLine,
-      ].slice(-MAX_TERMINAL_LINES),
-    )
+    const unitId = beginUnit(command)
     try {
       const result = local
         ? await backend.localExec(command)
@@ -623,6 +757,7 @@ export function TerminalView({
           '这台主机运行 Windows：列目录用 dir，清屏用 cls，查看文件用 type，换盘符用 cd /d D:\\路径；ls、cat 是 Linux 命令。',
         )
       }
+      finishUnit(unitId, result.exit_code)
       onRecord({
         id: `h-${Date.now()}`,
         command,
@@ -635,6 +770,7 @@ export function TerminalView({
     } catch (error) {
       const message = errorText(error)
       appendOutput(message, true)
+      finishUnit(unitId, -1)
       onRecord({
         id: `h-${Date.now()}`,
         command,
@@ -674,6 +810,101 @@ export function TerminalView({
     a.click()
     URL.revokeObjectURL(url)
     onToast(`已导出 ${filtered.length} 行日志`)
+  }
+
+  function downloadText(name: string, content: string) {
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  function stageUnit(unit: LogUnit) {
+    const entry = createStagedEntry(unit, local ? '本机' : connection.host)
+    onStagingChange([entry, ...staging].slice(0, STAGING_LIMIT))
+    onToast(`已放入暂存区：${entry.title.slice(0, 40)}`)
+  }
+
+  function exportUnit(unit: LogUnit) {
+    const name = `debuginssh-${connection.host}-${unit.time.replace(/[:.]/g, '-')}.log`
+    downloadText(name, unitPlainText(unit))
+    onToast('这一单元的输出已导出')
+  }
+
+  function exportStaged(entry: StagedEntry) {
+    downloadText(`debuginssh-staged-${entry.id}.log`, entry.content)
+    onToast(`已导出「${entry.title.slice(0, 30)}」`)
+  }
+
+  function exportAllStaged() {
+    if (!staging.length) return
+    const content = staging
+      .map((entry) => `===== ${entry.title} · ${entry.host} · ${entry.time} =====\n${entry.content}`)
+      .join('\n\n')
+    downloadText(`debuginssh-staging-${new Date().toISOString().slice(0, 10)}.log`, content)
+    onToast(`已导出暂存区 ${staging.length} 项`)
+  }
+
+  function copyUnit(unit: LogUnit) {
+    navigator.clipboard?.writeText(unitPlainText(unit)).catch(() => undefined)
+    onToast('这一单元已复制')
+  }
+
+  async function analyze(
+    id: string,
+    prompt: string,
+    successLabel: string,
+  ) {
+    if (!ai.enabled) {
+      onToast('请先在设置 → AI 分析里开启 DSH 无头模式')
+      return
+    }
+    setAiResults((prev) => ({ ...prev, [id]: { status: 'running', text: '', at: Date.now() } }))
+    setOpenAnalysis(id)
+    try {
+      const result = await backend.aiAnalyze(prompt, ai.command, ai.timeoutSeconds)
+      setAiResults((prev) => ({
+        ...prev,
+        [id]: { status: 'done', text: result.text, at: Date.now() },
+      }))
+      onToast(`${successLabel}已完成 · ${(result.duration_ms / 1000).toFixed(1)}s`)
+    } catch (error) {
+      const message = errorText(error)
+      setAiResults((prev) => ({
+        ...prev,
+        [id]: { status: 'error', text: message, at: Date.now() },
+      }))
+      onToast(message)
+    }
+  }
+
+  function analyzeUnit(unit: LogUnit) {
+    setCollapsedUnits((prev) => {
+      const next = new Set(prev)
+      next.delete(unit.id)
+      return next
+    })
+    void analyze(unit.id, buildAiPrompt(unit, local ? '本机' : connection.host), 'AI 分析')
+  }
+
+  function analyzeStaged(entry: StagedEntry) {
+    void analyze(
+      entry.id,
+      buildAiPromptFromText(entry.command, entry.content, entry.host),
+      '暂存区分析',
+    )
+  }
+
+  function commitFilter(value = query) {
+    const next = value.trim()
+    if (next) setFilterHistory((prev) => pushFilterHistory(prev, next))
+    setQuery(next)
+    setFilterOpen(false)
+    setFilterIndex(-1)
+    setFilterHistoryAll(false)
   }
 
   type Suggestion = {
@@ -977,14 +1208,104 @@ export function TerminalView({
           <Search size={14} />
           <input
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={mode === 'regex' ? '按正则过滤日志，例如 error|timeout' : '按文本过滤日志输出…'}
+            onChange={(e) => {
+              setQuery(e.target.value)
+              setFilterOpen(true)
+              setFilterIndex(-1)
+              setFilterHistoryAll(false)
+            }}
+            onFocus={() => {
+              setFilterOpen(true)
+              setFilterHistoryAll(false)
+            }}
+            onBlur={() => window.setTimeout(() => setFilterOpen(false), 160)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                setFilterOpen(true)
+                if (filterMatches.length) {
+                  setFilterIndex((index) => (index < 0 ? 0 : (index + 1) % filterMatches.length))
+                }
+                return
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                setFilterOpen(true)
+                if (filterMatches.length) {
+                  setFilterIndex((index) =>
+                    index < 0 ? filterMatches.length - 1 : (index - 1 + filterMatches.length) % filterMatches.length,
+                  )
+                }
+                return
+              }
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                commitFilter(filterIndex >= 0 ? filterMatches[filterIndex] : query)
+                return
+              }
+              if (e.key === 'Escape') {
+                setFilterOpen(false)
+                setFilterIndex(-1)
+              }
+            }}
+            placeholder={mode === 'regex' ? '按正则过滤日志，例如 error|timeout' : '按文本过滤日志输出…（↑↓ 选历史）'}
             aria-label="过滤终端输出"
+            aria-autocomplete="list"
+            aria-expanded={filterOpen && filterMatches.length > 0}
           />
           {query ? (
             <button type="button" className="mini-btn" aria-label="清空过滤" onClick={() => setQuery('')}>
               <X size={13} />
             </button>
+          ) : null}
+          <button
+            type="button"
+            className={`mini-btn filter-history-btn ${filterOpen ? 'on' : ''}`}
+            aria-label="过滤历史"
+            title="过滤历史（↑↓ 选择，Enter 应用）"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              setFilterOpen(true)
+              setFilterHistoryAll(true)
+              setFilterIndex(-1)
+            }}
+          >
+            <History size={13} />
+          </button>
+          {filterOpen && filterMatches.length > 0 ? (
+            <div className="filter-history-pop" role="listbox" aria-label="过滤历史">
+              <div className="filter-history-head">
+                <History size={12} /> 最近的过滤
+                <small>↑↓ 选择 · Enter 应用</small>
+              </div>
+              {filterMatches.map((item, index) => (
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={index === filterIndex}
+                  key={`${item}-${index}`}
+                  className={`filter-history-item ${index === filterIndex ? 'on' : ''}`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onMouseMove={() => setFilterIndex(index)}
+                  onClick={() => commitFilter(item)}
+                >
+                  <span className="mono">{item}</span>
+                </button>
+              ))}
+              {filterHistory.length ? (
+                <button
+                  type="button"
+                  className="filter-history-clear"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setFilterHistory([])
+                    setFilterOpen(false)
+                  }}
+                >
+                  清空过滤历史
+                </button>
+              ) : null}
+            </div>
           ) : null}
         </div>
         <div className="filter-mode" role="group" aria-label="过滤模式">
@@ -1090,6 +1411,31 @@ export function TerminalView({
 
       </div>
 
+      <div className="unit-toolbar">
+        <span className="unit-toolbar-count">
+          <ChevronDown size={12} /> {visibleUnits.length} 个命令单元
+        </span>
+        <button
+          type="button"
+          className="text-btn"
+          onClick={() => setCollapsedUnits(new Set(visibleUnits.map((unit) => unit.id)))}
+        >
+          全部折叠
+        </button>
+        <button type="button" className="text-btn" onClick={() => setCollapsedUnits(new Set())}>
+          全部展开
+        </button>
+        <button
+          type="button"
+          className={`unit-staging-btn ${stagingOpen ? 'on' : ''}`}
+          aria-expanded={stagingOpen}
+          onClick={() => setStagingOpen((value) => !value)}
+        >
+          <Inbox size={13} /> 暂存区
+          <b>{staging.length}</b>
+        </button>
+      </div>
+
       <div className={`terminal-main ${showHistory && historyPinned ? 'with-pinned' : ''}`}>
         {showHistory && historyPinned ? historyPanel : null}
         <div
@@ -1101,70 +1447,220 @@ export function TerminalView({
           }}
         >
 
-          {filtered.map((line) => {
-            const isOpen = expanded.has(line.id)
+          {visibleUnits.map((unit) => {
+            const collapsed = collapsedUnits.has(unit.id)
+            const result = aiResults[unit.id]
+            const showAnalysis = Boolean(result && (openAnalysis === unit.id || result.status === 'running'))
+            const meta = groupLogLines(unit.lines)
             return (
-              <div
-                key={line.id}
-                className={`log-line level-${line.level.toLowerCase()} ${
-                  line.source === 'shell' && line.message.includes('$ ') ? 'log-command-line' : ''
-                }`}
+              <section
+                key={unit.id}
+                className={`term-unit unit-${unit.status} level-${unit.level.toLowerCase()}`}
+                data-testid="term-unit"
               >
-                <span className="log-time">{line.time}</span>
-                <span className="log-level" style={{ color: LOG_LEVEL_COLORS[line.level] }}>
-                  {line.level}
-                </span>
-                <span className="log-source">{line.source}</span>
-                <span
-                  className="log-msg"
+                <header
+                  className="term-unit-head"
                   onClick={() => {
-                    if (!line.detail) return
-                    const next = new Set(expanded)
-                    if (next.has(line.id)) next.delete(line.id)
-                    else next.add(line.id)
-                    setExpanded(next)
+                    const next = new Set(collapsedUnits)
+                    if (next.has(unit.id)) next.delete(unit.id)
+                    else next.add(unit.id)
+                    setCollapsedUnits(next)
                   }}
-                  style={{ cursor: line.detail ? 'pointer' : 'default' }}
-                  title={line.detail ? '点击展开/收起详情' : undefined}
                 >
-                  <RichText text={line.message} query={query} mode={mode} />
-                  {line.detail ? (
-                    <ChevronRight
-                      size={12}
-                      style={{
-                        marginLeft: 7,
-                        display: 'inline-block',
-                        transform: isOpen ? 'rotate(90deg)' : 'none',
-                        color: 'var(--text-3)',
-                        verticalAlign: 'middle',
-                        transition: 'transform 120ms ease',
-                      }}
-                    />
-                  ) : null}
-                </span>
-                <div className="log-line-actions">
                   <button
                     type="button"
-                    className="mini-btn"
-                    aria-label="复制这一行"
-                    title="复制这一行"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(line.raw).catch(() => undefined)
-                      onToast('日志行已复制')
-                    }}
+                    className="unit-toggle"
+                    aria-expanded={!collapsed}
+                    aria-label={collapsed ? '展开这个命令单元' : '折叠这个命令单元'}
                   >
-                    <Copy size={12} />
+                    {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                   </button>
-                </div>
-                {line.detail && isOpen ? (
-                  <pre className="log-detail">
-                    <RichText text={line.detail} query={query} mode={mode} />
-                  </pre>
+                  <code className="unit-command">
+                    {unit.command ? <CommandText text={unit.command} /> : <span className="unit-session">会话开始</span>}
+                  </code>
+                  <span className="unit-meta">{unit.time}</span>
+                  <span className={`unit-status ${unit.status}`}>{unitDurationLabel(unit)}</span>
+                  <div className="unit-actions" onClick={(event) => event.stopPropagation()}>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      title="把这一单元放入暂存区"
+                      aria-label="放入暂存区"
+                      onClick={() => stageUnit(unit)}
+                    >
+                      <Inbox size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      title="导出这一单元"
+                      aria-label="导出这个单元"
+                      onClick={() => exportUnit(unit)}
+                    >
+                      <FileDown size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      title="复制这一单元"
+                      aria-label="复制这个单元"
+                      onClick={() => copyUnit(unit)}
+                    >
+                      <Copy size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`unit-ai-btn ${result?.status ?? ''}`}
+                      title={ai.enabled ? '用 DSH 无头模式分析这一单元' : '请先在设置里开启 AI 分析'}
+                      onClick={() => {
+                        if (result?.status === 'done' || result?.status === 'error') {
+                          setOpenAnalysis(openAnalysis === unit.id ? null : unit.id)
+                        } else {
+                          analyzeUnit(unit)
+                        }
+                      }}
+                    >
+                      {result?.status === 'running' ? <span className="ai-spinner" /> : <Bot size={12} />}
+                      {result?.status === 'running'
+                        ? '分析中'
+                        : result?.status === 'done'
+                          ? openAnalysis === unit.id
+                            ? '收起分析'
+                            : '查看分析'
+                          : result?.status === 'error'
+                            ? '查看错误'
+                            : 'AI 分析'}
+                    </button>
+                  </div>
+                </header>
+                {!collapsed ? (
+                  <div className="term-unit-body">
+                    {unit.lines.map((line, index) => {
+                      const isOpen = expanded.has(line.id)
+                      const showMeta = meta[index]
+                      return (
+                        <div
+                          key={line.id}
+                          className={`log-line level-${line.level.toLowerCase()} ${showMeta ? '' : 'grouped'} ${
+                            line.source === 'shell' && line.message.includes('$ ') ? 'log-command-line' : ''
+                          }`}
+                        >
+                          <span className={`log-time ${showMeta ? '' : 'meta-hidden'}`} aria-hidden={!showMeta}>
+                            {line.time}
+                          </span>
+                          <span
+                            className={`log-level ${showMeta ? '' : 'meta-hidden'}`}
+                            style={{ color: LOG_LEVEL_COLORS[line.level] }}
+                            aria-hidden={!showMeta}
+                          >
+                            {line.level}
+                          </span>
+                          <span className={`log-source ${showMeta ? '' : 'meta-hidden'}`} aria-hidden={!showMeta}>
+                            {line.source}
+                          </span>
+                          <span
+                            className="log-msg"
+                            onClick={() => {
+                              if (!line.detail) return
+                              const next = new Set(expanded)
+                              if (next.has(line.id)) next.delete(line.id)
+                              else next.add(line.id)
+                              setExpanded(next)
+                            }}
+                            style={{ cursor: line.detail ? 'pointer' : 'default' }}
+                            title={line.detail ? '点击展开/收起详情' : undefined}
+                          >
+                            <RichText text={line.message} query={query} mode={mode} />
+                            {line.detail ? (
+                              <ChevronRight
+                                size={12}
+                                style={{
+                                  marginLeft: 7,
+                                  display: 'inline-block',
+                                  transform: isOpen ? 'rotate(90deg)' : 'none',
+                                  color: 'var(--text-3)',
+                                  verticalAlign: 'middle',
+                                  transition: 'transform 120ms ease',
+                                }}
+                              />
+                            ) : null}
+                          </span>
+                          <div className="log-line-actions">
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              aria-label="复制这一行"
+                              title="复制这一行"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(line.raw).catch(() => undefined)
+                                onToast('日志行已复制')
+                              }}
+                            >
+                              <Copy size={12} />
+                            </button>
+                          </div>
+                          {line.detail && isOpen ? (
+                            <pre className="log-detail">
+                              <RichText text={line.detail} query={query} mode={mode} />
+                            </pre>
+                          ) : null}
+                        </div>
+                      )
+                    })}
+                    {unit.lines.length === 0 ? (
+                      <div className="unit-empty">没有匹配这一过滤条件的输出</div>
+                    ) : null}
+                    {showAnalysis && result ? (
+                      <div className={`unit-analysis ${result.status}`}>
+                        <div className="unit-analysis-head">
+                          <span>
+                            <Bot size={13} /> DSH 分析
+                            {result.status === 'running' ? ' · 正在读取终端输出…' : ''}
+                          </span>
+                          <div>
+                            {result.status === 'done' ? (
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                aria-label="复制分析结果"
+                                title="复制分析结果"
+                                onClick={() => {
+                                  navigator.clipboard?.writeText(result.text).catch(() => undefined)
+                                  onToast('分析结果已复制')
+                                }}
+                              >
+                                <Copy size={12} />
+                              </button>
+                            ) : null}
+                            {result.status !== 'running' ? (
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                aria-label="关闭分析结果"
+                                onClick={() => setOpenAnalysis(null)}
+                              >
+                                <X size={12} />
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                        {result.status === 'running' ? (
+                          <div className="unit-analysis-loading" aria-live="polite">
+                            <span />
+                            <span />
+                            <span />
+                          </div>
+                        ) : (
+                          <pre className={`unit-analysis-text ${result.status}`}>{result.text}</pre>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
                 ) : null}
-              </div>
+              </section>
             )
           })}
-          {filtered.length === 0 && !regexError && levels.size === 0 ? (
+          {visibleUnits.length === 0 && !regexError && levels.size === 0 ? (
             <div className="terminal-empty" style={{ minHeight: 260 }}>
               <ListFilter size={24} />
               <div>所有日志级别都已隐藏</div>
@@ -1177,7 +1673,7 @@ export function TerminalView({
                 显示全部级别
               </button>
             </div>
-          ) : filtered.length === 0 && !regexError ? (
+          ) : visibleUnits.length === 0 && !regexError ? (
             <div className="terminal-empty" style={{ minHeight: 260 }}>
               <Filter size={24} />
               <div>没有匹配的日志行</div>
@@ -1186,6 +1682,169 @@ export function TerminalView({
           ) : null}
           <div ref={bottomRef} />
         </div>
+
+        {stagingOpen ? (
+          <aside className="staging-panel" role="dialog" aria-label="暂存区">
+            <div className="staging-head">
+              <span>
+                <Inbox size={14} /> 暂存区 <b>{staging.length}</b>
+              </span>
+              <div className="staging-head-actions">
+                <button
+                  type="button"
+                  className="mini-btn"
+                  title="导出暂存区全部内容"
+                  aria-label="导出暂存区全部内容"
+                  disabled={!staging.length}
+                  onClick={exportAllStaged}
+                >
+                  <FileDown size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  title="清空暂存区"
+                  aria-label="清空暂存区"
+                  disabled={!staging.length}
+                  onClick={() => {
+                    onStagingChange([])
+                    onToast('暂存区已清空')
+                  }}
+                >
+                  <Trash2 size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  aria-label="关闭暂存区"
+                  onClick={() => setStagingOpen(false)}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+            <div className="staging-search">
+              <Search size={13} />
+              <input
+                value={stagingQuery}
+                onChange={(event) => setStagingQuery(event.target.value)}
+                placeholder="搜索命令、主机或输出…"
+                aria-label="搜索暂存区"
+              />
+              {stagingQuery ? (
+                <button type="button" className="mini-btn" aria-label="清空暂存区搜索" onClick={() => setStagingQuery('')}>
+                  <X size={12} />
+                </button>
+              ) : null}
+            </div>
+            <div className="staging-list">
+              {visibleStaged.length === 0 ? (
+                <div className="staging-empty">
+                  <Inbox size={22} />
+                  <div>{staging.length ? '没有匹配的暂存内容' : '还没有暂存内容'}</div>
+                  <small>把鼠标移到命令单元上，点「放入暂存区」</small>
+                </div>
+              ) : (
+                visibleStaged.map((entry) => {
+                  const result = aiResults[entry.id]
+                  const showAnalysis = Boolean(result && (openAnalysis === entry.id || result.status === 'running'))
+                  return (
+                    <article className="staging-item" key={entry.id}>
+                      <div className="staging-item-top">
+                        <b title={entry.title}>{entry.title}</b>
+                        <span className={`staging-level level-${entry.level.toLowerCase()}`}>{entry.level}</span>
+                      </div>
+                      <div className="staging-item-meta">
+                        {entry.host || '本机'} · {entry.lineCount} 行 · {entry.time}
+                      </div>
+                      <pre className="staging-preview">{entry.content.slice(0, 360)}</pre>
+                      <div className="staging-item-actions">
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          title="复制"
+                          aria-label="复制暂存内容"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(entry.content).catch(() => undefined)
+                            onToast('暂存内容已复制')
+                          }}
+                        >
+                          <Copy size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          title="导出"
+                          aria-label="导出暂存内容"
+                          onClick={() => exportStaged(entry)}
+                        >
+                          <FileDown size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`unit-ai-btn ${result?.status ?? ''}`}
+                          onClick={() => {
+                            if (result?.status === 'done' || result?.status === 'error') {
+                              setOpenAnalysis(openAnalysis === entry.id ? null : entry.id)
+                            } else {
+                              analyzeStaged(entry)
+                            }
+                          }}
+                        >
+                          {result?.status === 'running' ? <span className="ai-spinner" /> : <Bot size={12} />}
+                          {result?.status === 'running'
+                            ? '分析中'
+                            : result?.status === 'done'
+                              ? openAnalysis === entry.id
+                                ? '收起'
+                                : '查看分析'
+                              : result?.status === 'error'
+                                ? '查看错误'
+                                : 'AI 分析'}
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-btn danger-text"
+                          title="删除"
+                          aria-label="删除暂存内容"
+                          onClick={() => onStagingChange(staging.filter((item) => item.id !== entry.id))}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                      {showAnalysis && result ? (
+                        <div className={`unit-analysis ${result.status}`}>
+                          <div className="unit-analysis-head">
+                            <span>
+                              <Bot size={13} /> DSH 分析
+                            </span>
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              aria-label="关闭分析结果"
+                              onClick={() => setOpenAnalysis(null)}
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                          {result.status === 'running' ? (
+                            <div className="unit-analysis-loading" aria-live="polite">
+                              <span />
+                              <span />
+                              <span />
+                            </div>
+                          ) : (
+                            <pre className={`unit-analysis-text ${result.status}`}>{result.text}</pre>
+                          )}
+                        </div>
+                      ) : null}
+                    </article>
+                  )
+                })
+              )}
+            </div>
+          </aside>
+        ) : null}
 
         {status === 'closed' && onReconnect ? (
           <div className="term-reconnect-bar" role="status">
