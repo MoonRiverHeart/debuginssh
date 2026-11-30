@@ -1,6 +1,7 @@
 import type {
   AiAnalysisSettings,
   BackgroundSettings,
+  ConnectionType,
   LogLevel,
   LogLine,
   StagedEntry,
@@ -232,6 +233,52 @@ export function normalizeStagedEntries(input: unknown): StagedEntry[] {
   }
   return out
 }
+
+/* ── Connection authentication by type (#21) ──────────────────────────────── */
+
+export type ConnectionAuthMode = 'ssh' | 'password' | 'none'
+
+/**
+ * Telnet logs in at its own prompt, so a profile must not collect SSH keys or
+ * a stored password for it. FTP only has a username/password pair; SSH is the
+ * only type that can use either a key or a password.
+ */
+export function connectionAuthMode(type: ConnectionType): ConnectionAuthMode {
+  if (type === 'SSH/SFTP') return 'ssh'
+  if (type === 'FTP') return 'password'
+  return 'none'
+}
+
+/* ── Command-unit search (#24) ───────────────────────────────────────────── */
+
+/**
+ * Search the commands that started each terminal cell. Empty output cells are
+ * kept when their command matches, because the command itself is the thing
+ * being searched for.
+ */
+export function filterLogUnits(units: readonly LogUnit[], query: string): LogUnit[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return [...units]
+  return units.filter((unit) => unit.command.toLowerCase().includes(needle))
+}
+
+/* ── Local-service version errors (#22) ──────────────────────────────────── */
+
+export const STALE_SERVICE_MESSAGE =
+  '本地服务版本较旧，不支持这个操作。请点右上角「一键启动服务」重新下载并启动最新版本。'
+
+/**
+ * An older companion answers an unknown route with the literal "未知的接口".
+ * The page may be newer than the helper the person installed, so turn that
+ * internal 404 into a sentence that says what to do.
+ */
+export function friendlyServiceError(message: string): string {
+  return /未知的接口|unknown (?:api|endpoint|route)|not found/i.test(message)
+    ? STALE_SERVICE_MESSAGE
+    : message
+}
+
+/* ── Staging search ──────────────────────────────────────────────────────── */
 
 export function filterStagedEntries(entries: readonly StagedEntry[], query: string): StagedEntry[] {
   const needle = query.trim().toLowerCase()

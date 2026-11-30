@@ -168,6 +168,7 @@ fn handle(mut request: Request, state: &Arc<ssh::AppState>, port: u16) {
                     "shell": true,
                     "localShell": true,
                     "telnet": true,
+                    "ai": true,
                     "platform": std::env::consts::OS,
                     "native": true
                 }),
@@ -413,7 +414,7 @@ fn dispatch(route: &str, body: &Value, state: &Arc<ssh::AppState>) -> Result<Val
             )?;
             Ok(json!(bytes))
         }
-        _ => Err("未知的接口".into()),
+        _ => Err("本地服务版本较旧，不支持这个操作。请更新并重启本地服务后重试。".into()),
     }
 }
 

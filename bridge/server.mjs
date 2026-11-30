@@ -27,7 +27,7 @@ import ssh2 from 'ssh2'
 const { Client } = ssh2
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const DIST = path.resolve(HERE, '..', 'dist')
-const APP_VERSION = '1.0.2'
+const APP_VERSION = '1.0.3'
 const MAX_BODY = 1024 * 1024
 const MAX_OUTPUT = 8 * 1024 * 1024
 const EXEC_TIMEOUT_MS = 120_000
@@ -1102,6 +1102,7 @@ async function handleApi(req, res, url) {
       shell: true,
       localShell: true,
       telnet: true,
+      ai: true,
       platform: `${process.platform}-${process.arch}`,
       node: process.version,
     })
@@ -1435,7 +1436,7 @@ async function handleApi(req, res, url) {
       return
     }
     default:
-      json(res, 404, { error: '未知的接口' })
+      json(res, 404, { error: '本地服务版本较旧，不支持这个操作。请更新并重启本地服务后重试。' })
   }
 }
 

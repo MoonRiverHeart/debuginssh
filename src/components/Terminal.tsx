@@ -28,7 +28,7 @@ import type { LogUnit } from '../features'
 import { LOG_LEVEL_COLORS } from '../data'
 import { COMMAND_HISTORY_LIMIT, COMMAND_HISTORY_UI_LIMIT, LOG_LEVELS } from '../mechanics'
 import { CommandText, RichText } from '../format'
-import { backend, errorText, localShellSupported, shellSupported, telnetSupported, type AuthInput, type ConnectInfo } from '../api'
+import { aiSupported, backend, errorText, localShellSupported, shellSupported, telnetSupported, type AuthInput, type ConnectInfo } from '../api'
 import { renderTerminalLine } from '../term'
 import { loadState, saveState } from '../storage'
 import {
@@ -36,12 +36,14 @@ import {
   buildAiPromptFromText,
   buildLogUnits,
   createStagedEntry,
+  filterLogUnits,
   filterStagedEntries,
   groupLogLines,
   matchFilterHistory,
   normalizeFilterHistory,
   pushFilterHistory,
   STAGING_LIMIT,
+  STALE_SERVICE_MESSAGE,
   unitDurationLabel,
   unitPlainText,
 } from '../features'
@@ -165,6 +167,7 @@ export function TerminalView({
   const [filterIndex, setFilterIndex] = useState(-1)
   const [filterHistoryAll, setFilterHistoryAll] = useState(false)
   const [collapsedUnits, setCollapsedUnits] = useState<Set<string>>(new Set())
+  const [unitQuery, setUnitQuery] = useState('')
   const [stagingOpen, setStagingOpen] = useState(false)
   const [stagingQuery, setStagingQuery] = useState('')
   const [aiResults, setAiResults] = useState<
@@ -274,7 +277,10 @@ export function TerminalView({
   }, [lines, levels, mode, query, regexError])
 
   const units = useMemo(() => buildLogUnits(filtered), [filtered])
-  const visibleUnits = useMemo(() => {
+  /* A unit survives the log filter when it still has rows, or when the log
+     query was found in its command line. The toolbar search (#24) then
+     narrows those cells by the command that started them. */
+  const matchedUnits = useMemo(() => {
     const needle = query.trim().toLowerCase()
     return units.filter(
       (unit) =>
@@ -282,6 +288,10 @@ export function TerminalView({
         Boolean(needle && unit.command && unit.command.toLowerCase().includes(needle)),
     )
   }, [query, units])
+  const visibleUnits = useMemo(
+    () => filterLogUnits(matchedUnits, unitQuery),
+    [matchedUnits, unitQuery],
+  )
   const filterMatches = useMemo(
     () =>
       filterOpen
@@ -862,6 +872,18 @@ export function TerminalView({
       onToast('请先在设置 → AI 分析里开启 DSH 无头模式')
       return
     }
+    /* An older local helper has no /api/ai/analyze route. Check the health
+       capability first so the person gets an upgrade instruction instead of
+       the helper's raw "未知的接口" 404 (#22). */
+    if (!aiSupported()) {
+      setAiResults((prev) => ({
+        ...prev,
+        [id]: { status: 'error', text: STALE_SERVICE_MESSAGE, at: Date.now() },
+      }))
+      setOpenAnalysis(id)
+      onToast('本地服务版本较旧，请更新后再试')
+      return
+    }
     setAiResults((prev) => ({ ...prev, [id]: { status: 'running', text: '', at: Date.now() } }))
     setOpenAnalysis(id)
     try {
@@ -1413,7 +1435,8 @@ export function TerminalView({
 
       <div className="unit-toolbar">
         <span className="unit-toolbar-count">
-          <ChevronDown size={12} /> {visibleUnits.length} 个命令单元
+          <ChevronDown size={12} />{' '}
+          {unitQuery ? `${visibleUnits.length} / ${matchedUnits.length} 个命令单元` : `${visibleUnits.length} 个命令单元`}
         </span>
         <button
           type="button"
@@ -1425,6 +1448,26 @@ export function TerminalView({
         <button type="button" className="text-btn" onClick={() => setCollapsedUnits(new Set())}>
           全部展开
         </button>
+        <div className="unit-search">
+          <Search size={12} />
+          <input
+            value={unitQuery}
+            onChange={(event) => setUnitQuery(event.target.value)}
+            placeholder="搜索历史命令…"
+            aria-label="搜索历史命令并筛选命令单元"
+            data-testid="unit-command-search"
+          />
+          {unitQuery ? (
+            <button
+              type="button"
+              className="unit-search-clear"
+              aria-label="清除命令搜索"
+              onClick={() => setUnitQuery('')}
+            >
+              <X size={11} />
+            </button>
+          ) : null}
+        </div>
         <button
           type="button"
           className={`unit-staging-btn ${stagingOpen ? 'on' : ''}`}
@@ -1660,7 +1703,16 @@ export function TerminalView({
               </section>
             )
           })}
-          {visibleUnits.length === 0 && !regexError && levels.size === 0 ? (
+          {visibleUnits.length === 0 && unitQuery && matchedUnits.length > 0 ? (
+            <div className="terminal-empty" style={{ minHeight: 260 }}>
+              <Search size={24} />
+              <div>没有命令匹配「{unitQuery}」</div>
+              <div style={{ fontSize: 11.5 }}>换一个关键词，或清除搜索查看全部命令单元</div>
+              <button type="button" className="btn btn-ghost" style={{ height: 32 }} onClick={() => setUnitQuery('')}>
+                清除命令搜索
+              </button>
+            </div>
+          ) : visibleUnits.length === 0 && !regexError && levels.size === 0 ? (
             <div className="terminal-empty" style={{ minHeight: 260 }}>
               <ListFilter size={24} />
               <div>所有日志级别都已隐藏</div>

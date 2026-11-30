@@ -21,7 +21,8 @@ import {
   parseJumpHosts,
   RECONNECT_MODE_DEFAULT,
 } from '../mechanics'
-import { backend, canConnect, errorText } from '../api'
+import { connectionAuthMode } from '../features'
+import { backend, canConnect, errorText, telnetSupported } from '../api'
 import { TypeBadge } from './ui'
 
 const TYPE_OPTIONS: { value: Connection['type']; label: string; desc: string; icon: typeof Server }[] = [
@@ -81,6 +82,8 @@ export function ConnectionDialog({
   const set = <K extends keyof Connection>(key: K, value: Connection[K]) =>
     setForm((current) => ({ ...current, [key]: value }))
 
+  const authMode = connectionAuthMode(form.type)
+
   // Mirrors monitoring_enabled_for_profile (0x19ed450): only ssh profiles can
   // be monitored, and exec must be available.
   const monitoringSupported = monitoringEnabledForProfile({
@@ -98,7 +101,14 @@ export function ConnectionDialog({
             ? 21
             : 22
         : current.port
-      return { ...current, type, port: nextPort }
+      return {
+        ...current,
+        type,
+        port: nextPort,
+        /* Telnet logs in at its own prompt and FTP has no key auth; only an
+           SSH profile keeps the key/password choice (#21). */
+        auth: type === 'SSH/SFTP' ? current.auth : 'password',
+      }
     })
   }
 
@@ -118,7 +128,15 @@ export function ConnectionDialog({
     const jumpHosts = jumpEntries
       .map((entry) => normalizeJumpHost(entry))
       .filter((entry): entry is string => entry !== null)
-    onSave({ ...form, name, host, port, jumpHosts, proxyId: form.proxyId || undefined })
+    onSave({
+      ...form,
+      name,
+      host,
+      port,
+      jumpHosts,
+      proxyId: form.proxyId || undefined,
+      auth: authMode === 'ssh' ? form.auth : 'password',
+    })
   }
 
   async function test() {
@@ -128,6 +146,28 @@ export function ConnectionDialog({
     }
     if (!canConnect()) {
       onToast('网页版需要先启动本地连接服务，再测试连接。')
+      return
+    }
+    if (form.type === 'FTP') {
+      onToast('FTP 使用用户名和密码连接，测试功能目前只支持 SSH 与 Telnet')
+      return
+    }
+    if (form.type === 'Telnet') {
+      if (!telnetSupported()) {
+        onToast('当前本地服务版本不支持 Telnet，请更新本地服务后重试。')
+        return
+      }
+      setTesting(true)
+      const id = `test-${Date.now()}`
+      try {
+        const info = await backend.telnetOpen(id, form.host.trim(), Number(form.port) || 23, 120, 32)
+        onToast(`Telnet 服务可达 · ${info.latency_ms || 0}ms${info.banner ? ` · ${info.banner}` : ''}`)
+      } catch (error) {
+        onToast(errorText(error))
+      } finally {
+        backend.closeTelnet(id).catch(() => undefined)
+        setTesting(false)
+      }
       return
     }
     if (form.auth === 'password' && !password) {
@@ -283,62 +323,84 @@ export function ConnectionDialog({
                 onChange={(e) => set('username', e.target.value)}
               />
             </label>
+            {form.type === 'Telnet' ? (
+              <small className="conn-foot-hint">
+                Telnet 登录名在终端提示符出现后输入；这里只用于预览和备注，不会预先发送。
+              </small>
+            ) : null}
           </section>
 
-          <section className="conn-section">
-            <h3>认证</h3>
-            <div className="conn-tiles two">
-              <button
-                type="button"
-                className={`conn-tile ${form.auth === 'key' ? 'on' : ''}`}
-                aria-pressed={form.auth === 'key'}
-                onClick={() => set('auth', 'key')}
-              >
-                <span className="conn-tile-icon"><KeyRound size={16} /></span>
-                <span className="conn-tile-copy">
-                  <b>SSH 密钥</b>
-                  <small>推荐，密钥只保存在本机</small>
-                </span>
-                {form.auth === 'key' ? <Check size={13} className="conn-tile-check" /> : null}
-              </button>
-              <button
-                type="button"
-                className={`conn-tile ${form.auth === 'password' ? 'on' : ''}`}
-                aria-pressed={form.auth === 'password'}
-                onClick={() => set('auth', 'password')}
-              >
-                <span className="conn-tile-icon"><LockKeyhole size={16} /></span>
-                <span className="conn-tile-copy">
-                  <b>密码</b>
-                  <small>密码只在连接时输入，不写入配置</small>
-                </span>
-                {form.auth === 'password' ? <Check size={13} className="conn-tile-check" /> : null}
-              </button>
-            </div>
+          {authMode === 'none' ? (
+            <section className="conn-section">
+              <h3>认证</h3>
+              <div className="conn-note">
+                Telnet 没有独立的认证配置。连接后终端会显示登录提示，直接输入用户名和密码即可。
+              </div>
+            </section>
+          ) : (
+            <section className="conn-section">
+              <h3>认证</h3>
+              <div className={`conn-tiles ${authMode === 'password' ? 'one' : 'two'}`}>
+                {authMode === 'ssh' ? (
+                  <button
+                    type="button"
+                    className={`conn-tile ${form.auth === 'key' ? 'on' : ''}`}
+                    aria-pressed={form.auth === 'key'}
+                    onClick={() => set('auth', 'key')}
+                  >
+                    <span className="conn-tile-icon"><KeyRound size={16} /></span>
+                    <span className="conn-tile-copy">
+                      <b>SSH 密钥</b>
+                      <small>推荐，密钥只保存在本机</small>
+                    </span>
+                    {form.auth === 'key' ? <Check size={13} className="conn-tile-check" /> : null}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className={`conn-tile ${form.auth === 'password' || authMode === 'password' ? 'on' : ''}`}
+                  aria-pressed={form.auth === 'password' || authMode === 'password'}
+                  onClick={() => set('auth', 'password')}
+                >
+                  <span className="conn-tile-icon"><LockKeyhole size={16} /></span>
+                  <span className="conn-tile-copy">
+                    <b>密码</b>
+                    <small>
+                      {authMode === 'password'
+                        ? 'FTP 密码只在连接时输入，不写入配置'
+                        : '密码只在连接时输入，不写入配置'}
+                    </small>
+                  </span>
+                  {form.auth === 'password' || authMode === 'password' ? (
+                    <Check size={13} className="conn-tile-check" />
+                  ) : null}
+                </button>
+              </div>
 
-            {form.auth === 'key' ? (
-              <label className="conn-field" style={{ marginTop: 13 }}>
-                <span>私钥文件</span>
-                <input
-                  className="mono"
-                  value={form.keyPath ?? '~/.ssh/id_ed25519'}
-                  placeholder="~/.ssh/id_ed25519"
-                  onChange={(e) => set('keyPath', e.target.value)}
-                />
-              </label>
-            ) : (
-              <label className="conn-field" style={{ marginTop: 13 }}>
-                <span>密码</span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={password}
-                  placeholder="仅用于本次测试连接"
-                  onChange={(e) => setPassword(e.target.value)}
-                />
-              </label>
-            )}
-          </section>
+              {authMode === 'ssh' && form.auth === 'key' ? (
+                <label className="conn-field" style={{ marginTop: 13 }}>
+                  <span>私钥文件</span>
+                  <input
+                    className="mono"
+                    value={form.keyPath ?? '~/.ssh/id_ed25519'}
+                    placeholder="~/.ssh/id_ed25519"
+                    onChange={(e) => set('keyPath', e.target.value)}
+                  />
+                </label>
+              ) : (
+                <label className="conn-field" style={{ marginTop: 13 }}>
+                  <span>密码</span>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={password}
+                    placeholder="仅用于本次测试连接"
+                    onChange={(e) => setPassword(e.target.value)}
+                  />
+                </label>
+              )}
+            </section>
+          )}
 
           <section className="conn-section conn-more">
             <button

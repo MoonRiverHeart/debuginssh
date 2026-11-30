@@ -8440,3 +8440,126 @@ input[type='range'] {
 .log-line.level-trace .log-msg {
   color: var(--text-3);
 }
+
+/* ================================================================== */
+/* v1.0.3 issue pass (#21–#26)                                        */
+/* ================================================================== */
+
+/* #25 — the subtitle is a max-width block, so it needs auto side margins to
+   sit on the same centre line as the title. */
+.home.home-clean .home-sub {
+  margin-left: auto;
+  margin-right: auto;
+  text-align: center;
+}
+
+/* #26 — tab-content painted an opaque --canvas over the background layer.
+   With a custom picture the content surface now lets it through; the terminal
+   keeps a light wash so long logs stay readable. */
+.app.has-background .tab-content {
+  background: transparent;
+}
+
+.app.has-background .terminal-view {
+  background: color-mix(in srgb, var(--terminal-bg) 86%, transparent);
+}
+
+/* #21 — FTP has a single password option, not a two-column key/password pair. */
+.conn-tiles.one {
+  grid-template-columns: 1fr;
+}
+
+/* #24 — search the commands that opened each terminal cell. */
+.unit-toolbar {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.unit-search {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 180px;
+  min-width: 150px;
+  max-width: 290px;
+  height: 25px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--input);
+  color: var(--text-3);
+}
+
+.unit-search:focus-within {
+  border-color: var(--accent);
+}
+
+.unit-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 11px;
+}
+
+.unit-search input::placeholder {
+  color: var(--text-4);
+}
+
+.unit-search-clear {
+  width: 17px;
+  height: 17px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.unit-search-clear:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* #23 — the fixed 20px level badge sat lower than the time/source text. Size
+   it to the row's line box and centre the label inside it, so ERROR and
+   "shell" share one optical centre line. */
+.log-line .log-level {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: calc(var(--term-font, 12.5px) + 4px);
+  min-height: 15px;
+  padding: 0 4px;
+  line-height: 1;
+  align-self: start;
+  margin-top: -1px;
+}
+
+/* Keep the picture readable behind text even at 100 % opacity: a quiet scrim
+   sits inside the background layer, so the setting still controls the image
+   without letting a bright photo wash out the workspace. */
+.app-background::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--canvas) 42%, transparent);
+}
+
+/* Optical centring: the badge glyph was one pixel below the time/source text. */
+.log-line .log-level {
+  margin-top: -2px;
+}
+
+@media (max-width: 900px) {
+  .unit-search {
+    flex-basis: 100%;
+    max-width: none;
+    order: 6;
+  }
+}

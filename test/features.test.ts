@@ -11,10 +11,13 @@ const {
   buildAiPromptFromText,
   buildLogUnits,
   clampBackgroundBlur,
+  connectionAuthMode,
   clampBackgroundOpacity,
   clampLineHeight,
   createStagedEntry,
+  filterLogUnits,
   filterStagedEntries,
+  friendlyServiceError,
   groupLogLines,
   matchFilterHistory,
   normalizeAiSettings,
@@ -22,6 +25,7 @@ const {
   normalizeFilterHistory,
   normalizeStagedEntries,
   pushFilterHistory,
+  STALE_SERVICE_MESSAGE,
   unitPlainText,
 } = await import('../src/features.ts')
 
@@ -174,4 +178,36 @@ test('overview opens on the recent connections only and keeps custom choices', (
     visible: { stats: true, recent: true, allConnections: false, quickActions: false },
   }
   assert.deepEqual(migrateOverviewPreferences(custom, 1).visible, custom.visible)
+})
+
+
+test('Telnet profiles collect no credentials; FTP only takes a password (#21)', () => {
+  assert.equal(connectionAuthMode('SSH/SFTP'), 'ssh')
+  assert.equal(connectionAuthMode('FTP'), 'password')
+  assert.equal(connectionAuthMode('Telnet'), 'none')
+})
+
+test('toolbar search narrows command cells by their command (#24)', () => {
+  const units = buildLogUnits([
+    line('a', '', { unitId: 'u1', unitCommand: 'df -h', unitExit: 0 }),
+    line('b', 'Filesystem', { unitId: 'u1' }),
+    line('c', '', { unitId: 'u2', unitCommand: 'systemctl status nginx', unitExit: 0 }),
+    line('d', 'active (running)', { unitId: 'u2' }),
+    line('e', '', { unitId: 'u3', unitCommand: 'echo "ERROR"', unitExit: 0 }),
+    line('f', 'ERROR', { unitId: 'u3' }),
+  ])
+  assert.equal(filterLogUnits(units, '').length, 3)
+  assert.deepEqual(filterLogUnits(units, 'DF').map((unit) => unit.id), ['u1'])
+  assert.deepEqual(filterLogUnits(units, 'error').map((unit) => unit.id), ['u3'])
+  assert.deepEqual(filterLogUnits(units, '  nginx ').map((unit) => unit.id), ['u2'])
+  assert.equal(filterLogUnits(units, 'missing').length, 0)
+  /* The search is by the command only, not by the output text. */
+  assert.equal(filterLogUnits(units, 'Filesystem').length, 0)
+})
+
+test('an old helper 404 becomes an upgrade instruction (#22)', () => {
+  assert.equal(friendlyServiceError('未知的接口'), STALE_SERVICE_MESSAGE)
+  assert.equal(friendlyServiceError('Unknown endpoint'), STALE_SERVICE_MESSAGE)
+  assert.equal(friendlyServiceError('Permission denied'), 'Permission denied')
+  assert.match(STALE_SERVICE_MESSAGE, /一键启动服务/)
 })

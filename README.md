@@ -87,6 +87,11 @@ npx @tauri-apps/cli@^2 build
 
 ## 发布状态
 
+- **v1.0.3 已发布**：<https://github.com/MoonRiverHeart/debuginssh/releases/tag/v1.0.3>
+  - 修复：#21 Telnet 新建连接不再显示 SSH 密钥/密码认证；#22 旧版本地服务缺少 AI 接口时给出明确的升级提示，
+    不再显示“未知的接口”；#23 终端里的 ERROR/WARN 级别与来源文字按同一中心线对齐；#24 命令单元工具栏新增
+    历史命令搜索，按命令过滤单元格；#25 首页副标题与标题共用中心线；#26 自定义背景图不再被内容层的纯色底遮住。
+  - Windows / Linux 安装包、网页版 zip 与两个平台的本地服务包随标签构建。
 - **v1.0.2 已发布**：<https://github.com/MoonRiverHeart/debuginssh/releases/tag/v1.0.2>
   - 新增：#10 自定义连接分组、#11 可调终端行距（默认最窄）、#12 按命令折叠/展开的命令单元与暂存区、
     #13 可点击链接与连续 INFO 合并、#15 个人配置导入导出与升级继承、#16 自定义背景图/透明度/模糊、

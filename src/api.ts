@@ -1,3 +1,5 @@
+import { friendlyServiceError } from './features'
+
 export type AuthInput =
   | { kind: 'password'; password: string }
   | { kind: 'key'; keyPath: string; passphrase?: string }
@@ -66,6 +68,8 @@ export interface BridgeInfo {
   shell?: boolean
   localShell?: boolean
   telnet?: boolean
+  /** Present and true only on companions that expose POST /api/ai/analyze. */
+  ai?: boolean
 }
 
 export interface ShellRead {
@@ -107,6 +111,13 @@ export function localShellSupported(): boolean {
 
 export function telnetSupported(): boolean {
   return isDesktop || (runtime === 'bridge' && bridgeMeta.telnet === true)
+}
+
+/* Headless DSH analysis arrived after the first local companions. Older
+   helpers still answer /api/health, so the capability flag is the only safe
+   way to know whether /api/ai/analyze exists before asking for it. */
+export function aiSupported(): boolean {
+  return isDesktop || (runtime === 'bridge' && bridgeMeta.ai === true)
 }
 
 export function bridgeBase(): string {
@@ -181,6 +192,7 @@ async function checkOne(base: string): Promise<boolean> {
       shell?: boolean
       localShell?: boolean
       telnet?: boolean
+      ai?: boolean
       app?: string
       version?: string
       native?: boolean
@@ -193,6 +205,7 @@ async function checkOne(base: string): Promise<boolean> {
         shell: data.shell === true,
         localShell: data.localShell === true,
         telnet: data.telnet === true,
+        ai: data.ai === true,
       }
       return true
     }
@@ -314,10 +327,12 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
     | { error?: string }
     | null
   if (!response.ok) {
-    throw new Error(payload?.error || `本地连接服务返回了错误 (${response.status})`)
+    throw new Error(
+      friendlyServiceError(payload?.error || `本地连接服务返回了错误 (${response.status})`),
+    )
   }
   if (payload && typeof payload === 'object' && 'error' in payload && payload.error) {
-    throw new Error(payload.error)
+    throw new Error(friendlyServiceError(payload.error))
   }
   return payload as T
 }

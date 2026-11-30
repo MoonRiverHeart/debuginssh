@@ -1696,3 +1696,37 @@ values that decide behaviour live in `src/features.ts` (pure helpers, covered by
     it with `theme: light` reloads into the light theme;
   * an old all-visible overview with no `overviewDefaultsVersion` reloads to only
     `最近连接`.
+
+
+---
+
+## 22. v1.0.3 — six follow-up reports (2026-11-30)
+
+This pass fixes the six issues opened after v1.0.2 (#21–#26). The root causes
+were all in the rebuilt layer, not in the original binary:
+
+| Issue | Cause | Change |
+|---|---|---|
+| #21 | The connection sheet always rendered the SSH key/password block, even when Telnet was selected. Telnet logs in at the remote prompt, so a profile must not collect either. | Added `connectionAuthMode()` in `features.ts`: SSH → `ssh`, FTP → `password`, Telnet → `none`. The sheet now hides the key/password block for Telnet and shows an explanatory note; FTP shows only the password option. `changeType()` and `save()` normalise a non-SSH profile to `auth: 'password'`. Testing a Telnet profile opens/closes a real Telnet probe instead of sending SSH credentials; FTP says testing is SSH/Telnet-only. |
+| #22 | The page could be newer than the installed local helper. An old helper (the running 1.0.0 companion has no `ai` capability) answered `POST /api/ai/analyze` with 404 `未知的接口`, and the UI printed that raw text. | Both companions now advertise `ai: true` in `/api/health`; `aiSupported()` checks it. `analyze()` refuses before sending and shows “本地服务版本较旧…请点右上角「一键启动服务」重新下载并启动最新版本”, and `friendlyServiceError()` maps any stale 404 to the same instruction. The bridge/local-service fallback message also explains the version gap. |
+| #23 | `.log-level` had a fixed 20 px badge with `line-height: 20px` while `.log-line` used the dense `--term-line-height` (14 px at 12.5 px). The badge glyph therefore sat lower than the time/source text. | The badge is now an inline flex box sized to the line box (`calc(var(--term-font) + 4px)`, 16 px at the default), with the glyph centred and a −2 px optical offset. Range measurements show level/source/time text centres identical (e.g. 286.50 / 286.50 / 286.50 px). |
+| #24 | The command-unit toolbar could fold/expand all cells but had no way to search the commands. | Added a `unit-search` input beside 全部折叠 / 全部展开. `filterLogUnits()` matches the command that opened each cell (case-insensitive, trimmed); the counter becomes `visible / total`, a clear button restores everything, and an empty state offers 清除命令搜索. On ≤900 px the search takes its own full-width row. |
+| #25 | `.home-clean .home-sub` had `max-width: 640px` but no auto side margins, so the 640 px block started at the left of the 880 px column and its centred text sat 120 px left of the title centre. | `margin-left/right: auto` + `text-align: center`. Measured at 1440 px: title, subtitle and inner column all centre on 720 px; at 390 px all centre on 195 px. |
+| #26 | Applying a picture stored the data URL and mounted `.app-background`, but `.tab-content` painted an opaque `var(--canvas)` layer above it, so only the title bar showed the picture. | `.app.has-background .tab-content` is transparent; the terminal keeps an 86 % wash for readability; `.app-background::after` adds a 42 % canvas scrim so a bright picture at 100 % opacity still leaves text legible. Verified with a test SVG: the layer is mounted, `.tab-content` background is `rgba(0,0,0,0)`, and the screenshot shows the picture. |
+
+### 22.1 Verification
+
+* `npm test` — 28/28 (25 previous + Telnet/FTP auth mode, unit-command filtering,
+  stale-service error mapping); `npm run build` passes (`index-CcPARE1A.js`).
+* Browser (Edge headless via CDP, page served by the new companion on 17823):
+  * Telnet selected → no `SSH 密钥`, no key path, note “Telnet 没有独立的认证配置”;
+  * old 1.0.0 companion at 17822 + AI enabled → clicking AI shows the upgrade
+    message, not `未知的接口`;
+  * three commands produce 4 cells; searching `df` leaves `1 / 4 个命令单元`
+    and only the `df -h` cell; `missing` shows the empty state;
+  * level/source/time text centres match exactly; 1440 and 390 layouts captured;
+  * wallpaper test: `.app-background` mounted, tab background transparent,
+    picture visible at 45 % opacity with the scrim.
+* Screenshots: `checks/v103-home.png`, `v103-telnet-auth.png`,
+  `v103-wallpaper.png`, `v103-unit-search.png`, `v103-stale-ai.png`,
+  `v103-align-1440.png`, `v103-mobile-terminal.png`, `v103-mobile-home.png`.
