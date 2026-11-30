@@ -571,28 +571,143 @@ function localShellCommand() {
   return { command: shell, args: base === 'bash' || base === 'zsh' ? ['-i'] : [] }
 }
 
+/* A real PTY for the Node companion. Without one `ls` sees a pipe and prints
+   one name per line (issue #33). Python's `pty` module is part of the standard
+   library on macOS and virtually every Linux; Windows keeps the pipe fallback
+   (the packaged native helper has ConPTY). fd 3 is the resize control pipe. */
+const LOCAL_PTY_SCRIPT = String.raw`
+import os, pty, sys, fcntl, termios, struct, select, signal
+
+cols = int(sys.argv[1]); rows = int(sys.argv[2])
+cmd = sys.argv[3]; args = sys.argv[4:]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+pid = os.fork()
+if pid == 0:
+    try:
+        os.close(master)
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        for fd in (0, 1, 2):
+            os.dup2(slave, fd)
+        os.closerange(3, 256)
+        os.execvp(cmd, [cmd] + args)
+    finally:
+        os._exit(127)
+os.close(slave)
+
+def resize(next_rows, next_cols):
+    try:
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', next_rows, next_cols, 0, 0))
+        os.kill(pid, signal.SIGWINCH)
+    except OSError:
+        pass
+
+def stop(*_args):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+try:
+    os.fstat(3)
+    ctrl = 3
+except OSError:
+    ctrl = None
+control = b''
+while True:
+    read_fds = [0, master]
+    if ctrl is not None:
+        read_fds.append(ctrl)
+    try:
+        ready, _, _ = select.select(read_fds, [], [], 1.0)
+    except InterruptedError:
+        continue
+    if 0 in ready:
+        data = os.read(0, 65536)
+        if not data:
+            try:
+                os.write(master, b'\x04')
+            except OSError:
+                pass
+        else:
+            try:
+                os.write(master, data)
+            except OSError:
+                break
+    if ctrl is not None and ctrl in ready:
+        chunk = os.read(ctrl, 1024)
+        if chunk:
+            control += chunk
+            while b'\n' in control:
+                line, control = control.split(b'\n', 1)
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                    resize(int(parts[0]), int(parts[1]))
+    if master in ready:
+        try:
+            data = os.read(master, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        try:
+            os.write(1, data)
+        except OSError:
+            break
+try:
+    os.waitpid(pid, 0)
+except OSError:
+    pass
+`
+
+function localPtyPython() {
+  if (process.platform === 'win32') return ''
+  return findOnPath(['python3', 'python'])
+}
+
 function openLocalShell(id, cols, rows) {
   const existing = localShells.get(id)
   if (existing && !existing.closed) return Promise.resolve({ ok: true, reused: true })
   const spec = localShellCommand()
   const width = Math.max(20, Math.min(400, Number(cols) || 120))
   const height = Math.max(6, Math.min(200, Number(rows) || 32))
+  const ptyPython = localPtyPython()
   return new Promise((resolve, reject) => {
     let proc
     let settled = false
     try {
-      proc = spawn(spec.command, spec.args, {
-        cwd: os.homedir(),
-        env: {
-          ...process.env,
-          TERM: 'xterm-256color',
-          COLORTERM: 'truecolor',
-          CLICOLOR: '1',
-        },
-        windowsHide: true,
-        detached: process.platform !== 'win32',
-        stdio: ['pipe', 'pipe', 'pipe'],
-      })
+      proc = ptyPython
+        ? spawn(
+            ptyPython,
+            ['-c', LOCAL_PTY_SCRIPT, String(width), String(height), spec.command, ...spec.args],
+            {
+              cwd: os.homedir(),
+              env: {
+                ...process.env,
+                TERM: 'xterm-256color',
+                COLORTERM: 'truecolor',
+                CLICOLOR: '1',
+              },
+              windowsHide: true,
+              stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+            },
+          )
+        : spawn(spec.command, spec.args, {
+            cwd: os.homedir(),
+            env: {
+              ...process.env,
+              TERM: 'xterm-256color',
+              COLORTERM: 'truecolor',
+              CLICOLOR: '1',
+            },
+            windowsHide: true,
+            detached: process.platform !== 'win32',
+            stdio: ['pipe', 'pipe', 'pipe'],
+          })
     } catch (error) {
       reject(new Error(`无法启动本机 Shell：${error.message}`))
       return
@@ -610,7 +725,15 @@ function openLocalShell(id, cols, rows) {
             /* already gone */
           }
         },
-        setWindow: () => {},
+        setWindow: (rows, cols) => {
+          if (!ptyPython) return
+          try {
+            const control = proc.stdio[3]
+            if (control) control.write(`${Math.max(6, Number(rows) || 32)} ${Math.max(20, Number(cols) || 120)}\n`)
+          } catch {
+            /* resizing is best effort */
+          }
+        },
       },
       lines: [],
       base: 0,
@@ -1102,6 +1225,7 @@ async function handleApi(req, res, url) {
       shell: true,
       localShell: true,
       telnet: true,
+      pty: Boolean(localPtyPython()),
       ai: true,
       platform: `${process.platform}-${process.arch}`,
       node: process.version,

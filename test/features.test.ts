@@ -8,7 +8,10 @@ const {
   FILTER_HISTORY_LIMIT,
   STAGING_LIMIT,
   TERMINAL_LINE_HEIGHT_DEFAULT,
+  buildAiBeautifyPrompt,
+  buildAiFailurePrompt,
   buildAiPromptFromText,
+  aiAnalysisKey,
   buildLogUnits,
   clampBackgroundBlur,
   connectionAuthMode,
@@ -20,7 +23,12 @@ const {
   friendlyServiceError,
   groupLogLines,
   matchFilterHistory,
+  normalizeAiRecords,
   normalizeAiSettings,
+  normalizeStoredPort,
+  resolveConnectionPort,
+  connectionPortLabel,
+  looksLikeSshService,
   normalizeBackground,
   normalizeFilterHistory,
   normalizeStagedEntries,
@@ -211,4 +219,66 @@ test('an old helper 404 becomes an upgrade instruction (#22)', () => {
   assert.equal(friendlyServiceError('Permission denied'), 'Permission denied')
   assert.equal(friendlyServiceError('File not found'), 'File not found')
   assert.match(STALE_SERVICE_MESSAGE, /一键启动服务/)
+})
+
+
+test('port 0 is kept and means the protocol default (#27)', () => {
+  assert.equal(normalizeStoredPort('0'), 0)
+  assert.equal(normalizeStoredPort(''), 0)
+  assert.equal(normalizeStoredPort('abc'), 0)
+  assert.equal(normalizeStoredPort('65536'), 65535)
+  assert.equal(normalizeStoredPort('2222'), 2222)
+  assert.equal(resolveConnectionPort('SSH/SFTP', 0), 22)
+  assert.equal(resolveConnectionPort('Telnet', 0), 23)
+  assert.equal(resolveConnectionPort('FTP', 0), 21)
+  assert.equal(resolveConnectionPort('SSH/SFTP', 2222), 2222)
+  assert.equal(connectionPortLabel('SSH/SFTP', 0), '默认 22')
+  assert.equal(connectionPortLabel('Telnet', 0), '默认 23')
+  assert.equal(connectionPortLabel('SSH/SFTP', 2222), '2222')
+})
+
+test('an SSH greeting on a Telnet port is recognised (#28)', () => {
+  assert.equal(looksLikeSshService('SSH-2.0-OpenSSH_10.5'), true)
+  assert.equal(looksLikeSshService('  SSH-1.99-dropbear'), true)
+  assert.equal(looksLikeSshService('Invalid SSH identification string.'), true)
+  assert.equal(looksLikeSshService('login as: '), false)
+  assert.equal(looksLikeSshService('Welcome to Ubuntu 24.04'), false)
+})
+
+test('beautify and failure prompts carry the request and the facts (#32/#35)', () => {
+  const beautify = buildAiBeautifyPrompt('df -h', 'Filesystem Size Used', 'web-1', '用表格汇总')
+  assert.match(beautify, /Markdown/)
+  assert.match(beautify, /用表格汇总/)
+  assert.match(beautify, /df -h/)
+  assert.match(beautify, /web-1/)
+  const failure = buildAiFailurePrompt({
+    host: '10.0.0.8',
+    port: 22,
+    type: 'SSH/SFTP',
+    username: 'deploy',
+    error: 'connect ECONNREFUSED',
+    log: 'debug1: connecting',
+  })
+  assert.match(failure, /10\.0\.0\.8:22/)
+  assert.match(failure, /deploy/)
+  assert.match(failure, /ECONNREFUSED/)
+  assert.match(failure, /debug1: connecting/)
+  assert.match(failure, /表格/)
+})
+
+test('saved AI records are validated, capped and look-up-stable (#31)', () => {
+  const key = aiAnalysisKey('analyze', 'ls', 'a b c', 'host')
+  assert.equal(key, aiAnalysisKey('analyze', 'ls', 'a b c', 'host'))
+  assert.notEqual(key, aiAnalysisKey('beautify', 'ls', 'a b c', 'host'))
+  assert.notEqual(key, aiAnalysisKey('analyze', 'ls', 'a b c', 'host2'))
+
+  const records = normalizeAiRecords({
+    [key]: { status: 'done', text: '# ok', at: 5, mode: 'analyze', unitKey: 'u1' },
+    bad: { status: 'running', text: 'x', at: 9 },
+    empty: { status: 'done', text: '', at: 1 },
+  })
+  assert.deepEqual(Object.keys(records), [key])
+  assert.equal(records[key].unitKey, 'u1')
+  assert.equal(records[key].text, '# ok')
+  assert.deepEqual(normalizeAiRecords(null), {})
 })

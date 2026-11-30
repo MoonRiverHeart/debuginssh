@@ -307,6 +307,106 @@ export function normalizeDiagnosticLogDefaultsVersion(value: number): number {
   return version <= 1 ? DIAGNOSTIC_LOG_DEFAULTS_VERSION : version
 }
 
+/* ── Diagnostic log categories (UiPreferences +0x740) ───────────────────── */
+
+/**
+ * The original's `LogCategory` enum, read from the byte comparisons in
+ * `LogCategory::from_component` (0x2780f80) and the 14-entry name/slice table
+ * at 0x35064d8 used by `app_get_ui_preferences` (0x19da6d4–0x19da6ea).
+ * `LogCategory::from_name` (0x2781370) trims the input, ASCII-lowercases it,
+ * then accepts only these exact ids; anything else becomes `other` (13).
+ */
+export const LOG_CATEGORIES = [
+  'app',
+  'workspace',
+  'connection',
+  'terminal',
+  'monitoring',
+  'performance',
+  'files',
+  'transfer',
+  'storage',
+  'security',
+  'updates',
+  'integration',
+  'logging',
+  'other',
+] as const
+
+export type LogCategory = (typeof LOG_CATEGORIES)[number]
+
+/** Display names only; the ids above are the native strings. */
+export const LOG_CATEGORY_LABELS: Record<LogCategory, string> = {
+  app: '应用',
+  workspace: '工作区',
+  connection: '连接',
+  terminal: '终端',
+  monitoring: '资源监控',
+  performance: '性能',
+  files: '文件',
+  transfer: '传输',
+  storage: '存储',
+  security: '安全',
+  updates: '更新',
+  integration: '集成',
+  logging: '日志',
+  other: '其他',
+}
+
+export type LogCategorySettings = Record<LogCategory, boolean>
+
+/**
+ * `default_categories` (inlined at 0x2100bf0) maps all 14 names to `false`;
+ * the map itself is materialised at 0x35064d8. So every category starts off.
+ */
+export function defaultLogCategories(): LogCategorySettings {
+  return Object.fromEntries(LOG_CATEGORIES.map((category) => [category, false])) as LogCategorySettings
+}
+
+/**
+ * `normalize_categories` (0x1fb9ec0) starts from the 14 native defaults and
+ * then overlays the stored map. This rebuild keeps only the known ids; the
+ * native BTreeMap would also preserve unknown keys, which have no UI.
+ */
+export function normalizeLogCategories(input: unknown): LogCategorySettings {
+  const result = defaultLogCategories()
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return result
+  for (const category of LOG_CATEGORIES) {
+    const value = (input as Record<string, unknown>)[category]
+    if (typeof value === 'boolean') result[category] = value
+  }
+  return result
+}
+
+/** `set_preferences` (0x1fb89b0) packs the 14 category bools into bits 0–13. */
+export function logCategoryMask(settings: LogCategorySettings): number {
+  return LOG_CATEGORIES.reduce((mask, category, index) => {
+    return settings[category] ? mask | (1 << index) : mask
+  }, 0)
+}
+
+/**
+ * The pre-version-2 defaults were all `true` except `connection` and
+ * `monitoring`, i.e. mask 0x3feb (the 32-bit constant written at 0x1fb96f7).
+ * `migrate_categories` (0x1fb96f0) compares a stored 14-key map against that
+ * mask; when the map still has the old defaults it is replaced by the new
+ * all-false map. `normalize_ui_preferences` (0x19e3d90) gates the migration by
+ * bumping any stored `diagnosticLogDefaultsVersion` 0/1 to 2.
+ */
+export const LEGACY_LOG_CATEGORY_DEFAULTS_MASK = 0x3feb
+
+export function migrateLogCategories(input: unknown, storedVersion = 0): LogCategorySettings {
+  const rawVersion = Number.isFinite(storedVersion) ? Math.round(storedVersion) : 0
+  if (rawVersion < DIAGNOSTIC_LOG_DEFAULTS_VERSION) {
+    const keys = input && typeof input === 'object' && !Array.isArray(input) ? Object.keys(input) : []
+    const normalized = normalizeLogCategories(input)
+    if (keys.length === LOG_CATEGORIES.length && logCategoryMask(normalized) === LEGACY_LOG_CATEGORY_DEFAULTS_MASK) {
+      return defaultLogCategories()
+    }
+  }
+  return normalizeLogCategories(input)
+}
+
 export const DEFAULT_THEME_ID = 'fileterm-dark'
 export const DEFAULT_THEME_VARIANT = 'classic'
 export const DEFAULT_TAB_BAR_LAYOUT = 'single-row'

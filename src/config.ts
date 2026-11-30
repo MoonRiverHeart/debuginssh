@@ -1,5 +1,10 @@
 import { APP_VERSION } from './version'
-import { defaultOverviewPreferences, type OverviewPreferences } from './mechanics'
+import {
+  defaultLogCategories,
+  defaultOverviewPreferences,
+  normalizeLogCategories,
+  type OverviewPreferences,
+} from './mechanics'
 import {
   AI_COMMAND_DEFAULT,
   AI_TIMEOUT_DEFAULT,
@@ -45,6 +50,8 @@ export const PERSONAL_CONFIG_KEYS = [
   'keepaliveMisses',
   'autoCheckUpdates',
   'basicLoggingEnabled',
+  'logCategories',
+  'diagnosticLogDefaultsVersion',
   'reconnectEnabled',
   'reconnectAttempts',
   'reconnectInitialDelayMs',
@@ -109,6 +116,8 @@ export function personalConfigDefaults(): Record<PersonalConfigKey, unknown> {
     keepaliveMisses: 3,
     autoCheckUpdates: true,
     basicLoggingEnabled: true,
+    logCategories: defaultLogCategories(),
+    diagnosticLogDefaultsVersion: 2,
     reconnectEnabled: false,
     reconnectAttempts: 3,
     reconnectInitialDelayMs: 2000,
@@ -163,6 +172,8 @@ function normalizeValue(key: PersonalConfigKey, value: unknown): unknown | undef
     case 'background':
     case 'aiAnalysis':
       return isPlainObject(value) ? value : undefined
+    case 'logCategories':
+      return isPlainObject(value) ? normalizeLogCategories(value) : undefined
     case 'historyPinned':
       return typeof value === 'boolean' ? value : undefined
     case 'errorSoundEnabled':
@@ -184,6 +195,7 @@ function normalizeValue(key: PersonalConfigKey, value: unknown): unknown | undef
     case 'reconnectMaxDelayMs':
     case 'defaultPort':
     case 'overviewDefaultsVersion':
+    case 'diagnosticLogDefaultsVersion':
     case 'configVersion':
       return typeof value === 'number' && Number.isFinite(value) ? value : undefined
     case 'defaultRemotePath':

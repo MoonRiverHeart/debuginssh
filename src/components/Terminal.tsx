@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
+  AlertTriangle,
   ArrowDownToLine,
   Bot,
   Check,
@@ -16,11 +18,13 @@ import {
   Pause,
   Pin,
   Play,
+  RotateCw,
   Search,
   Send,
   Sparkles,
   Square,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react'
 import type { AiAnalysisSettings, CommandTemplate, Connection, HistoryEntry, LogLevel, LogLine, StagedEntry } from '../types'
@@ -32,6 +36,10 @@ import { aiSupported, backend, errorText, localShellSupported, shellSupported, t
 import { renderTerminalLine } from '../term'
 import { loadState, saveState } from '../storage'
 import {
+  AI_BEAUTIFY_REQUEST_DEFAULT,
+  aiAnalysisKey,
+  buildAiBeautifyPrompt,
+  buildAiFailurePrompt,
   buildAiPrompt,
   buildAiPromptFromText,
   buildLogUnits,
@@ -40,13 +48,20 @@ import {
   filterStagedEntries,
   groupLogLines,
   matchFilterHistory,
+  normalizeAiRecords,
   normalizeFilterHistory,
   pushFilterHistory,
+  resolveConnectionPort,
+  retainAiRecords,
   STAGING_LIMIT,
   STALE_SERVICE_MESSAGE,
+  looksLikeSshService,
   unitDurationLabel,
   unitPlainText,
+  type AiAnalysisMode,
+  type SavedAiAnalysis,
 } from '../features'
+import { MarkdownView } from '../markdown'
 
 const ALL_LEVELS: LogLevel[] = [...LOG_LEVELS]
 const MAX_TERMINAL_LINES = 4000
@@ -99,6 +114,122 @@ function MarkMatch({ text, query }: { text: string; query: string }) {
       {text.slice(index + needle.length)}
     </>
   )
+}
+
+type LiveAiResult = {
+  status: 'running' | 'done' | 'error'
+  text: string
+  at: number
+  mode: AiAnalysisMode
+  unitKey: string
+  prompt?: string
+}
+
+function AnalysisPanel({
+  result,
+  title,
+  onClose,
+  onRetry,
+  onCopy,
+}: {
+  result: LiveAiResult
+  title: string
+  onClose: () => void
+  onRetry?: () => void
+  onCopy: () => void
+}) {
+  return (
+    <div className={`unit-analysis ${result.status} ${result.mode}`}>
+      <div className="unit-analysis-head">
+        <span>
+          {result.mode === 'beautify' ? <Wand2 size={13} /> : <Bot size={13} />}
+          {title}
+          {result.status === 'running'
+            ? result.mode === 'beautify'
+              ? ' · 正在排版…'
+              : ' · 正在读取终端输出…'
+            : ''}
+        </span>
+        <div>
+          {result.status !== 'running' ? (
+            <button
+              type="button"
+              className="mini-btn"
+              aria-label="复制结果"
+              title="复制结果"
+              onClick={onCopy}
+            >
+              <Copy size={12} />
+            </button>
+          ) : null}
+          {result.status !== 'running' && onRetry ? (
+            <button
+              type="button"
+              className="mini-btn"
+              aria-label="重新运行"
+              title="重新运行"
+              onClick={onRetry}
+            >
+              <RotateCw size={12} />
+            </button>
+          ) : null}
+          {result.status !== 'running' ? (
+            <button type="button" className="mini-btn" aria-label="关闭分析结果" onClick={onClose}>
+              <X size={12} />
+            </button>
+          ) : null}
+        </div>
+      </div>
+      {result.status === 'running' ? (
+        <div className="unit-analysis-loading" aria-live="polite">
+          <span />
+          <span />
+          <span />
+        </div>
+      ) : result.status === 'error' ? (
+        <pre className="unit-analysis-text error">{result.text}</pre>
+      ) : (
+        <div className="unit-analysis-md" data-testid="ai-markdown">
+          <MarkdownView text={result.text} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+/* The PTY must know the real window size: a fixed 120×32 made `ls` columnize
+   for a much narrower screen (issue #33). */
+function measureTerminalSize(element: HTMLElement | null): { cols: number; rows: number } {
+  if (!element) return { cols: 120, rows: 32 }
+  const root = getComputedStyle(document.documentElement)
+  const font = root.getPropertyValue('--term-font').trim() || '12.5px'
+  const weight = root.getPropertyValue('--term-weight').trim() || '400'
+  const family =
+    root.getPropertyValue('--font-mono').trim() ||
+    'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+  const fontSize = Number.parseFloat(font) || 12.5
+  const lineHeightVar = Number.parseFloat(root.getPropertyValue('--term-line-height')) || 1.12
+  let charWidth = fontSize * 0.6
+  try {
+    const canvas = document.createElement('canvas')
+    const context = canvas.getContext('2d')
+    if (context) {
+      context.font = `${weight} ${fontSize}px ${family}`
+      const measured = context.measureText('MMMMMMMMMM').width / 10
+      if (measured > 0) charWidth = measured
+    }
+  } catch {
+    /* canvas is unavailable in a very old browser; the ratio above is usable */
+  }
+  const metaColumns = 282
+  const horizontalPadding = 44
+  const verticalPadding = 28
+  const cols = Math.floor((element.clientWidth - metaColumns - horizontalPadding) / charWidth)
+  const rows = Math.floor((element.clientHeight - verticalPadding) / (fontSize * lineHeightVar))
+  return {
+    cols: Math.max(40, Math.min(400, cols)),
+    rows: Math.max(6, Math.min(200, rows)),
+  }
 }
 
 export function TerminalView({
@@ -170,10 +301,19 @@ export function TerminalView({
   const [unitQuery, setUnitQuery] = useState('')
   const [stagingOpen, setStagingOpen] = useState(false)
   const [stagingQuery, setStagingQuery] = useState('')
-  const [aiResults, setAiResults] = useState<
-    Record<string, { status: 'running' | 'done' | 'error'; text: string; at: number }>
-  >({})
-  const [openAnalysis, setOpenAnalysis] = useState<string | null>(null)
+  const [aiResults, setAiResults] = useState<Record<string, LiveAiResult>>(() =>
+    normalizeAiRecords(loadState('aiAnalysisRecords', {})),
+  )
+  /* Issue #31: one shared slot made a second analysis replace the first.
+     Each result now stays open until its own close button is used. */
+  const [openAnalysis, setOpenAnalysis] = useState<Set<string>>(() => new Set())
+  const [connectFailure, setConnectFailure] = useState<{ message: string; at: number } | null>(null)
+  const [aiMenuUnit, setAiMenuUnit] = useState<LogUnit | null>(null)
+  const [aiMenuPos, setAiMenuPos] = useState<{ left: number; top: number } | null>(null)
+  const [aiMenuRef, setAiMenuRef] = useState<HTMLDivElement | null>(null)
+  const [beautifyDialog, setBeautifyDialog] = useState<{ unit: LogUnit; request: string } | null>(null)
+  const ptySize = useRef({ cols: 120, rows: 32 })
+  const telnetSshWarning = useRef(false)
   const currentUnitId = useRef('session')
   const unitSeq = useRef(0)
   const lastErrorId = useRef<string | null>(null)
@@ -203,6 +343,33 @@ export function TerminalView({
   useEffect(() => {
     saveState('historyPinned', historyPinned)
   }, [historyPinned])
+
+  /* Issue #31: analyses are kept between openings (and reloads), so the same
+     unit is not sent to the model twice. Running entries are not persisted. */
+  useEffect(() => {
+    const done: Record<string, SavedAiAnalysis> = {}
+    for (const [key, value] of Object.entries(aiResults)) {
+      if (value.status === 'running') continue
+      done[key] = {
+        status: value.status,
+        text: value.text,
+        at: value.at,
+        mode: value.mode,
+        unitKey: value.unitKey,
+        ...(value.prompt ? { prompt: value.prompt } : {}),
+      }
+    }
+    saveState('aiAnalysisRecords', retainAiRecords(done))
+  }, [aiResults])
+
+  useEffect(() => {
+    if (!aiMenuUnit) return
+    function onDown(event: MouseEvent) {
+      if (aiMenuRef && !aiMenuRef.contains(event.target as Node)) setAiMenuUnit(null)
+    }
+    document.addEventListener('mousedown', onDown)
+    return () => document.removeEventListener('mousedown', onDown)
+  }, [aiMenuUnit, aiMenuRef])
 
   useEffect(() => {
     saveState('filterHistory', filterHistory)
@@ -394,6 +561,17 @@ export function TerminalView({
         unitId: currentUnitId.current,
       }
     })
+    if (
+      isTelnet &&
+      !telnetSshWarning.current &&
+      additions.some((line) => looksLikeSshService(line.message) || looksLikeSshService(line.raw))
+    ) {
+      telnetSshWarning.current = true
+      appendSystem(
+        '这个端口返回的是 SSH 服务标识，不是 Telnet 登录提示；服务器随后会主动断开。请把连接类型改为 SSH/SFTP，或填写真正的 Telnet 端口（默认 23）。',
+        'WARN',
+      )
+    }
     const live = cleanShellText(tail)
     if (
       !windowsHintShown.current &&
@@ -423,6 +601,8 @@ export function TerminalView({
   }
 
   const isTelnet = connection.type === 'Telnet'
+  const hostLabel = local ? '本机' : connection.host
+  const remotePort = resolveConnectionPort(connection.type, connection.port)
 
   useEffect(() => {
     let cancelled = false
@@ -487,15 +667,19 @@ export function TerminalView({
     async function start() {
       onStatus('connecting')
       announcedClosed.current = false
+      setConnectFailure(null)
+      telnetSshWarning.current = false
       try {
         if (local) {
           const home = await backend.home()
           if (cancelled) return
           let shellName = ''
           let shellReady = false
+          const size = measureTerminalSize(scrollRef.current)
+          ptySize.current = size
           if (localShellSupported()) {
             try {
-              const opened = await backend.openLocalShell(sessionId, 120, 32)
+              const opened = await backend.openLocalShell(sessionId, size.cols, size.rows)
               shellName = opened.shell || ''
               shellReady = true
             } catch (error) {
@@ -522,12 +706,14 @@ export function TerminalView({
           if (!telnetSupported()) {
             throw new Error('当前本地服务版本不支持 Telnet，请更新本地服务后重试。')
           }
+          const size = measureTerminalSize(scrollRef.current)
+          ptySize.current = size
           const result = await backend.telnetOpen(
             sessionId,
             connection.host,
-            connection.port,
-            120,
-            32,
+            remotePort,
+            size.cols,
+            size.rows,
           )
           if (cancelled) return
           setInfo({
@@ -540,7 +726,7 @@ export function TerminalView({
           online = true
           onStatus('online')
           appendSystem(
-            `已连接 Telnet ${connection.host}:${connection.port} · 明文传输，仅建议在可信网络使用`,
+            `已连接 Telnet ${connection.host}:${remotePort} · 明文传输，仅建议在可信网络使用`,
             'WARN',
           )
           await startChannel()
@@ -550,10 +736,12 @@ export function TerminalView({
         if (!auth) {
           throw new Error('缺少登录凭据，请关闭标签页后重新连接。')
         }
+        const size = measureTerminalSize(scrollRef.current)
+        ptySize.current = size
         const result = await backend.connect({
           id: sessionId,
           host: connection.host,
-          port: connection.port,
+          port: remotePort,
           username: connection.username,
           auth,
         })
@@ -563,7 +751,7 @@ export function TerminalView({
         online = true
         onStatus('online')
         appendSystem(
-          `已连接到 ${connection.host}:${connection.port} · ${result.banner || 'SSH'} · ${result.latency_ms}ms`,
+          `已连接到 ${connection.host}:${remotePort} · ${result.banner || 'SSH'} · ${result.latency_ms}ms`,
         )
         appendSystem(`主机密钥指纹 ${result.fingerprint}`)
 
@@ -576,7 +764,7 @@ export function TerminalView({
           return
         }
         try {
-          await backend.openShell(sessionId, 120, 32)
+          await backend.openShell(sessionId, size.cols, size.rows)
           if (cancelled) {
             backend.closeShell(sessionId).catch(() => undefined)
             return
@@ -593,6 +781,7 @@ export function TerminalView({
         }
         onStatus('closed')
         appendSystem(message, 'ERROR')
+        setConnectFailure({ message, at: Date.now() })
       }
     }
 
@@ -617,6 +806,7 @@ export function TerminalView({
           setShellMode(false)
           onStatus('closed')
           appendSystem('连接已断开。双击标签页可以重新连接。', 'ERROR')
+          setConnectFailure({ message: '连接已断开：健康检查连续两次没有收到响应。', at: Date.now() })
         }
       } catch {
         /* A transient poll failure is not itself proof the session died. */
@@ -641,6 +831,38 @@ export function TerminalView({
     // the view with a new key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, connection.type])
+
+  /* The shell and the log view must agree on the window size (issue #33).
+     `shellMode` turns true once the PTY/shell exists; resizing then is safe. */
+  useEffect(() => {
+    if (!shellMode) return
+    let timer: number | null = null
+    const sync = () => {
+      const next = measureTerminalSize(scrollRef.current)
+      if (next.cols === ptySize.current.cols && next.rows === ptySize.current.rows) return
+      ptySize.current = next
+      const resize = local
+        ? backend.resizeLocalShell
+        : isTelnet
+          ? backend.resizeTelnet
+          : backend.resizeShell
+      void resize(sessionId, next.cols, next.rows).catch(() => undefined)
+    }
+    const schedule = () => {
+      if (timer !== null) window.clearTimeout(timer)
+      timer = window.setTimeout(sync, 120)
+    }
+    sync()
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null
+    if (scrollRef.current) observer?.observe(scrollRef.current)
+    window.addEventListener('resize', schedule)
+    return () => {
+      if (timer !== null) window.clearTimeout(timer)
+      observer?.disconnect()
+      window.removeEventListener('resize', schedule)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shellMode, isTelnet, local, sessionId])
 
   useEffect(() => {
     if (stickToBottom.current && !paused) {
@@ -863,10 +1085,44 @@ export function TerminalView({
     onToast('这一单元已复制')
   }
 
+  function openResult(key: string) {
+    setOpenAnalysis((prev) => new Set(prev).add(key))
+  }
+
+  function closeResult(key: string) {
+    setOpenAnalysis((prev) => {
+      const next = new Set(prev)
+      next.delete(key)
+      return next
+    })
+  }
+
+  /** Latest saved result for one unit in one mode. */
+  function latestAi(base: string, mode: AiAnalysisMode): [string, LiveAiResult] | null {
+    let best: [string, LiveAiResult] | null = null
+    for (const [key, value] of Object.entries(aiResults)) {
+      if (value.unitKey !== base || value.mode !== mode) continue
+      if (!best || value.at >= best[1].at) best = [key, value]
+    }
+    return best
+  }
+
+  function unitBase(unit: LogUnit): string {
+    /* Unit ids are stable while output streams; a content hash would change
+       with every new line and detach the saved result. The single session
+       unit has the fixed id "session", so it is keyed by its content instead —
+       otherwise tonight's analysis would reappear in tomorrow's session. */
+    if (unit.id !== 'session') return unit.id
+    return aiAnalysisKey('analyze', 'session', unitPlainText(unit), hostLabel)
+  }
+
   async function analyze(
     id: string,
     prompt: string,
     successLabel: string,
+    mode: AiAnalysisMode,
+    unitKey: string,
+    request?: string,
   ) {
     if (!ai.enabled) {
       onToast('请先在设置 → AI 分析里开启 DSH 无头模式')
@@ -878,45 +1134,151 @@ export function TerminalView({
     if (!aiSupported()) {
       setAiResults((prev) => ({
         ...prev,
-        [id]: { status: 'error', text: STALE_SERVICE_MESSAGE, at: Date.now() },
+        [id]: {
+          status: 'error',
+          text: STALE_SERVICE_MESSAGE,
+          at: Date.now(),
+          mode,
+          unitKey,
+          ...(request ? { prompt: request } : {}),
+        },
       }))
-      setOpenAnalysis(id)
+      openResult(id)
       onToast('本地服务版本较旧，请更新后再试')
       return
     }
-    setAiResults((prev) => ({ ...prev, [id]: { status: 'running', text: '', at: Date.now() } }))
-    setOpenAnalysis(id)
+    setAiResults((prev) => ({
+      ...prev,
+      [id]: {
+        status: 'running',
+        text: '',
+        at: Date.now(),
+        mode,
+        unitKey,
+        ...(request ? { prompt: request } : {}),
+      },
+    }))
+    openResult(id)
     try {
       const result = await backend.aiAnalyze(prompt, ai.command, ai.timeoutSeconds)
       setAiResults((prev) => ({
         ...prev,
-        [id]: { status: 'done', text: result.text, at: Date.now() },
+        [id]: {
+          status: 'done',
+          text: result.text,
+          at: Date.now(),
+          mode,
+          unitKey,
+          ...(request ? { prompt: request } : {}),
+        },
       }))
       onToast(`${successLabel}已完成 · ${(result.duration_ms / 1000).toFixed(1)}s`)
     } catch (error) {
       const message = errorText(error)
       setAiResults((prev) => ({
         ...prev,
-        [id]: { status: 'error', text: message, at: Date.now() },
+        [id]: {
+          status: 'error',
+          text: message,
+          at: Date.now(),
+          mode,
+          unitKey,
+          ...(request ? { prompt: request } : {}),
+        },
       }))
       onToast(message)
     }
   }
 
-  function analyzeUnit(unit: LogUnit) {
+  function analyzeUnit(unit: LogUnit, force = false) {
+    setAiMenuUnit(null)
     setCollapsedUnits((prev) => {
       const next = new Set(prev)
       next.delete(unit.id)
       return next
     })
-    void analyze(unit.id, buildAiPrompt(unit, local ? '本机' : connection.host), 'AI 分析')
+    const base = unitBase(unit)
+    if (!force) {
+      const saved = latestAi(base, 'analyze')
+      if (saved) {
+        openResult(saved[0])
+        return
+      }
+    }
+    void analyze(base, buildAiPrompt(unit, hostLabel), 'AI 分析', 'analyze', base)
+  }
+
+  function openBeautify(unit: LogUnit) {
+    setAiMenuUnit(null)
+    const base = unitBase(unit)
+    const saved = latestAi(base, 'beautify')
+    if (saved) {
+      openResult(saved[0])
+      return
+    }
+    setBeautifyDialog({ unit, request: AI_BEAUTIFY_REQUEST_DEFAULT })
+  }
+
+  function startBeautify(unit: LogUnit, request: string) {
+    const base = unitBase(unit)
+    const content = unitPlainText(unit)
+    const key = aiAnalysisKey('beautify', unit.command, content, hostLabel, request)
+    setBeautifyDialog(null)
+    setCollapsedUnits((prev) => {
+      const next = new Set(prev)
+      next.delete(unit.id)
+      return next
+    })
+    void analyze(
+      key,
+      buildAiBeautifyPrompt(unit.command, content, hostLabel, request),
+      '美化排版',
+      'beautify',
+      base,
+      request,
+    )
   }
 
   function analyzeStaged(entry: StagedEntry) {
     void analyze(
-      entry.id,
+      `stage-${entry.id}`,
       buildAiPromptFromText(entry.command, entry.content, entry.host),
       '暂存区分析',
+      'analyze',
+      `stage-${entry.id}`,
+    )
+  }
+
+  function analyzeFailure() {
+    if (!connectFailure) return
+    const base = aiAnalysisKey(
+      'analyze',
+      `连接失败 ${connection.type} ${connection.host}:${remotePort}`,
+      connectFailure.message,
+      hostLabel,
+    )
+    const saved = latestAi(base, 'analyze')
+    if (saved) {
+      openResult(saved[0])
+      return
+    }
+    const log = lines
+      .slice(-60)
+      .map((line) => line.raw)
+      .join('\n')
+    void analyze(
+      base,
+      buildAiFailurePrompt({
+        host: connection.host,
+        port: remotePort,
+        type: connection.type,
+        username: connection.username,
+        error: connectFailure.message,
+        log,
+      }),
+      '失败原因分析',
+      'analyze',
+      base,
     )
   }
 
@@ -1034,6 +1396,15 @@ export function TerminalView({
       h.host.includes(historyQuery),
   )
   const dates = Array.from(new Set(visibleHistory.map((h) => h.date)))
+  const failureBase = connectFailure
+    ? aiAnalysisKey(
+        'analyze',
+        `连接失败 ${connection.type} ${connection.host}:${remotePort}`,
+        connectFailure.message,
+        hostLabel,
+      )
+    : ''
+  const failureEntry = failureBase ? latestAi(failureBase, 'analyze') : null
 
   if (status === 'connecting') {
     return (
@@ -1043,7 +1414,7 @@ export function TerminalView({
           <div>
             {local
               ? '正在启动本地 Shell…'
-              : `正在建立安全连接 · ${connection.username}@${connection.host}:${connection.port}`}
+              : `正在建立安全连接 · ${connection.username}@${connection.host}:${remotePort}`}
           </div>
           <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
             {local ? '准备本机命令执行环境' : '协商加密算法与主机密钥…'}
@@ -1183,7 +1554,7 @@ export function TerminalView({
           </div>
           <div className="term-host">
             {connection.username ? `${connection.username}@` : ''}
-            {connection.host}:{connection.port} · {connection.type}
+            {connection.host}:{remotePort} · {connection.type}
           </div>
         </div>
         <div className="term-head-spacer" />
@@ -1492,8 +1863,19 @@ export function TerminalView({
 
           {visibleUnits.map((unit) => {
             const collapsed = collapsedUnits.has(unit.id)
-            const result = aiResults[unit.id]
-            const showAnalysis = Boolean(result && (openAnalysis === unit.id || result.status === 'running'))
+            const base = unitBase(unit)
+            const analysisEntry = latestAi(base, 'analyze')
+            const beautifyEntry = latestAi(base, 'beautify')
+            const runningEntry =
+              analysisEntry?.[1].status === 'running'
+                ? analysisEntry
+                : beautifyEntry?.[1].status === 'running'
+                  ? beautifyEntry
+                  : null
+            const activeEntry =
+              [analysisEntry, beautifyEntry]
+                .filter((entry): entry is [string, LiveAiResult] => Boolean(entry))
+                .find(([key]) => openAnalysis.has(key)) ?? runningEntry
             const meta = groupLogLines(unit.lines)
             return (
               <section
@@ -1551,29 +1933,48 @@ export function TerminalView({
                     >
                       <Copy size={12} />
                     </button>
-                    <button
-                      type="button"
-                      className={`unit-ai-btn ${result?.status ?? ''}`}
-                      title={ai.enabled ? '用 DSH 无头模式分析这一单元' : '请先在设置里开启 AI 分析'}
-                      onClick={() => {
-                        if (result?.status === 'done' || result?.status === 'error') {
-                          setOpenAnalysis(openAnalysis === unit.id ? null : unit.id)
-                        } else {
-                          analyzeUnit(unit)
+                    <div className="ai-split">
+                      <button
+                        type="button"
+                        className={`unit-ai-btn ${runningEntry?.[1].status ?? ''} ${
+                          analysisEntry || beautifyEntry ? 'has-result' : ''
+                        }`}
+                        title={
+                          ai.enabled
+                            ? '用 DSH 无头模式分析，或把这段输出美化排版'
+                            : '请先在设置里开启 AI 分析'
                         }
-                      }}
-                    >
-                      {result?.status === 'running' ? <span className="ai-spinner" /> : <Bot size={12} />}
-                      {result?.status === 'running'
-                        ? '分析中'
-                        : result?.status === 'done'
-                          ? openAnalysis === unit.id
-                            ? '收起分析'
-                            : '查看分析'
-                          : result?.status === 'error'
-                            ? '查看错误'
+                        aria-haspopup="menu"
+                        aria-expanded={aiMenuUnit?.id === unit.id}
+                        onClick={(event) => {
+                          if (aiMenuUnit?.id === unit.id) {
+                            setAiMenuUnit(null)
+                            return
+                          }
+                          const rect = event.currentTarget.getBoundingClientRect()
+                          const width = 186
+                          const height = analysisEntry ? 156 : 96
+                          const left = Math.min(
+                            Math.max(8, rect.right - width),
+                            window.innerWidth - width - 8,
+                          )
+                          const top =
+                            rect.bottom + 4 + height > window.innerHeight
+                              ? Math.max(8, rect.top - height - 4)
+                              : rect.bottom + 4
+                          setAiMenuPos({ left: Math.max(8, left), top })
+                          setAiMenuUnit(unit)
+                        }}
+                      >
+                        {runningEntry ? <span className="ai-spinner" /> : <Bot size={12} />}
+                        {runningEntry?.[1].mode === 'beautify'
+                          ? '美化中'
+                          : runningEntry
+                            ? '分析中'
                             : 'AI 分析'}
-                    </button>
+                        <ChevronDown size={10} />
+                      </button>
+                    </div>
                   </div>
                 </header>
                 {!collapsed ? (
@@ -1653,50 +2054,26 @@ export function TerminalView({
                     {unit.lines.length === 0 ? (
                       <div className="unit-empty">没有匹配这一过滤条件的输出</div>
                     ) : null}
-                    {showAnalysis && result ? (
-                      <div className={`unit-analysis ${result.status}`}>
-                        <div className="unit-analysis-head">
-                          <span>
-                            <Bot size={13} /> DSH 分析
-                            {result.status === 'running' ? ' · 正在读取终端输出…' : ''}
-                          </span>
-                          <div>
-                            {result.status === 'done' ? (
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                aria-label="复制分析结果"
-                                title="复制分析结果"
-                                onClick={() => {
-                                  navigator.clipboard?.writeText(result.text).catch(() => undefined)
-                                  onToast('分析结果已复制')
-                                }}
-                              >
-                                <Copy size={12} />
-                              </button>
-                            ) : null}
-                            {result.status !== 'running' ? (
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                aria-label="关闭分析结果"
-                                onClick={() => setOpenAnalysis(null)}
-                              >
-                                <X size={12} />
-                              </button>
-                            ) : null}
-                          </div>
-                        </div>
-                        {result.status === 'running' ? (
-                          <div className="unit-analysis-loading" aria-live="polite">
-                            <span />
-                            <span />
-                            <span />
-                          </div>
-                        ) : (
-                          <pre className={`unit-analysis-text ${result.status}`}>{result.text}</pre>
-                        )}
-                      </div>
+                    {activeEntry ? (
+                      <AnalysisPanel
+                        result={activeEntry[1]}
+                        title={activeEntry[1].mode === 'beautify' ? 'DSH 美化' : 'DSH 分析'}
+                        onClose={() => closeResult(activeEntry[0])}
+                        onRetry={() => {
+                          if (activeEntry[1].mode === 'beautify') {
+                            setBeautifyDialog({
+                              unit,
+                              request: activeEntry[1].prompt || AI_BEAUTIFY_REQUEST_DEFAULT,
+                            })
+                          } else {
+                            analyzeUnit(unit, true)
+                          }
+                        }}
+                        onCopy={() => {
+                          navigator.clipboard?.writeText(activeEntry[1].text).catch(() => undefined)
+                          onToast(activeEntry[1].mode === 'beautify' ? '美化结果已复制' : '分析结果已复制')
+                        }}
+                      />
                     ) : null}
                   </div>
                 ) : null}
@@ -1731,6 +2108,42 @@ export function TerminalView({
               <div>没有匹配的日志行</div>
               <div style={{ fontSize: 11.5 }}>试试更短的关键词，或打开更多日志级别</div>
             </div>
+          ) : null}
+          {connectFailure ? (
+            <section className="connect-failure" data-testid="connect-failure">
+              <div className="connect-failure-head">
+                <AlertTriangle size={14} /> 连接失败
+              </div>
+              <p>{connectFailure.message}</p>
+              <div className="connect-failure-actions">
+                <button
+                  type="button"
+                  className="btn btn-ghost tiny"
+                  onClick={analyzeFailure}
+                  disabled={!ai.enabled}
+                  title={ai.enabled ? '用 DSH 无头模式分析失败日志' : '请先在设置里开启 AI 分析'}
+                >
+                  <Bot size={13} /> AI 分析失败原因
+                </button>
+                {onReconnect ? (
+                  <button type="button" className="btn btn-primary tiny" onClick={onReconnect}>
+                    重新连接
+                  </button>
+                ) : null}
+              </div>
+              {failureEntry && openAnalysis.has(failureEntry[0]) ? (
+                <AnalysisPanel
+                  result={failureEntry[1]}
+                  title="失败原因分析"
+                  onClose={() => closeResult(failureEntry[0])}
+                  onRetry={analyzeFailure}
+                  onCopy={() => {
+                    navigator.clipboard?.writeText(failureEntry[1].text).catch(() => undefined)
+                    onToast('分析结果已复制')
+                  }}
+                />
+              ) : null}
+            </section>
           ) : null}
           <div ref={bottomRef} />
         </div>
@@ -1798,8 +2211,9 @@ export function TerminalView({
                 </div>
               ) : (
                 visibleStaged.map((entry) => {
-                  const result = aiResults[entry.id]
-                  const showAnalysis = Boolean(result && (openAnalysis === entry.id || result.status === 'running'))
+                  const stageKey = `stage-${entry.id}`
+                  const result = aiResults[stageKey]
+                  const showAnalysis = Boolean(result && (openAnalysis.has(stageKey) || result.status === 'running'))
                   return (
                     <article className="staging-item" key={entry.id}>
                       <div className="staging-item-top">
@@ -1837,7 +2251,8 @@ export function TerminalView({
                           className={`unit-ai-btn ${result?.status ?? ''}`}
                           onClick={() => {
                             if (result?.status === 'done' || result?.status === 'error') {
-                              setOpenAnalysis(openAnalysis === entry.id ? null : entry.id)
+                              if (openAnalysis.has(stageKey)) closeResult(stageKey)
+                              else openResult(stageKey)
                             } else {
                               analyzeStaged(entry)
                             }
@@ -1847,7 +2262,7 @@ export function TerminalView({
                           {result?.status === 'running'
                             ? '分析中'
                             : result?.status === 'done'
-                              ? openAnalysis === entry.id
+                              ? openAnalysis.has(stageKey)
                                 ? '收起'
                                 : '查看分析'
                               : result?.status === 'error'
@@ -1865,30 +2280,16 @@ export function TerminalView({
                         </button>
                       </div>
                       {showAnalysis && result ? (
-                        <div className={`unit-analysis ${result.status}`}>
-                          <div className="unit-analysis-head">
-                            <span>
-                              <Bot size={13} /> DSH 分析
-                            </span>
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              aria-label="关闭分析结果"
-                              onClick={() => setOpenAnalysis(null)}
-                            >
-                              <X size={12} />
-                            </button>
-                          </div>
-                          {result.status === 'running' ? (
-                            <div className="unit-analysis-loading" aria-live="polite">
-                              <span />
-                              <span />
-                              <span />
-                            </div>
-                          ) : (
-                            <pre className={`unit-analysis-text ${result.status}`}>{result.text}</pre>
-                          )}
-                        </div>
+                        <AnalysisPanel
+                          result={result}
+                          title="DSH 分析"
+                          onClose={() => closeResult(stageKey)}
+                          onRetry={() => analyzeStaged(entry)}
+                          onCopy={() => {
+                            navigator.clipboard?.writeText(result.text).catch(() => undefined)
+                            onToast('分析结果已复制')
+                          }}
+                        />
                       ) : null}
                     </article>
                   )
@@ -2118,6 +2519,122 @@ export function TerminalView({
           </div>
         ) : null}
       </div>
+        {aiMenuUnit && aiMenuPos
+        ? createPortal(
+            <div
+              className="ai-menu"
+              role="menu"
+              ref={setAiMenuRef}
+              style={{ position: 'fixed', left: aiMenuPos.left, top: aiMenuPos.top }}
+            >
+              <div className="ai-menu-head">
+                <Bot size={12} /> DSH 无头模式
+              </div>
+              <button type="button" role="menuitem" onClick={() => analyzeUnit(aiMenuUnit)}>
+                <Bot size={13} />
+                {latestAi(unitBase(aiMenuUnit), 'analyze') ? '查看分析结果' : '分析这段输出'}
+              </button>
+              {latestAi(unitBase(aiMenuUnit), 'analyze') ? (
+                <button type="button" role="menuitem" onClick={() => analyzeUnit(aiMenuUnit, true)}>
+                  <RotateCw size={13} /> 重新分析
+                </button>
+              ) : null}
+              <button type="button" role="menuitem" onClick={() => openBeautify(aiMenuUnit)}>
+                <Wand2 size={13} />
+                {latestAi(unitBase(aiMenuUnit), 'beautify') ? '查看美化结果' : '美化排版…'}
+              </button>
+              {latestAi(unitBase(aiMenuUnit), 'beautify') ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const saved = latestAi(unitBase(aiMenuUnit), 'beautify')
+                    setBeautifyDialog({
+                      unit: aiMenuUnit,
+                      request: saved?.[1].prompt || AI_BEAUTIFY_REQUEST_DEFAULT,
+                    })
+                    setAiMenuUnit(null)
+                  }}
+                >
+                  <Wand2 size={13} /> 重新美化…
+                </button>
+              ) : null}
+            </div>,
+            document.body,
+          )
+        : null}
+
+      {beautifyDialog ? (
+          <div
+            className="overlay"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) setBeautifyDialog(null)
+            }}
+          >
+            <div className="beautify-dialog" role="dialog" aria-modal="true" aria-label="美化终端输出">
+              <div className="beautify-head">
+                <span>
+                  <Wand2 size={15} /> 美化这段终端输出
+                </span>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  aria-label="关闭美化窗口"
+                  onClick={() => setBeautifyDialog(null)}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+              <p className="beautify-note">
+                AI 会把输出整理成带标题、表格、代码块和状态色的 Markdown，尽量保留原文信息。
+              </p>
+              <label className="beautify-field">
+                <span>美化要求</span>
+                <textarea
+                  autoFocus
+                  rows={5}
+                  value={beautifyDialog.request}
+                  onChange={(event) =>
+                    setBeautifyDialog({ ...beautifyDialog, request: event.target.value })
+                  }
+                  placeholder="例如：用表格汇总关键指标，把错误单独列出，命令放进代码块"
+                />
+              </label>
+              <div className="beautify-chips" aria-label="美化要求示例">
+                {[
+                  '用表格汇总关键数据，保留每一条日志',
+                  '突出重点错误与警告，给出修复建议',
+                  '按时间线整理，命令放进代码块',
+                ].map((preset) => (
+                  <button
+                    type="button"
+                    key={preset}
+                    className="conn-chip"
+                    onClick={() => setBeautifyDialog({ ...beautifyDialog, request: preset })}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <div className="beautify-actions">
+                <button type="button" className="btn btn-ghost" onClick={() => setBeautifyDialog(null)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!ai.enabled}
+                  onClick={() => startBeautify(beautifyDialog.unit, beautifyDialog.request)}
+                >
+                  <Wand2 size={14} /> 开始美化
+                </button>
+              </div>
+              {!ai.enabled ? (
+                <small className="beautify-disabled">请先在「设置 → AI 分析」里开启 DSH 无头模式。</small>
+              ) : null}
+            </div>
+          </div>
+      ) : null}
     </div>
   )
 }

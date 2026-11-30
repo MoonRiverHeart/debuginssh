@@ -30,6 +30,13 @@ import {
   COMMAND_SEND_SELECTED_LIMIT,
   DIAGNOSTIC_LOG_DEFAULTS_VERSION,
   IDLE_LOCK_MINUTES_ALLOWED,
+  LOG_CATEGORIES,
+  LOG_CATEGORY_LABELS,
+  defaultLogCategories,
+  logCategoryMask,
+  migrateLogCategories,
+  normalizeLogCategories,
+  type LogCategorySettings,
   KEEPALIVE_INTERVAL_DEFAULT,
   KEEPALIVE_MAX_MISSES_DEFAULT,
   MONITORING_DEFAULT_INTERVAL_SECONDS,
@@ -75,6 +82,7 @@ import {
   clampBackgroundBlur,
   clampBackgroundOpacity,
   clampLineHeight,
+  normalizeStoredPort,
 } from '../features'
 import type { AiAnalysisSettings, BackgroundSettings } from '../types'
 import { readBackgroundImage } from '../background'
@@ -278,6 +286,12 @@ export function Settings({
   const [basicLogging, setBasicLogging] = useState<boolean>(() =>
     loadState('basicLoggingEnabled', BASIC_LOGGING_ENABLED_DEFAULT),
   )
+  const [logCategories, setLogCategories] = useState<LogCategorySettings>(() =>
+    migrateLogCategories(
+      loadState('logCategories', defaultLogCategories()),
+      loadState('diagnosticLogDefaultsVersion', 0),
+    ),
+  )
   const diagnosticVersion = normalizeDiagnosticLogDefaultsVersion(
     loadState('diagnosticLogDefaultsVersion', DIAGNOSTIC_LOG_DEFAULTS_VERSION),
   )
@@ -309,6 +323,14 @@ export function Settings({
   }, [basicLogging])
 
   useEffect(() => {
+    saveState('logCategories', normalizeLogCategories(logCategories))
+  }, [logCategories])
+
+  useEffect(() => {
+    saveState('diagnosticLogDefaultsVersion', DIAGNOSTIC_LOG_DEFAULTS_VERSION)
+  }, [])
+
+  useEffect(() => {
     saveState('reconnectEnabled', reconnectOn)
   }, [reconnectOn])
 
@@ -325,7 +347,7 @@ export function Settings({
   }, [reconnect.maxDelayMs])
 
   useEffect(() => {
-    saveState('defaultPort', normalizePort(Number(defaultPort), 22))
+    saveState('defaultPort', normalizeStoredPort(defaultPort))
   }, [defaultPort])
 
   useEffect(() => {
@@ -1073,9 +1095,9 @@ export function Settings({
               value={defaultPort}
               mono
               placeholder="22"
-              hint="新建连接时预填 · 仅接受 1–65535"
+              hint="新建连接时预填 · 0 表示按协议自动（SSH 22 / Telnet 23 / FTP 21）"
               onSave={(next) => {
-                setDefaultPort(String(normalizePort(Number(next), 22)))
+                setDefaultPort(String(normalizeStoredPort(next)))
               }}
             />
 
@@ -1408,9 +1430,62 @@ export function Settings({
                 </button>
               </div>
             </div>
+            <div className="setting-inline column">
+              <div className="setting-inline-label">
+                <span>分类诊断日志</span>
+                <small>
+                  diagnosticLogCategories（UiPreferences +0x740）· 14 个原生分类 · 默认全部关闭 · 掩码{' '}
+                  <span className="mono">0x{logCategoryMask(logCategories).toString(16).padStart(4, '0')}</span>
+                </small>
+              </div>
+              <div className="choice-grid two inline-choices">
+                <button
+                  type="button"
+                  className="choice-tile compact"
+                  onClick={() =>
+                    setLogCategories(
+                      Object.fromEntries(LOG_CATEGORIES.map((category) => [category, true])) as LogCategorySettings,
+                    )
+                  }
+                >
+                  全部开启
+                </button>
+                <button
+                  type="button"
+                  className="choice-tile compact"
+                  onClick={() => setLogCategories(defaultLogCategories())}
+                >
+                  全部关闭
+                </button>
+              </div>
+              <div className="metric-grid log-category-grid">
+                {LOG_CATEGORIES.map((category) => {
+                  const on = logCategories[category]
+                  return (
+                    <button
+                      type="button"
+                      key={category}
+                      data-testid={`log-category-${category}`}
+                      className={`metric-chip ${on ? 'on' : ''}`}
+                      aria-pressed={on}
+                      onClick={() =>
+                        setLogCategories((current) => ({ ...current, [category]: !current[category] }))
+                      }
+                    >
+                      <span className={`metric-dot ${on ? 'on' : ''}`} />
+                      {LOG_CATEGORY_LABELS[category]}
+                      <small className="mono">{category}</small>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
             <div className="setting-note">
               诊断日志默认版本存在 UiPreferences +0x76a，原版默认为 2；归一化函数
-              0x19e3d90 会把 0 和 1 迁移成 2，更高版本原样保留。
+              0x19e3d90 会把 0 和 1 迁移成 2，更高版本原样保留。旧版的 14 个分类默认是
+              <span className="mono"> 0x3feb</span>（除 connection、monitoring 外全开），
+              <span className="mono"> migrate_categories </span>
+              （0x1fb96f0）会在升级到版本 2 时把它一次性重置为全关。
             </div>
           </section>
 

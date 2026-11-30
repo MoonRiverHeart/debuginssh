@@ -3,6 +3,10 @@ import test from 'node:test'
 
 const {
   commandEntityOrder,
+  defaultLogCategories,
+  logCategoryMask,
+  migrateLogCategories,
+  normalizeLogCategories,
   commandTemplateParameterCount,
   renderCommandTemplate,
   removeCommandFolder,
@@ -54,4 +58,37 @@ test('deleting a folder reparents commands and sub-folders to its parent', () =>
 test('native order values are whole Unix epoch milliseconds', () => {
   assert.equal(commandEntityOrder(1_700_000_000_012.9), 1_700_000_000_012)
   assert.equal(commandEntityOrder(-5), 0)
+})
+
+test('14 native log categories default to off and keep their native order', () => {
+  const categories = defaultLogCategories()
+  assert.equal(Object.keys(categories).length, 14)
+  assert.equal(logCategoryMask(categories), 0)
+  assert.deepEqual(Object.keys(categories).slice(0, 4), ['app', 'workspace', 'connection', 'terminal'])
+})
+
+test('categories pack into the native 14-bit mask', () => {
+  const categories = defaultLogCategories()
+  categories.app = true
+  categories.other = true
+  assert.equal(logCategoryMask(categories), (1 << 0) | (1 << 13))
+})
+
+test('normalizeLogCategories accepts known booleans and drops everything else', () => {
+  const result = normalizeLogCategories({ app: true, terminal: false, nope: true, connection: 'yes' })
+  assert.equal(result.app, true)
+  assert.equal(result.terminal, false)
+  assert.equal(result.connection, false)
+  assert.equal(Object.keys(result).length, 14)
+})
+
+test('the legacy 0x3feb map migrates to all off only below version 2', () => {
+  const legacy = defaultLogCategories()
+  for (const category of Object.keys(legacy) as Array<keyof typeof legacy>) legacy[category] = true
+  legacy.connection = false
+  legacy.monitoring = false
+  assert.equal(logCategoryMask(legacy), 0x3feb)
+  assert.equal(logCategoryMask(migrateLogCategories(legacy, 1)), 0)
+  assert.equal(migrateLogCategories(legacy, 2).connection, false)
+  assert.equal(migrateLogCategories(legacy, 2).app, true)
 })

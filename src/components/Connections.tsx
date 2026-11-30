@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import type { Connection, ConnectionStatus, ConnectionType } from '../types'
 import { EmptyState, StatusDot, TypeBadge } from './ui'
+import { connectionPortLabel } from '../features'
 
 type TypeFilter = 'all' | ConnectionType
 type StatusFilter = 'all' | ConnectionStatus
@@ -286,7 +287,7 @@ export function Connections({
                 key={c.id}
                 className={`conn-card ${c.status}`}
                 onDoubleClick={() => onConnect(c)}
-                aria-label={`${c.name}，${c.username}@${c.host}:${c.port}`}
+                aria-label={`${c.name}，${c.username}@${c.host}:${connectionPortLabel(c.type, c.port)}`}
               >
                 <div className="conn-card-top">
                   <span
@@ -309,7 +310,7 @@ export function Connections({
                 <div className="conn-address">
                   <span className="conn-user">{c.username}@</span>
                   <span className="conn-host mono">{c.host}</span>
-                  <span className="conn-port">:{c.port}</span>
+                  <span className="conn-port">:{connectionPortLabel(c.type, c.port)}</span>
                 </div>
 
                 <p className="conn-note">{c.note || '未填写备注'}</p>

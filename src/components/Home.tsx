@@ -20,6 +20,7 @@ import {
   type OverviewPreferences,
   type OverviewSection,
 } from '../mechanics'
+import { connectionPortLabel } from '../features'
 import { StatusDot, TypeBadge } from './ui'
 import type { BridgeState } from './BridgeDialog'
 
@@ -147,7 +148,7 @@ export function Home({
                   </span>
                   <ArrowRight size={14} className="recent-arrow" />
                 </span>
-                <span className="recent-host mono">{c.username}@{c.host}:{c.port}</span>
+                <span className="recent-host mono">{c.username}@{c.host}:{connectionPortLabel(c.type, c.port)}</span>
                 <span className="recent-card-foot">
                   <TypeBadge type={c.type} />
                   <span className="recent-time">{c.lastUsed ?? '从未连接'}</span>

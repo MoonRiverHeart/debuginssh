@@ -11,6 +11,8 @@ import {
   FileText,
   Folder,
   FolderPlus,
+  GitBranch,
+  GitCommit,
   Link2,
   Loader2,
   RefreshCw,
@@ -22,6 +24,8 @@ import type { AuthInput, FileItem } from '../api'
 import { backend, canConnect, errorText } from '../api'
 import { prettyPath } from '../term'
 import type { Connection, FileEntry, TransferTask } from '../types'
+import { resolveConnectionPort } from '../features'
+import { gitStatusCommand, parseGitStatus, type GitStatus } from '../git'
 import {
   isTransientTransferError,
   retainTransferHistory,
@@ -150,6 +154,10 @@ export function TransferView({
   const sessions = useRef<Record<string, string>>({})
 
   const connectedTo = rightSource === 'local' ? null : connections.find((c) => c.id === rightSource) ?? null
+  const [leftGit, setLeftGit] = useState<GitStatus | null>(null)
+  const [rightGit, setRightGit] = useState<GitStatus | null>(null)
+  const [gitRefresh, setGitRefresh] = useState(0)
+  const gitSeq = useRef({ left: 0, right: 0 })
 
   const leftFiles = useMemo(
     () => leftEntries.filter((f) => matchName(f.name, localQuery, localMode)),
@@ -185,7 +193,7 @@ export function TransferView({
       await backend.connect({
         id: sessionId,
         host: connection.host,
-        port: connection.port,
+        port: resolveConnectionPort(connection.type, connection.port),
         username: connection.username,
         auth,
       })
@@ -194,6 +202,45 @@ export function TransferView({
     },
     [requestAuth],
   )
+
+  /* Issue #34: one read-only git command per pane path; a non-repository (or
+     a host without git) simply leaves the bar hidden. */
+  const loadGit = useCallback(
+    async (side: 'left' | 'right', path: string) => {
+      const set = side === 'left' ? setLeftGit : setRightGit
+      if (!canConnect() || !path || path === '~') {
+        set(null)
+        return
+      }
+      const seq = (gitSeq.current[side] += 1)
+      try {
+        let output = ''
+        if (side === 'left') {
+          output = (await backend.localExec(gitStatusCommand(path))).stdout
+        } else {
+          if (!connectedTo) return
+          const sessionId = await ensureRemote(connectedTo)
+          if (!sessionId) return
+          output = (await backend.exec(sessionId, gitStatusCommand(path))).stdout
+        }
+        if (seq !== gitSeq.current[side]) return
+        set(parseGitStatus(output))
+      } catch {
+        if (seq === gitSeq.current[side]) set(null)
+      }
+    },
+    [connectedTo, ensureRemote],
+  )
+
+  useEffect(() => {
+    void loadGit('left', leftPath)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [leftPath, gitRefresh])
+
+  useEffect(() => {
+    void loadGit('right', rightPath)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rightPath, rightSource, gitRefresh])
 
   const loadRemote = useCallback(
     async (connection: Connection, path: string) => {
@@ -473,6 +520,8 @@ export function TransferView({
           onToast={onToast}
           onRefresh={() => void loadLocal(leftPath)}
           onNewFolder={() => void makeFolder('left')}
+          git={leftGit}
+          onGitRefresh={() => setGitRefresh((value) => value + 1)}
         />
         <FilePane
           side="right"
@@ -495,6 +544,8 @@ export function TransferView({
           onToast={onToast}
           onRefresh={() => { if (connectedTo) void loadRemote(connectedTo, rightPath) }}
           onNewFolder={() => void makeFolder('right')}
+          git={rightGit}
+          onGitRefresh={() => setGitRefresh((value) => value + 1)}
           emptyHint={
             remoteConns.length === 0
               ? '还没有 SSH 连接，请先在「连接管理」中创建'
@@ -583,6 +634,8 @@ function FilePane({
   onToast,
   onRefresh,
   onNewFolder,
+  git,
+  onGitRefresh,
   emptyHint,
 }: {
   side: 'left' | 'right'
@@ -606,6 +659,8 @@ function FilePane({
   onToast: (text: string) => void
   onRefresh: () => void
   onNewFolder: () => void
+  git?: GitStatus | null
+  onGitRefresh?: () => void
   emptyHint?: string
 }) {
   const [draft, setDraft] = useState(() => prettyPath(path))
@@ -698,6 +753,47 @@ function FilePane({
         </div>
         <FilterMode mode={mode} onChange={onMode} />
       </div>
+
+      {git ? (
+        <div className="git-bar" title={`Git 仓库：${git.root}`}>
+          <GitBranch size={12} />
+          <b>{git.branch}</b>
+          {git.upstream ? (
+            <span className="git-upstream">
+              {git.upstream === git.branch ? '' : git.upstream}
+              {git.ahead ? ` ↑${git.ahead}` : ''}
+              {git.behind ? ` ↓${git.behind}` : ''}
+            </span>
+          ) : null}
+          {git.clean ? (
+            <span className="git-clean">✓ 干净</span>
+          ) : (
+            <span className="git-counts">
+              {git.conflicted ? <em className="conflict">冲突 {git.conflicted}</em> : null}
+              {git.staged ? <em className="staged">已暂存 {git.staged}</em> : null}
+              {git.modified ? <em className="modified">未暂存 {git.modified}</em> : null}
+              {git.untracked ? <em className="untracked">未跟踪 {git.untracked}</em> : null}
+            </span>
+          )}
+          {git.commit ? (
+            <span className="git-commit" title={`${git.commit.hash} · ${git.commit.author} · ${git.commit.subject}`}>
+              <GitCommit size={11} />
+              {git.commit.hash} · {git.commit.relative}
+            </span>
+          ) : null}
+          {onGitRefresh ? (
+            <button
+              type="button"
+              className="mini-btn git-refresh"
+              aria-label="刷新 Git 状态"
+              title="刷新 Git 状态"
+              onClick={onGitRefresh}
+            >
+              <RefreshCw size={11} />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="file-table-wrap">
         <table className="file-table">

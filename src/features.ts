@@ -336,3 +336,174 @@ export function buildAiPromptFromText(command: string, content: string, host: st
 export function buildAiPrompt(unit: LogUnit, host: string): string {
   return buildAiPromptFromText(unit.command, unitPlainText(unit), host)
 }
+
+
+/* ── Connection ports (issue #27) ───────────────────────────────────────── */
+/**
+ * A stored port of 0 means "use the protocol default". The native profile
+ * rejects 0 at connect time, so the rebuild resolves it here instead of
+ * silently rewriting what the person typed to 22 (which made the field
+ * impossible to clear).
+ */
+export const DEFAULT_CONNECTION_PORTS: Record<ConnectionType, number> = {
+  'SSH/SFTP': 22,
+  Telnet: 23,
+  FTP: 21,
+}
+
+export function normalizeStoredPort(value: unknown): number {
+  const port = Math.round(Number(value))
+  if (!Number.isFinite(port)) return 0
+  return Math.min(65535, Math.max(0, port))
+}
+
+export function resolveConnectionPort(type: ConnectionType, port: unknown): number {
+  const stored = normalizeStoredPort(port)
+  return stored >= 1 ? stored : DEFAULT_CONNECTION_PORTS[type] ?? 22
+}
+
+/** Shown on cards and in the editor: 0 is labelled as the protocol default. */
+export function connectionPortLabel(type: ConnectionType, port: unknown): string {
+  const stored = normalizeStoredPort(port)
+  return stored >= 1 ? String(stored) : `默认 ${DEFAULT_CONNECTION_PORTS[type] ?? 22}`
+}
+
+/* ── Saved AI results and Markdown beautify (issues #30–#32, #35) ───────── */
+
+export const AI_BEAUTIFY_REQUEST_DEFAULT =
+  '用表格汇总关键数据，标出错误和警告，保留原文的每一条信息，命令用代码块。'
+
+export const AI_BEAUTIFY_PROMPT = [
+  '你是资深终端排版编辑。请把下面的终端输出整理成一份美观、易读的 Markdown 报告。',
+  '硬性要求：',
+  '1. 尽量保留原文的全部信息与顺序，不要编造、不要删掉日志行；长输出放进带语言标记的代码块。',
+  '2. 使用 Markdown 标题分段，至少要有一个表格来汇总关键数据、错误或指标。',
+  '3. 用 ❌、⚠️、✅ 标出错误、警告和成功；关键数字、路径、命令用行内代码 `...`。',
+  '4. 只输出 Markdown，不要输出 HTML，也不要解释你在做什么。',
+  '',
+  '用户额外要求：',
+]
+
+/** The AI beautify prompt: the person's request is appended verbatim. */
+export function buildAiBeautifyPrompt(
+  command: string,
+  content: string,
+  host: string,
+  request: string,
+): string {
+  const body = content.slice(0, AI_PROMPT_MAX_CHARS)
+  return [
+    ...AI_BEAUTIFY_PROMPT,
+    request.trim() || AI_BEAUTIFY_REQUEST_DEFAULT,
+    '',
+    `主机：${host || '本地'}`,
+    command ? `命令：${command}` : '会话开始片段',
+    '',
+    '--- 终端输出 ---',
+    body,
+    '--- 终端输出结束 ---',
+  ].join('\n')
+}
+
+/** A connection failure: the parameters plus the last lines of the log. */
+export function buildAiFailurePrompt(input: {
+  host: string
+  port: number
+  type: string
+  username: string
+  error: string
+  log: string
+}): string {
+  return [
+    '你是一名资深网络与 SSH 运维工程师。下面这次连接失败了，请用中文分析原因。',
+    '请按以下结构输出 Markdown：',
+    '1. **一句话结论**（最可能的失败原因）。',
+    '2. 一个表格：`可能原因` / `判断依据` / `置信度`。',
+    '3. 按先后顺序给出可执行的排查步骤与命令（用代码块）。',
+    '4. 如果信息不足，明确说明还需要看哪一项输出。',
+    '只根据给定内容推理，不要编造日志。',
+    '',
+    `连接类型：${input.type}`,
+    `目标：${input.username || '(未填写用户名)'}@${input.host}:${input.port}`,
+    '--- 失败信息 ---',
+    input.error.slice(0, 4000),
+    '--- 最近的终端日志 ---',
+    input.log.slice(0, 20_000) || '(还没有输出)',
+    '--- 结束 ---',
+  ].join('\n')
+}
+
+export type AiAnalysisMode = 'analyze' | 'beautify'
+
+export interface SavedAiAnalysis {
+  status: 'done' | 'error'
+  text: string
+  at: number
+  mode: AiAnalysisMode
+  /** Stable identity of the command unit, so its saved result can be found again. */
+  unitKey: string
+  prompt?: string
+}
+
+export const AI_RECORD_LIMIT = 80
+
+/** FNV-1a over the unit identity: keeps a saved result across reloads. */
+export function aiAnalysisKey(
+  mode: AiAnalysisMode,
+  command: string,
+  content: string,
+  host: string,
+  prompt = '',
+): string {
+  const input = `${mode}\u0000${host}\u0000${command}\u0000${prompt}\u0000${content.slice(0, 2000)}`
+  let hash = 0x811c9dc5
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return `${mode}-${hash.toString(16).padStart(8, '0')}-${input.length}`
+}
+
+export function normalizeAiRecords(input: unknown): Record<string, SavedAiAnalysis> {
+  if (!input || typeof input !== 'object') return {}
+  const out: Record<string, SavedAiAnalysis> = {}
+  const entries = Object.entries(input as Record<string, unknown>)
+    .filter(([, value]) => value && typeof value === 'object')
+    .map(([key, value]) => [key, value as Partial<SavedAiAnalysis>] as const)
+    .sort((a, b) => Number(b[1].at) - Number(a[1].at))
+  for (const [key, value] of entries) {
+    if (out[key]) continue
+    if (!key || typeof value.text !== 'string' || !value.text) continue
+    if (value.status !== 'done' && value.status !== 'error') continue
+    out[key] = {
+      status: value.status,
+      text: value.text.slice(0, 200_000),
+      at: Number.isFinite(Number(value.at)) ? Number(value.at) : 0,
+      mode: value.mode === 'beautify' ? 'beautify' : 'analyze',
+      unitKey: typeof value.unitKey === 'string' ? value.unitKey.slice(0, 120) : '',
+      ...(typeof value.prompt === 'string' && value.prompt ? { prompt: value.prompt.slice(0, 2000) } : {}),
+    }
+    if (Object.keys(out).length >= AI_RECORD_LIMIT) break
+  }
+  return out
+}
+
+/** Cap the live map before it is written to browser storage. */
+export function retainAiRecords(
+  records: Record<string, SavedAiAnalysis>,
+): Record<string, SavedAiAnalysis> {
+  const keys = Object.keys(records)
+  if (keys.length <= AI_RECORD_LIMIT) return records
+  const keep = keys
+    .sort((a, b) => (records[b]?.at ?? 0) - (records[a]?.at ?? 0))
+    .slice(0, AI_RECORD_LIMIT)
+  const out: Record<string, SavedAiAnalysis> = {}
+  for (const key of keep) out[key] = records[key]
+  return out
+}
+
+
+/** An SSH daemon's greeting seen in a Telnet session (issue #28). */
+export function looksLikeSshService(text: string): boolean {
+  return /^\s*SSH-\d/i.test(text) || /Invalid SSH identification string/i.test(text)
+}

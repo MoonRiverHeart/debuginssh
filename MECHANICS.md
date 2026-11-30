@@ -80,6 +80,16 @@ grammar, the record fields and defaults (`command-template` / `command-folder`,
 children up one level. Details and instruction quotes are in §20; the rebuild
 now uses a real folder record plus a parameter dialog.
 
+### Newest pass (diagnostic log categories)
+
+This pass opened the native diagnostic-logging model behind the rebuilt
+Settings → 诊断与更新 block: the `LogCategory` enum and its name matcher, the
+14-entry default table, the preference packer, the normalizer and the legacy
+migration. It recovered all 14 category ids, the fact that they default to
+**off**, the 14-bit mask layout, and the old `0x3feb` defaults that version 2
+resets once. Details and instruction quotes are in §23; the rebuild now shows
+the 14 toggles, persists them and exports them in the personal profile.
+
 ### This pass (audit, then rebuild)
 
 The functions that decide the values used by the rebuilt screens were opened
@@ -1730,3 +1740,363 @@ were all in the rebuilt layer, not in the original binary:
 * Screenshots: `checks/v103-home.png`, `v103-telnet-auth.png`,
   `v103-wallpaper.png`, `v103-unit-search.png`, `v103-stale-ai.png`,
   `v103-align-1440.png`, `v103-mobile-terminal.png`, `v103-mobile-home.png`.
+
+
+---
+
+## 23. Diagnostic log categories (UiPreferences +0x740)
+
+This pass decompiled the logging-category model that sits behind the rebuilt
+Settings → 诊断与更新 section. The setting key is
+**`diagnosticLogCategories`**, confirmed in the `UiPreferences` serializer blob
+at `0x402e60` (next to `basicLoggingEnabled` and
+`diagnosticLogDefaultsVersion`). It is a JSON object of `string -> bool`.
+
+### 23.1 Functions read
+
+| Address | Symbol | What it establishes |
+|---|---|---|
+| `0x2780f80` | `LogCategory::from_component` | the exact category name spellings and their enum indices |
+| `0x2781370` | `LogCategory::from_name` | trim, ASCII-lowercase, then `from_component`; unknown → `other` |
+| `0x19da500` | `app_get_ui_preferences` | the 14-entry default table and all-false defaults |
+| `0x2100bf0` | default-categories `BTreeMap::from_iter` | the table at `0x35064d8` is a slice of 14 `&str` |
+| `0x1fb89b0` | `preferences::set_preferences` | packs the 14 bools into bits 0–13 and global logging into bit 14 |
+| `0x1fb9ec0` | `preferences::normalize_categories` | starts from the 14 defaults, overlays the stored map |
+| `0x1fb96f0` | `preferences::migrate_categories` | the legacy `0x3feb` defaults are reset once |
+| `0x19e3d90` | `normalize_ui_preferences` | version 0/1 of `diagnosticLogDefaultsVersion` becomes 2 |
+| `0x2798360` | `logging::dispatch_event` | consumes the packed mask when deciding whether to emit |
+
+Each was read with `native_function_pseudocode`; the table bytes, the mask
+constant and the version constant were then re-checked with
+`native_bytes_show` / `native_function_disassemble` (instruction addresses
+quoted below). As in earlier passes Ghidra could not open this binary, so the
+pseudo-C is the built-in clean-room lifter's and every rule below is anchored to
+an instruction or data address.
+
+### 23.2 The 14 category ids
+
+`app_get_ui_preferences` builds the default map from two addresses,
+`rsi = 0x35064d8` and `rdx = 0x35065b8` (`0x19da6d4`/`0x19da6db`). The
+difference is `0xe0 = 224` bytes; each `&str` is 16 bytes, so the table has
+**14 entries**. The file bytes at `0x35064d8` hold the lengths; the pointers are
+supplied by `R_X86_64_RELATIVE` relocations. Reading both gives, in native
+order:
+
+| # | id | length | table pointer |
+|---|---|---|---|
+| 0 | `app` | 3 | `0x141d969` |
+| 1 | `workspace` | 9 | `0x141d96c` |
+| 2 | `connection` | 10 | `0x141d975` |
+| 3 | `terminal` | 8 | `0x3f9898` |
+| 4 | `monitoring` | 10 | `0x141d97f` |
+| 5 | `performance` | 11 | `0x141d989` |
+| 6 | `files` | 5 | `0x141d994` |
+| 7 | `transfer` | 8 | `0x3f9ce8` |
+| 8 | `storage` | 7 | `0x141d999` |
+| 9 | `security` | 8 | `0x3f9640` |
+| 10 | `updates` | 7 | `0x141d9a0` |
+| 11 | `integration` | 11 | `0x141d9a7` |
+| 12 | `logging` | 7 | `0x141d9b2` |
+| 13 | `other` | 5 | `0x141d9b9` |
+
+`LogCategory::from_name` (`0x2781370`) trims whitespace
+(`core::str::trim_matches`), ASCII-lowercases the remainder, then calls
+`from_component`; unknown names return `13` (`other`). `from_component`
+(`0x2780f80`) matches by length and then exact bytes, e.g.:
+
+```
+length 3 : app -> 0, ssh -> 2, ftp -> 2, mcp -> 11
+length 5 : fonts/panic -> 0, russh -> 2, local -> 3, files -> 6
+length 7 : metrics -> 4, storage/profile -> 8, updates -> 10, logging -> 12
+length 8 : renderer -> 1, terminal -> 3, transfer -> 7, security -> 9
+length 9 : workspace -> 1, ssh-probe -> 2
+length 10: performance -> 5, local-files -> 6, integration -> 11
+length 11: russh_sftp/connection -> 2, monitoring -> 4
+```
+
+This is why `ssh`, `ftp`, `russh_sftp` and `connection` all share the
+`connection` bucket and `renderer` / `workspace` share `workspace`: the UI
+shows 14 buckets, not one bucket per module.
+
+### 23.3 Defaults: all 14 are off
+
+The default-categories closure writes the tuple `(String, bool)` with the bool
+byte at `+0x18` set to **0**:
+
+```
+0x2715540  mov [rax+r15*2], r12
+0x2715544  mov [rax+r15*2+8], r13
+0x2715549  mov [rax+r15*2+0x10], r12
+0x271554e  mov byte ptr [rax+r15*2+0x18], 0
+```
+
+So `diagnosticLogCategories` defaults to all 14 ids present with `false`. The
+separate `basicLoggingEnabled` boolean (UiPreferences `+0x75e`, default true) is
+the global switch; the per-category flags are opt-in category logging.
+
+`normalize_categories` (`0x1fb9ec0`) first materialises the 14 defaults and then
+overlays the stored map, so an upgrade that lacks the key gets the 14-id
+all-false map rather than an empty object. The native `BTreeMap` would also
+retain unknown keys; the rebuild keeps only the 14 known ids because they have
+no UI.
+
+### 23.4 Bitmask packing
+
+`set_preferences` (`0x1fb89b0`) looks up each category by name and packs the
+bools into one 32-bit `ENABLED_CATEGORIES` value. The final block
+(`0x1fb9510` onward) is:
+
+```
+eax = stack_44           ; basicLoggingEnabled argument
+eax <<= 14               ; global switch at bit 14
+eax += stack_40          ; app            bit 0
+eax += stack_58 * 2      ; workspace      bit 1
+eax += stack_50 * 4      ; connection     bit 2
+eax += stack_48 * 8      ; terminal       bit 3
+ecx  = stack_3c << 4     ; monitoring     bit 4
+edx  = stack_38 << 5     ; performance    bit 5
+eax  = stack_34 << 6     ; files          bit 6
+ecx  = stack_30 << 7     ; transfer       bit 7
+eax  = stack_2c << 8     ; storage        bit 8
+eax  = stack_28 << 9     ; security       bit 9
+eax  = stack_24 << 10    ; updates        bit 10
+eax  = stack_20 << 11    ; integration    bit 11
+eax  = stack_1c << 12    ; logging        bit 12
+eax  = [r15+rbx+0x114] << 13 ; other      bit 13
+```
+
+So the mask layout is **bits 0–13 = the 14 categories in table order, bit 14 =
+`basicLoggingEnabled`**. `dispatch_event` (`0x2798360`) reads the same global
+`ENABLED_CATEGORIES`; its first test is `ecx = r14d >> 14; ecx &= 1`, i.e. the
+global switch, and the category bits are then tested with `bt r14d, eax`.
+
+### 23.5 Legacy defaults and the one-time reset
+
+The pre-version-2 defaults were **not** all off. `migrate_categories`
+(`0x1fb96f0`) writes a 32-bit legacy mask and compares every category against
+it:
+
+```
+0x1fb96f7  rax = 0x160100003feb
+0x1fb96ff  mov [rsp+0x3c], rax       ; low dword = 0x00003feb
+...
+0x1fb9820  al  = stored_bool ^ legacy_bit
+           if ((al & 1) == 0) continue
+           else return default_categories()
+```
+
+The low 14 bits of `0x3feb` are:
+
+| bit | category | old default |
+|---|---|---|
+| 0 | app | on |
+| 1 | workspace | on |
+| 2 | connection | **off** |
+| 3 | terminal | on |
+| 4 | monitoring | **off** |
+| 5 | performance | on |
+| 6 | files | on |
+| 7 | transfer | on |
+| 8 | storage | on |
+| 9 | security | on |
+| 10 | updates | on |
+| 11 | integration | on |
+| 12 | logging | on |
+| 13 | other | on |
+
+The migration only runs for an old `diagnosticLogDefaultsVersion`:
+`normalize_ui_preferences` (`0x19e3d90`) rewrites 0/1 to **2** and leaves newer
+values alone. The rule applied by the rebuild is therefore:
+
+```
+if storedVersion < 2
+   and the stored object has exactly 14 keys
+   and its 14-bit mask == 0x3feb:
+       replace it with the all-false defaults
+otherwise keep the stored booleans
+```
+
+Note the reset is all-or-nothing: a legacy map that differs from `0x3feb` in
+any bit is kept as stored (the native loop returns only when every category
+matches the old default).
+
+### 23.6 Applied in the rebuild
+
+* `src/mechanics.ts` now exports `LOG_CATEGORIES` (the 14 native ids in table
+  order), `LOG_CATEGORY_LABELS` (Chinese display names only; the ids are the
+  native strings), `defaultLogCategories()`, `normalizeLogCategories()`,
+  `logCategoryMask()`, `LEGACY_LOG_CATEGORY_DEFAULTS_MASK = 0x3feb` and
+  `migrateLogCategories(input, storedVersion)`.
+* `src/components/Settings.tsx` → 诊断与更新 now renders the 14 categories as
+  chips with 全部开启 / 全部关闭, a live mask readout (`0x0000` by default),
+  and a note quoting `0x3feb` and `0x1fb96f0`. The toggle state is saved under
+  `debuginssh.v3.logCategories`; `diagnosticLogDefaultsVersion` is written as 2
+  once the section mounts.
+* `src/config.ts` includes both keys in the personal profile schema
+  (`PERSONAL_CONFIG_KEYS`), defaults them to the all-false map / version 2, and
+  normalizes an imported category object through `normalizeLogCategories`.
+* `test/mechanics.test.ts` covers the 14-id order, the mask packing, unknown
+  key rejection and the 0x3feb reset (only below version 2).
+
+**Limit, stated plainly:** the browser build has no native diagnostic log file
+writer, so these flags do not filter a log file yet. What *is* native is the
+model itself — the 14 ids, all-off defaults, mask packing, normalizer and the
+version-2 legacy reset — and those are the values the settings screen reads and
+persists. The original consumes the same mask in `dispatch_event`
+(`0x2798360`); a browser writer would use `logCategoryMask()` the same way.
+
+### 23.7 Verification
+
+* `npm test` — **32/32 pass** (28 previous + 4 category tests).
+* `npm run build` — `tsc -b && vite build` passes; the build emitted
+  `dist/assets/index-Coysypu8.js` and `dist/assets/index-DTRxbdoY.css`.
+* Browser/CDP check against the built page: Settings → 诊断与更新 shows all 14
+  chips off and **`0x0000`**; toggling `app` and `other` reads **`0x2001`**;
+  全部开启 reads **`0x3fff`**; 全部关闭 returns to **`0x0000`**; the choice is
+  written to `debuginssh.v3.logCategories`. A seeded legacy map with mask
+  `0x3feb` and `diagnosticLogDefaultsVersion: 1` reloaded as all-off, and the
+  stored version was rewritten to **2**.
+* Screenshot: `checks/v104-log-categories.png` (772×496) shows the 14 chips in a
+  four-column grid (all 14 visible, no clipped row), the live mask readout and
+  全部开启 / 全部关闭, with `应用` and `其他` highlighted at `0x2001`.
+* Accessibility evidence for the `0x2001` state: `ev_7dd590f2…` (the
+  `诊断与更新` section exposes `diagnosticLogCategories（UiPreferences +0x740）…
+  掩码 0x2001`).
+
+## 24. v1.1.0 — the nine new reports (#27–#35)
+
+This pass fixes the reports opened after v1.0.3. Most of them are product
+behaviour rather than native constants; where the original defines a rule, it
+is named, and where the rebuild deliberately differs it is stated.
+
+### 24.1 Port 0 means "protocol default" (#27)
+
+The native `port_from_profile` (`0x1a0fd30`) accepts only **1..=65535** and
+otherwise uses a caller-supplied fallback. The report asked for the field to
+accept 0, so the editor now stores 0 explicitly instead of rewriting it to 22,
+and 0 is resolved at connect time:
+
+| type | 0 resolves to |
+|---|---|
+| SSH/SFTP | 22 |
+| Telnet | 23 |
+| FTP | 21 |
+
+`normalizeStoredPort()` keeps 0..65535 (rounding, blank/invalid → 0);
+`resolveConnectionPort()` maps 0 to the table above; `connectionPortLabel()`
+shows `默认 22/23/21` on cards and in the dialog preview. Settings → 默认端口
+also accepts 0 and is now actually the prefill for a new connection (the old
+build saved it but always started at 22). The port input is a text draft, so it
+can be cleared, typed as 0, and shows the exact value that will be saved.
+
+### 24.2 Telnet test vs. an SSH port (#28)
+
+A TCP connect is not proof of a Telnet server. The dialog's Telnet test now
+opens the socket, waits up to 700 ms for the greeting, and reports:
+
+* `SSH-x.y` / `Invalid SSH identification string.` → “该端口运行的是 SSH
+  服务…，不是 Telnet”
+* anything else → “Telnet 服务可达 · Nms · <first line>”
+
+The same detector (`looksLikeSshService`) runs in a live Telnet tab: when the
+first lines are an SSH banner, the log adds a warning that the server will hang
+up and the connection type or port should be changed. This is exactly the
+sequence in the report (`SSH-2.0-OpenSSH_10.5` followed by `Invalid SSH
+identification string.` and a disconnect).
+
+### 24.3 The terminal uses the same wallpaper transparency (#29)
+
+`.app.has-background .terminal-view` used to add
+`color-mix(terminal-bg 86%, transparent)`, while every other page left
+`.tab-content` fully transparent. The override now sets the terminal view to
+`transparent`, so the same picture is equally visible; the units keep their own
+34 % panel tint for text.
+
+### 24.4 Markdown answers, saved results and the AI menu (#30–#32)
+
+* **#30** `src/markdown.tsx` renders model output as Markdown without injecting
+  HTML: headings, paragraphs, ordered/unordered lists, tables with alignment,
+  fenced code with a language badge, blockquotes, rules, links (http/https
+  only), bold/italic/strike/inline code, and the ❌/⚠️/✅ markers as coloured
+  spans. The renderer had a real recursion bug during the first browser run: a
+  shared global inline regex was reset by the recursive emphasis call, so the
+  outer loop re-matched forever. It now creates a matcher per call; that is why
+  the final build must be used for the browser check.
+* **#31** results are kept per unit in a `Set` instead of one shared
+  `openAnalysis` slot, so opening a second analysis no longer closes the first.
+  Finished results are persisted under `debuginssh.v3.aiAnalysisRecords`
+  (`normalizeAiRecords`, newest 80), and the menu shows 查看分析结果 / 重新分析
+  when a saved result exists. Unit ids are stable while output streams; the
+  single `session` unit is keyed by a content hash so an old session's analysis
+  cannot reappear in a new one.
+* **#32** the AI button is now a menu rendered through a portal (the unit card
+  clips overflow, so an inline popover was invisible): 分析 / 重新分析 /
+  美化排版… / 重新美化…. 美化 asks for a request (prefilled with
+  “用表格汇总关键数据…” plus three presets), sends
+  `buildAiBeautifyPrompt()` (keep every line, at least one table, ❌/⚠️/✅,
+  inline code, no HTML) and renders the answer through the same Markdown view.
+
+### 24.5 A real PTY in the Node companion (#33)
+
+`ls` printed one name per line because `bridge/server.mjs` spawned the shell
+with pipes; `isatty()` was false, so `ls` chose its one-per-line mode. The Node
+companion now starts a real PTY through Python's standard `pty` module
+(`LOCAL_PTY_SCRIPT`): the parent copies stdin↔master, forwards resize requests
+from fd 3, and sends SIGWINCH; it falls back to the old pipe shell only when no
+`python3`/`python` exists (Windows uses the native helper's ConPTY). The health
+payload reports `pty: true/false`.
+
+The client also stops opening every shell at a fixed 120×32:
+`measureTerminalSize()` measures the log area and the terminal font with a
+canvas, subtracts the metadata columns, and calls
+`local_shell_resize` / `ssh_shell_resize` / `telnet_resize` on mount and on
+`ResizeObserver` changes. Verified through the API: at 150 columns `ls` returns
+one space-separated line; resizing to 60 columns changes the wrap width.
+
+### 24.6 Git repository facts in the file manager (#34)
+
+Each pane runs one read-only command through the existing exec endpoint:
+
+```
+git -C <path> rev-parse --show-toplevel
+git -C <path> status --porcelain=v2 --branch
+git -C <path> log -1 --format="%h%x1f%an%x1f%ar%x1f%s"
+```
+
+with markers between sections. `parseGitStatus()` reads `branch.head`,
+`branch.upstream`, `branch.ab`, counts staged (`X`), modified (`Y`), untracked
+(`?`) and conflicted (`u`) entries, and the last commit. The pane shows a
+compact bar (branch, upstream, ↑ahead/↓behind, counts, short hash + relative
+time) only when the directory is inside a repository; a non-repository or a
+host without git leaves it hidden. The command builder quotes Unix and Windows
+paths and never writes to the repository.
+
+### 24.7 AI analysis for a failed connection (#35)
+
+A failed connect / a lost session now sets `connectFailure`; the terminal shows
+a “连接失败” card with the error, 重新连接 and **AI 分析失败原因**. The prompt
+(`buildAiFailurePrompt`) includes type, `user@host:port`, the error and the last
+60 log lines, and asks for a Markdown conclusion, a cause table and ordered
+checks. The result uses the same saved-result map and Markdown panel.
+
+### 24.8 Verification for this pass
+
+* `npm test` — **39/39 pass** (36 previous + 3 git tests; features tests grew to
+  cover port resolution, SSH-banner detection, Markdown prompts and saved AI
+  records).
+* `npm run build` — passes with `dist/assets/index-BYyUT_aN.js` / `index-BqRyC_Bi.css`.
+* Browser/CDP runs against the built page with a mock AI responder:
+  * local terminal `ls` at a 1440 px window prints all names on one line;
+  * the AI menu is visible (portal at `left 1235 / top 278.5`, 205×151) and
+    shows 查看分析结果 / 重新分析 / 查看美化结果 / 重新美化…;
+  * analysis renders 3 headings, a 4-row table, a code block and coloured
+    ✅/⚠️/❌ markers; a beautify run returns its own Markdown report;
+  * with a background picture at opacity 1, `.terminal-view` computes
+    `rgba(0, 0, 0, 0)` exactly like `.tab-content`;
+  * the file pane shows the git bar `main | 未暂存 16 | 未跟踪 3 | 9373dc3`;
+  * a refused connection shows the failure card, and its AI button renders the
+    Markdown analysis.
+* Screenshots: `checks/v110/ai-menu2.png`, `ai-analysis.png`,
+  `ai-beautify-dialog2.png`, `connect-failure-ai.png`,
+  `terminal-background.png`, `transfer-git.png`,
+  `telnet-ssh-detect.png`.

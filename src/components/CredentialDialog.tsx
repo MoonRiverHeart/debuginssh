@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Check, KeyRound, LockKeyhole, Server, ShieldCheck, X } from 'lucide-react'
 import type { AuthInput } from '../api'
 import type { Connection } from '../types'
+import { connectionPortLabel } from '../features'
 
 type Mode = 'key' | 'password' | 'agent'
 
@@ -57,7 +58,7 @@ export function CredentialDialog({
           <div>
             <div className="settings-sheet-title">连接到 {connection.name}</div>
             <div className="settings-sheet-sub mono">
-              {connection.username}@{connection.host}:{connection.port} · {connection.type}
+              {connection.username}@{connection.host}:{connectionPortLabel(connection.type, connection.port)} · {connection.type}
             </div>
           </div>
           <button type="button" className="dialog-close" onClick={onCancel} aria-label="取消连接">

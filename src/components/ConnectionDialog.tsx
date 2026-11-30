@@ -17,12 +17,18 @@ import {
   MONITORING_METRIC_ORDER,
   monitoringEnabledForProfile,
   normalizeJumpHost,
-  normalizePort,
   parseJumpHosts,
   RECONNECT_MODE_DEFAULT,
 } from '../mechanics'
-import { connectionAuthMode } from '../features'
+import {
+  connectionAuthMode,
+  connectionPortLabel,
+  looksLikeSshService,
+  normalizeStoredPort,
+  resolveConnectionPort,
+} from '../features'
 import { backend, canConnect, errorText, telnetSupported } from '../api'
+import { loadState } from '../storage'
 import { TypeBadge } from './ui'
 
 const TYPE_OPTIONS: { value: Connection['type']; label: string; desc: string; icon: typeof Server }[] = [
@@ -37,7 +43,8 @@ function makeInitial(initial: Connection | null): Connection {
       id: `c-${Date.now()}`,
       name: '',
       host: '',
-      port: 22,
+      /* Settings → 默认端口 may be 0, meaning the protocol default (#27). */
+      port: normalizeStoredPort(loadState('defaultPort', 22)),
       username: 'deploy',
       type: 'SSH/SFTP',
       group: '默认分组',
@@ -67,6 +74,7 @@ export function ConnectionDialog({
   onToast: (text: string) => void
 }) {
   const [form, setForm] = useState<Connection>(() => makeInitial(initial))
+  const [portDraft, setPortDraft] = useState(() => String(makeInitial(initial).port))
   const [advanced, setAdvanced] = useState(false)
   const [testing, setTesting] = useState(false)
   const [password, setPassword] = useState('')
@@ -74,6 +82,7 @@ export function ConnectionDialog({
 
   useEffect(() => {
     setForm(makeInitial(initial))
+    setPortDraft(String(makeInitial(initial).port))
     setAdvanced(false)
     setPassword('')
     setJumpText((initial?.jumpHosts ?? []).join(', '))
@@ -94,7 +103,9 @@ export function ConnectionDialog({
 
   function changeType(type: Connection['type']) {
     setForm((current) => {
-      const nextPort = current.port === 22 || current.port === 23 || current.port === 21
+      const isStandard =
+        current.port === 0 || current.port === 22 || current.port === 23 || current.port === 21
+      const nextPort = isStandard
         ? type === 'Telnet'
           ? 23
           : type === 'FTP'
@@ -110,6 +121,12 @@ export function ConnectionDialog({
         auth: type === 'SSH/SFTP' ? current.auth : 'password',
       }
     })
+    setPortDraft((current) => {
+      const parsed = Number(current)
+      const isStandard = current === '' || parsed === 0 || parsed === 22 || parsed === 23 || parsed === 21
+      if (!isStandard) return current
+      return String(type === 'Telnet' ? 23 : type === 'FTP' ? 21 : 22)
+    })
   }
 
   const jumpEntries = parseJumpHosts(jumpText)
@@ -124,7 +141,9 @@ export function ConnectionDialog({
     if (jumpError) return
     const name = form.name.trim() || form.host.trim() || '未命名连接'
     const host = form.host.trim() || 'example.com'
-    const port = normalizePort(Number(form.port), 22)
+    /* Issue #27: 0 is stored as "use the protocol default" instead of being
+       silently rewritten, so the field can hold the value the person typed. */
+    const port = normalizeStoredPort(portDraft)
     const jumpHosts = jumpEntries
       .map((entry) => normalizeJumpHost(entry))
       .filter((entry): entry is string => entry !== null)
@@ -159,9 +178,26 @@ export function ConnectionDialog({
       }
       setTesting(true)
       const id = `test-${Date.now()}`
+      const port = resolveConnectionPort('Telnet', portDraft)
       try {
-        const info = await backend.telnetOpen(id, form.host.trim(), Number(form.port) || 23, 120, 32)
-        onToast(`Telnet 服务可达 · ${info.latency_ms || 0}ms${info.banner ? ` · ${info.banner}` : ''}`)
+        const info = await backend.telnetOpen(id, form.host.trim(), port, 120, 32)
+        /* A TCP connect is not proof of a Telnet server (issue #28): an SSH
+           daemon accepts the socket, prints its banner and hangs up. Read the
+           greeting before reporting success. */
+        const peek = await backend.readTelnet(id, 0, 0, 700).catch(() => null)
+        const preview = peek ? [...peek.lines, peek.tail].filter(Boolean).join('\n').trim() : ''
+        if (looksLikeSshService(preview)) {
+          const banner = preview.split('\n').find((line) => looksLikeSshService(line)) || preview
+          onToast(
+            `该端口运行的是 SSH 服务（${banner.slice(0, 48)}），不是 Telnet。请改用 SSH/SFTP 连接，或填写 Telnet 端口。`,
+          )
+        } else {
+          const firstLine = preview.split('\n').find(Boolean)
+          onToast(
+            `Telnet 服务可达 · ${info.latency_ms || 0}ms` +
+              (firstLine ? ` · ${firstLine.slice(0, 40)}` : ''),
+          )
+        }
       } catch (error) {
         onToast(errorText(error))
       } finally {
@@ -179,7 +215,7 @@ export function ConnectionDialog({
       const info = await backend.test({
         id: `test-${Date.now()}`,
         host: form.host.trim(),
-        port: Number(form.port) || 22,
+        port: resolveConnectionPort(form.type, portDraft),
         username: form.username.trim(),
         auth:
           form.auth === 'password'
@@ -218,7 +254,8 @@ export function ConnectionDialog({
             <div className="conn-preview-main">
               <b>{form.name.trim() || '未命名连接'}</b>
               <span className="mono">
-                {(form.username || 'user').trim()}@{form.host.trim() || 'host'}:{form.port}
+                {(form.username || 'user').trim()}@{form.host.trim() || 'host'}:
+                {connectionPortLabel(form.type, portDraft)}
               </span>
             </div>
             <TypeBadge type={form.type} />
@@ -307,14 +344,27 @@ export function ConnectionDialog({
               <label className="conn-field port-field">
                 <span>端口</span>
                 <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={form.port}
-                  onChange={(e) => set('port', Number(e.target.value) || 22)}
+                  type="text"
+                  inputMode="numeric"
+                  value={portDraft}
+                  aria-label="端口"
+                  onChange={(e) => {
+                    const next = e.target.value
+                    if (!/^\d{0,5}$/.test(next)) return
+                    setPortDraft(next)
+                    set('port', next === '' ? 0 : Math.min(65535, Number(next)))
+                  }}
+                  onBlur={() => {
+                    const stored = normalizeStoredPort(portDraft)
+                    setPortDraft(stored === 0 ? '0' : String(stored))
+                    set('port', stored)
+                  }}
                 />
               </label>
             </div>
+            <small className="conn-foot-hint">
+              端口 0 表示按协议自动选择：SSH/SFTP 22 · Telnet 23 · FTP 21。
+            </small>
             <label className="conn-field" style={{ marginTop: 12 }}>
               <span>用户名</span>
               <input
