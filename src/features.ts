@@ -273,7 +273,7 @@ export const STALE_SERVICE_MESSAGE =
  * internal 404 into a sentence that says what to do.
  */
 export function friendlyServiceError(message: string): string {
-  return /未知的接口|unknown (?:api|endpoint|route)|not found/i.test(message)
+  return /未知的接口|unknown (?:api|endpoint|route)/i.test(message)
     ? STALE_SERVICE_MESSAGE
     : message
 }

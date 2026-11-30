@@ -209,5 +209,6 @@ test('an old helper 404 becomes an upgrade instruction (#22)', () => {
   assert.equal(friendlyServiceError('未知的接口'), STALE_SERVICE_MESSAGE)
   assert.equal(friendlyServiceError('Unknown endpoint'), STALE_SERVICE_MESSAGE)
   assert.equal(friendlyServiceError('Permission denied'), 'Permission denied')
+  assert.equal(friendlyServiceError('File not found'), 'File not found')
   assert.match(STALE_SERVICE_MESSAGE, /一键启动服务/)
 })
