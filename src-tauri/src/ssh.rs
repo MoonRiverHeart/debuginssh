@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
 const SHELL_LINES: usize = 5000;
 const SHELL_PARTIAL: usize = 262_144;
@@ -36,11 +37,27 @@ pub struct ShellHandle {
     pub buffer: Arc<(Mutex<ShellBuffer>, Condvar)>,
 }
 
+pub struct LocalShellHandle {
+    pub master: Mutex<Box<dyn MasterPty + Send>>,
+    pub writer: Mutex<Box<dyn Write + Send>>,
+    pub child: Mutex<Box<dyn Child + Send + Sync>>,
+    pub buffer: Arc<(Mutex<ShellBuffer>, Condvar)>,
+}
+
+pub struct TelnetHandle {
+    pub writer: Mutex<TcpStream>,
+    pub buffer: Arc<(Mutex<ShellBuffer>, Condvar)>,
+    pub cols: Arc<Mutex<u32>>,
+    pub rows: Arc<Mutex<u32>>,
+}
+
 #[derive(Default)]
 pub struct AppState {
     pub sessions: Mutex<HashMap<String, Session>>,
     pub inputs: Mutex<HashMap<String, ConnectInput>>,
     pub shells: Mutex<HashMap<String, ShellHandle>>,
+    pub local_shells: Mutex<HashMap<String, LocalShellHandle>>,
+    pub telnet: Mutex<HashMap<String, TelnetHandle>>,
 }
 
 #[derive(Serialize)]
@@ -533,15 +550,13 @@ pub fn open_shell(state: &AppState, id: &str, cols: u32, rows: u32) -> Result<Sh
     Ok(ShellOpen { ok: true, reused: false })
 }
 
-pub fn read_shell(
-    state: &AppState,
-    id: &str,
+fn wait_snapshot(
+    buffer: &Arc<(Mutex<ShellBuffer>, Condvar)>,
     seq: u64,
     rev: u64,
     timeout_ms: u64,
 ) -> Result<ShellRead, String> {
-    let buffer = shell_handle(state, id)?;
-    let (lock, condvar) = &*buffer;
+    let (lock, condvar) = &**buffer;
     let mut guard = lock.lock().map_err(|_| "终端状态已损坏")?;
     let timeout = Duration::from_millis(timeout_ms.min(30_000));
     let deadline = Instant::now() + timeout;
@@ -556,6 +571,211 @@ pub fn read_shell(
         guard = next;
     }
     Ok(shell_snapshot(&guard, seq))
+}
+
+pub fn read_shell(
+    state: &AppState,
+    id: &str,
+    seq: u64,
+    rev: u64,
+    timeout_ms: u64,
+) -> Result<ShellRead, String> {
+    let buffer = shell_handle(state, id)?;
+    wait_snapshot(&buffer, seq, rev, timeout_ms)
+}
+
+/* ------------------------------------------------------------------ */
+/* Local terminal (portable-pty: ConPTY on Windows, openpty on Unix)   */
+/* ------------------------------------------------------------------ */
+
+#[cfg(windows)]
+fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn default_local_shell() -> (String, Vec<String>) {
+    if let Ok(value) = std::env::var("DEBUGINSSH_SHELL") {
+        if !value.trim().is_empty() {
+            return (value, Vec::new());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let pwsh = find_in_path(&["pwsh.exe", "pwsh"]);
+        let shell = pwsh
+            .or_else(|| find_in_path(&["powershell.exe", "powershell"]))
+            .map(|path| path.to_string_lossy().into_owned())
+            .or_else(|| std::env::var("ComSpec").ok())
+            .unwrap_or_else(|| "cmd.exe".into());
+        // A real ConPTY keeps the user's PowerShell profile working; -NoLogo
+        // only removes the banner.
+        return (shell, vec!["-NoLogo".into()]);
+    }
+    #[cfg(not(windows))]
+    {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+        (shell, Vec::new())
+    }
+}
+
+pub fn open_local_shell(
+    state: &AppState,
+    id: &str,
+    cols: u32,
+    rows: u32,
+) -> Result<ShellOpen, String> {
+    {
+        let shells = state.local_shells.lock().map_err(|_| "终端列表已损坏")?;
+        if let Some(handle) = shells.get(id) {
+            let (lock, _) = &*handle.buffer;
+            if let Ok(buffer) = lock.lock() {
+                if !buffer.closed {
+                    return Ok(ShellOpen { ok: true, reused: true });
+                }
+            }
+        }
+    }
+    let width = cols.clamp(20, 400);
+    let height = rows.clamp(6, 200);
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: height as u16,
+            cols: width as u16,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| format!("无法打开本机终端：{e}"))?;
+    let (shell, args) = default_local_shell();
+    let mut command = CommandBuilder::new(shell);
+    for arg in args {
+        command.arg(arg);
+    }
+    command.cwd(home_dir());
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    let child = pair
+        .slave
+        .spawn_command(command)
+        .map_err(|e| format!("无法启动本机 Shell：{e}"))?;
+    drop(pair.slave);
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| format!("无法读取本机终端：{e}"))?;
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|e| format!("无法写入本机终端：{e}"))?;
+    let buffer = Arc::new((Mutex::new(ShellBuffer::default()), Condvar::new()));
+    let shared = Arc::clone(&buffer);
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let (lock, condvar) = &*shared;
+                    if let Ok(mut buffer) = lock.lock() {
+                        feed_shell(&mut buffer, &chunk[..read]);
+                    }
+                    condvar.notify_all();
+                }
+                Err(ref error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let (lock, condvar) = &*shared;
+        if let Ok(mut buffer) = lock.lock() {
+            buffer.closed = true;
+        }
+        condvar.notify_all();
+    });
+
+    let mut shells = state.local_shells.lock().map_err(|_| "终端列表已损坏")?;
+    shells.insert(
+        id.to_string(),
+        LocalShellHandle {
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            child: Mutex::new(child),
+            buffer,
+        },
+    );
+    Ok(ShellOpen { ok: true, reused: false })
+}
+
+pub fn read_local_shell(
+    state: &AppState,
+    id: &str,
+    seq: u64,
+    rev: u64,
+    timeout_ms: u64,
+) -> Result<ShellRead, String> {
+    let buffer = {
+        let shells = state.local_shells.lock().map_err(|_| "终端列表已损坏")?;
+        shells
+            .get(id)
+            .map(|handle| Arc::clone(&handle.buffer))
+            .ok_or_else(|| "本地终端没有启动，请重新连接".to_string())?
+    };
+    wait_snapshot(&buffer, seq, rev, timeout_ms)
+}
+
+pub fn write_local_shell(state: &AppState, id: &str, data: &str) -> Result<(), String> {
+    let shells = state.local_shells.lock().map_err(|_| "终端列表已损坏")?;
+    let handle = shells
+        .get(id)
+        .ok_or_else(|| "本地终端已经结束，请重新连接".to_string())?;
+    let mut writer = handle
+        .writer
+        .lock()
+        .map_err(|_| "本地终端已经结束，请重新连接".to_string())?;
+    writer
+        .write_all(data.as_bytes())
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("写入本机终端失败：{e}"))
+}
+
+pub fn resize_local_shell(state: &AppState, id: &str, cols: u32, rows: u32) -> Result<(), String> {
+    let shells = state.local_shells.lock().map_err(|_| "终端列表已损坏")?;
+    if let Some(handle) = shells.get(id) {
+        if let Ok(master) = handle.master.lock() {
+            let _ = master.resize(PtySize {
+                rows: rows.clamp(6, 200) as u16,
+                cols: cols.clamp(20, 400) as u16,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn close_local_shell(state: &AppState, id: &str) {
+    let handle = state
+        .local_shells
+        .lock()
+        .ok()
+        .and_then(|mut shells| shells.remove(id));
+    if let Some(handle) = handle {
+        if let Ok(mut child) = handle.child.lock() {
+            let _ = child.kill();
+        }
+        let (lock, condvar) = &*handle.buffer;
+        if let Ok(mut buffer) = lock.lock() {
+            buffer.closed = true;
+        }
+        condvar.notify_all();
+    }
 }
 
 pub fn write_shell(state: &AppState, id: &str, data: &str) -> Result<(), String> {
@@ -620,6 +840,79 @@ pub fn remember_input(state: &AppState, input: &ConnectInput) {
     }
 }
 
+/// A session that has been idle past the server's timeout can still be in the
+/// map while its TCP socket is gone. `keepalive_send` is the cheapest probe:
+/// it fails immediately on a dead socket. The UI polls this to turn the tab
+/// from green to disconnected instead of lying about the state.
+pub fn session_state(state: &AppState, id: &str) -> Result<bool, String> {
+    let sessions = state.sessions.lock().map_err(|_| "会话列表已损坏")?;
+    let session = sessions
+        .get(id)
+        .ok_or_else(|| "连接未建立或已关闭，请重新连接".to_string())?;
+    if !session.authenticated() {
+        return Ok(false);
+    }
+    let previous = session.timeout();
+    // A keepalive write can sit in the socket buffer after the peer vanished.
+    // Opening a channel and closing it forces a round trip; a short timeout
+    // keeps the status probe from hanging when the network is black-holed.
+    session.set_timeout(2_000);
+    let alive = match session.channel_session() {
+        Ok(mut channel) => {
+            let _ = channel.close();
+            true
+        }
+        Err(_) => false,
+    };
+    session.set_timeout(previous);
+    Ok(alive)
+}
+
+/// Open an SFTP channel, rebuilding the SSH session once if the cached one has
+/// gone away. This is the fix for “无法打开 SFTP 通道：[Session(-21)] Unable to
+/// startup channel” after a transfer tab sits idle: the first click reconnects
+/// and completes instead of surfacing a channel error.
+fn sftp_for(state: &AppState, id: &str) -> Result<Sftp, String> {
+    let input = state
+        .inputs
+        .lock()
+        .map_err(|_| "连接信息已损坏")?
+        .get(id)
+        .cloned();
+    {
+        let sessions = state.sessions.lock().map_err(|_| "会话列表已损坏")?;
+        if let Some(session) = sessions.get(id) {
+            if let Ok(sftp) = session.sftp() {
+                return Ok(sftp);
+            }
+        }
+    }
+    let input = input.ok_or_else(|| "连接信息已丢失，请重新连接".to_string())?;
+    let (session, _info) = connect(&input)?;
+    let sftp = session
+        .sftp()
+        .map_err(|e| describe(e, "无法打开 SFTP 通道"))?;
+    state
+        .sessions
+        .lock()
+        .map_err(|_| "会话列表已损坏")?
+        .insert(id.to_string(), session);
+    Ok(sftp)
+}
+
+fn display_local_path(path: &Path) -> String {
+    let value = path.to_string_lossy().into_owned();
+    // `fs::canonicalize` on Windows returns \\?\C:\… or \\?\UNC\server\share;
+    // those are right for the OS but wrong for a breadcrumb.
+    if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = value.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    value
+}
+
 fn remote_home(sftp: &Sftp) -> String {
     sftp.realpath(Path::new("."))
         .map(|p| p.to_string_lossy().into_owned())
@@ -669,11 +962,7 @@ fn sftp_file_item(path: PathBuf, stat: &ssh2::FileStat) -> FileItem {
 }
 
 pub fn list_remote(state: &AppState, id: &str, path: &str) -> Result<DirListing, String> {
-    let sessions = state.sessions.lock().map_err(|_| "会话列表已损坏")?;
-    let session = sessions
-        .get(id)
-        .ok_or_else(|| "连接未建立或已关闭，请重新连接".to_string())?;
-    let sftp = session.sftp().map_err(|e| describe(e, "无法打开 SFTP 通道"))?;
+    let sftp = sftp_for(state, id)?;
     let resolved = resolve_remote(&sftp, path);
     let mut dir = sftp
         .opendir(Path::new(&resolved))
@@ -727,7 +1016,7 @@ pub fn list_local(input: &str) -> Result<DirListing, String> {
             .unwrap_or(0);
         items.push(FileItem {
             name: entry.file_name().to_string_lossy().into_owned(),
-            path: path.to_string_lossy().into_owned(),
+            path: display_local_path(&path),
             kind: kind_from_mode(mode).into(),
             size: if mode & 0o170000 == 0o040000 { 0 } else { meta.len() },
             modified_ms,
@@ -742,7 +1031,7 @@ pub fn list_local(input: &str) -> Result<DirListing, String> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Ok(DirListing {
-        path: resolved.to_string_lossy().into_owned(),
+        path: display_local_path(&resolved),
         entries: items,
     })
 }
@@ -833,21 +1122,13 @@ fn download_path(sftp: &Sftp, remote: &Path, local: &Path) -> Result<u64, String
 }
 
 pub fn upload(state: &AppState, id: &str, local_path: &str, remote_path: &str) -> Result<u64, String> {
-    let sessions = state.sessions.lock().map_err(|_| "会话列表已损坏")?;
-    let session = sessions
-        .get(id)
-        .ok_or_else(|| "连接未建立或已关闭，请重新连接".to_string())?;
-    let sftp = session.sftp().map_err(|e| describe(e, "无法打开 SFTP 通道"))?;
+    let sftp = sftp_for(state, id)?;
     let remote = resolve_remote(&sftp, remote_path);
     upload_path(&sftp, &expand_local(local_path), Path::new(&remote))
 }
 
 pub fn download(state: &AppState, id: &str, remote_path: &str, local_path: &str) -> Result<u64, String> {
-    let sessions = state.sessions.lock().map_err(|_| "会话列表已损坏")?;
-    let session = sessions
-        .get(id)
-        .ok_or_else(|| "连接未建立或已关闭，请重新连接".to_string())?;
-    let sftp = session.sftp().map_err(|e| describe(e, "无法打开 SFTP 通道"))?;
+    let sftp = sftp_for(state, id)?;
     let remote = resolve_remote(&sftp, remote_path);
     download_path(&sftp, Path::new(&remote), &expand_local(local_path))
 }
@@ -857,11 +1138,7 @@ pub fn mkdir_local(path: &str) -> Result<(), String> {
 }
 
 pub fn mkdir_remote(state: &AppState, id: &str, path: &str) -> Result<(), String> {
-    let sessions = state.sessions.lock().map_err(|_| "会话列表已损坏")?;
-    let session = sessions
-        .get(id)
-        .ok_or_else(|| "连接未建立或已关闭，请重新连接".to_string())?;
-    let sftp = session.sftp().map_err(|e| describe(e, "无法打开 SFTP 通道"))?;
+    let sftp = sftp_for(state, id)?;
     let resolved = resolve_remote(&sftp, path);
     sftp.mkdir(Path::new(&resolved), 0o755)
         .map_err(|e| describe(e, &format!("无法创建 {}", resolved)))
@@ -878,11 +1155,7 @@ pub fn delete_local(path: &str) -> Result<(), String> {
 }
 
 pub fn delete_remote(state: &AppState, id: &str, path: &str) -> Result<(), String> {
-    let sessions = state.sessions.lock().map_err(|_| "会话列表已损坏")?;
-    let session = sessions
-        .get(id)
-        .ok_or_else(|| "连接未建立或已关闭，请重新连接".to_string())?;
-    let sftp = session.sftp().map_err(|e| describe(e, "无法打开 SFTP 通道"))?;
+    let sftp = sftp_for(state, id)?;
     let resolved = resolve_remote(&sftp, path);
     let stat = sftp
         .stat(Path::new(&resolved))
@@ -897,7 +1170,7 @@ pub fn delete_remote(state: &AppState, id: &str, path: &str) -> Result<(), Strin
 }
 
 pub fn local_home() -> String {
-    home_dir().to_string_lossy().into_owned()
+    display_local_path(&home_dir())
 }
 
 
@@ -919,3 +1192,305 @@ pub fn exec_local(command: &str) -> Result<ExecResult, String> {
     })
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Telnet (plain TCP + IAC negotiation)                                */
+/* ------------------------------------------------------------------ */
+
+const IAC: u8 = 255;
+const DONT: u8 = 254;
+const DO: u8 = 253;
+const WONT: u8 = 252;
+const WILL: u8 = 251;
+const SB: u8 = 250;
+const SE: u8 = 240;
+const TTYPE: u8 = 24;
+const NAWS: u8 = 31;
+
+struct TelnetParser {
+    pending: Vec<u8>,
+}
+
+fn telnet_naws(stream: &mut TcpStream, cols: u32, rows: u32) {
+    let w = cols.clamp(1, 65535) as u16;
+    let h = rows.clamp(1, 65535) as u16;
+    let _ = stream.write_all(&[
+        IAC, SB, NAWS, (w >> 8) as u8, (w & 0xff) as u8, (h >> 8) as u8, (h & 0xff) as u8, IAC, SE,
+    ]);
+}
+
+fn telnet_negotiate(stream: &mut TcpStream, cols: u32, rows: u32) {
+    let _ = stream.write_all(&[
+        IAC, WILL, TTYPE,
+        IAC, WILL, NAWS,
+        IAC, WILL, 3,
+        IAC, DO, 3,
+    ]);
+    telnet_naws(stream, cols, rows);
+}
+
+impl TelnetParser {
+    fn filter(&mut self, stream: &mut TcpStream, chunk: &[u8], cols: u32, rows: u32) -> Vec<u8> {
+        let mut data = std::mem::take(&mut self.pending);
+        data.extend_from_slice(chunk);
+        let mut out = Vec::with_capacity(data.len());
+        let mut i = 0usize;
+        while i < data.len() {
+            let byte = data[i];
+            if byte != IAC {
+                out.push(byte);
+                i += 1;
+                continue;
+            }
+            if i + 1 >= data.len() {
+                break;
+            }
+            let command = data[i + 1];
+            if command == IAC {
+                out.push(IAC);
+                i += 2;
+                continue;
+            }
+            if command == SB {
+                let mut end = None;
+                let mut j = i + 2;
+                while j + 1 < data.len() {
+                    if data[j] == IAC && data[j + 1] == SE {
+                        end = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                let Some(end) = end else { break };
+                let option = data.get(i + 2).copied().unwrap_or(0);
+                if option == TTYPE && data.get(i + 3) == Some(&1) {
+                    let mut reply = vec![IAC, SB, TTYPE, 0];
+                    reply.extend_from_slice(b"xterm-256color");
+                    reply.extend_from_slice(&[IAC, SE]);
+                    let _ = stream.write_all(&reply);
+                }
+                i = end + 2;
+                continue;
+            }
+            if command == WILL || command == WONT || command == DO || command == DONT {
+                if i + 2 >= data.len() {
+                    break;
+                }
+                let option = data[i + 2];
+                let reply: Option<[u8; 3]> = match command {
+                    DO => {
+                        if option == TTYPE {
+                            let mut reply = vec![IAC, SB, TTYPE, 0];
+                            reply.extend_from_slice(b"xterm-256color");
+                            reply.extend_from_slice(&[IAC, SE]);
+                            let _ = stream.write_all(&reply);
+                            None
+                        } else if option == NAWS {
+                            telnet_naws(stream, cols, rows);
+                            None
+                        } else if option == 3 {
+                            Some([IAC, WILL, option])
+                        } else {
+                            Some([IAC, WONT, option])
+                        }
+                    }
+                    WILL => Some([IAC, DO, option]),
+                    _ => None,
+                };
+                if let Some(reply) = reply {
+                    let _ = stream.write_all(&reply);
+                }
+                i += 3;
+                continue;
+            }
+            /* Two-byte commands (NOP, GA, AYT…) carry no text. */
+            i += 2;
+        }
+        self.pending = data.split_off(i.min(data.len()));
+        out
+    }
+}
+
+pub fn open_telnet(
+    state: &AppState,
+    id: &str,
+    host: &str,
+    port: u16,
+    cols: u32,
+    rows: u32,
+) -> Result<(), String> {
+    {
+        let channels = state.telnet.lock().map_err(|_| "Telnet 列表已损坏")?;
+        if let Some(handle) = channels.get(id) {
+            let (lock, _) = &*handle.buffer;
+            if let Ok(buffer) = lock.lock() {
+                if !buffer.closed {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let address = format!("{}:{}", host.trim(), port);
+    let addrs: Vec<_> = address
+        .to_socket_addrs()
+        .map_err(|e| describe(e, "无法解析 Telnet 主机地址"))?
+        .collect();
+    let mut last_err = String::new();
+    let mut stream = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+            Ok(value) => {
+                stream = Some(value);
+                break;
+            }
+            Err(error) => last_err = error.to_string(),
+        }
+    }
+    let mut writer = stream.ok_or_else(|| format!("Telnet 连接 {address} 失败：{last_err}"))?;
+    let _ = writer.set_nodelay(true);
+    let _ = writer.set_read_timeout(Some(Duration::from_millis(250)));
+    let mut reader = writer
+        .try_clone()
+        .map_err(|e| format!("Telnet 连接失败：{e}"))?;
+    let width = cols.clamp(20, 400);
+    let height = rows.clamp(6, 200);
+    telnet_negotiate(&mut writer, width, height);
+
+    let buffer = Arc::new((Mutex::new(ShellBuffer::default()), Condvar::new()));
+    let shared = Arc::clone(&buffer);
+    let cols_shared = Arc::new(Mutex::new(width));
+    let rows_shared = Arc::new(Mutex::new(height));
+    let cols_reader = Arc::clone(&cols_shared);
+    let rows_reader = Arc::clone(&rows_shared);
+    std::thread::spawn(move || {
+        let mut parser = TelnetParser { pending: Vec::new() };
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let cols = cols_reader.lock().map(|v| *v).unwrap_or(width);
+                    let rows = rows_reader.lock().map(|v| *v).unwrap_or(height);
+                    let text = parser.filter(&mut reader, &chunk[..read], cols, rows);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let (lock, condvar) = &*shared;
+                    if let Ok(mut buffer) = lock.lock() {
+                        feed_shell(&mut buffer, &text);
+                    }
+                    condvar.notify_all();
+                }
+                Err(ref error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(ref error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let (lock, condvar) = &*shared;
+        if let Ok(mut buffer) = lock.lock() {
+            buffer.closed = true;
+        }
+        condvar.notify_all();
+    });
+
+    let mut channels = state.telnet.lock().map_err(|_| "Telnet 列表已损坏")?;
+    channels.insert(
+        id.to_string(),
+        TelnetHandle {
+            writer: Mutex::new(writer),
+            buffer,
+            cols: cols_shared,
+            rows: rows_shared,
+        },
+    );
+    Ok(())
+}
+
+pub fn read_telnet(
+    state: &AppState,
+    id: &str,
+    seq: u64,
+    rev: u64,
+    timeout_ms: u64,
+) -> Result<ShellRead, String> {
+    let buffer = {
+        let channels = state.telnet.lock().map_err(|_| "Telnet 列表已损坏")?;
+        channels
+            .get(id)
+            .map(|handle| Arc::clone(&handle.buffer))
+            .ok_or_else(|| "Telnet 会话没有启动，请重新连接".to_string())?
+    };
+    wait_snapshot(&buffer, seq, rev, timeout_ms)
+}
+
+pub fn write_telnet(state: &AppState, id: &str, data: &str) -> Result<(), String> {
+    let channels = state.telnet.lock().map_err(|_| "Telnet 列表已损坏")?;
+    let handle = channels
+        .get(id)
+        .ok_or_else(|| "Telnet 会话已经结束，请重新连接".to_string())?;
+    let mut writer = handle
+        .writer
+        .lock()
+        .map_err(|_| "Telnet 会话已经结束，请重新连接".to_string())?;
+    // Telnet wants CRLF on the wire; the composer sends a bare CR.
+    let mut out = Vec::with_capacity(data.len() + 8);
+    let bytes = data.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\r' && bytes.get(index + 1) != Some(&b'\n') {
+            out.extend_from_slice(b"\r\n");
+        } else {
+            out.push(*byte);
+        }
+    }
+    writer
+        .write_all(&out)
+        .map_err(|e| format!("写入 Telnet 失败：{e}"))
+}
+
+pub fn resize_telnet(state: &AppState, id: &str, cols: u32, rows: u32) -> Result<(), String> {
+    let channels = state.telnet.lock().map_err(|_| "Telnet 列表已损坏")?;
+    if let Some(handle) = channels.get(id) {
+        let width = cols.clamp(20, 400);
+        let height = rows.clamp(6, 200);
+        if let Ok(mut value) = handle.cols.lock() {
+            *value = width;
+        }
+        if let Ok(mut value) = handle.rows.lock() {
+            *value = height;
+        }
+        if let Ok(mut writer) = handle.writer.lock() {
+            telnet_naws(&mut writer, width, height);
+        }
+    }
+    Ok(())
+}
+
+pub fn close_telnet(state: &AppState, id: &str) {
+    let handle = state
+        .telnet
+        .lock()
+        .ok()
+        .and_then(|mut channels| channels.remove(id));
+    if let Some(handle) = handle {
+        if let Ok(writer) = handle.writer.lock() {
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+        }
+        let (lock, condvar) = &*handle.buffer;
+        if let Ok(mut buffer) = lock.lock() {
+            buffer.closed = true;
+        }
+        condvar.notify_all();
+    }
+}
+
+pub fn telnet_state(state: &AppState, id: &str) -> Result<bool, String> {
+    let channels = state.telnet.lock().map_err(|_| "Telnet 列表已损坏")?;
+    let handle = channels
+        .get(id)
+        .ok_or_else(|| "Telnet 会话没有启动，请重新连接".to_string())?;
+    let (lock, _) = &*handle.buffer;
+    let closed = lock.lock().map(|buffer| buffer.closed).unwrap_or(true);
+    Ok(!closed)
+}

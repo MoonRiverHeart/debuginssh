@@ -10,6 +10,12 @@ struct SimpleResult {
     ok: bool,
 }
 
+#[derive(Serialize)]
+struct SessionState {
+    connected: bool,
+    shell: bool,
+}
+
 #[tauri::command(async)]
 fn ssh_connect(
     state: State<'_, ssh::AppState>,
@@ -156,6 +162,114 @@ fn delete_remote(state: State<'_, ssh::AppState>, id: String, path: String) -> R
     Ok(SimpleResult { ok: true })
 }
 
+#[tauri::command(async)]
+fn ssh_session_state(state: State<'_, ssh::AppState>, id: String) -> Result<SessionState, String> {
+    let connected = ssh::session_state(&state, &id)?;
+    let shell = state
+        .shells
+        .lock()
+        .map(|values| values.contains_key(&id))
+        .unwrap_or(false);
+    Ok(SessionState { connected, shell })
+}
+
+#[tauri::command(async)]
+fn local_shell_open(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    cols: u32,
+    rows: u32,
+) -> Result<ssh::ShellOpen, String> {
+    ssh::open_local_shell(&state, &id, cols, rows)
+}
+
+#[tauri::command(async)]
+fn local_shell_read(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    seq: u64,
+    rev: u64,
+    timeout: u64,
+) -> Result<ssh::ShellRead, String> {
+    ssh::read_local_shell(&state, &id, seq, rev, timeout)
+}
+
+#[tauri::command(async)]
+fn local_shell_write(state: State<'_, ssh::AppState>, id: String, data: String) -> Result<SimpleResult, String> {
+    ssh::write_local_shell(&state, &id, &data)?;
+    Ok(SimpleResult { ok: true })
+}
+
+#[tauri::command(async)]
+fn local_shell_resize(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    cols: u32,
+    rows: u32,
+) -> SimpleResult {
+    let _ = ssh::resize_local_shell(&state, &id, cols, rows);
+    SimpleResult { ok: true }
+}
+
+#[tauri::command(async)]
+fn local_shell_close(state: State<'_, ssh::AppState>, id: String) -> SimpleResult {
+    ssh::close_local_shell(&state, &id);
+    SimpleResult { ok: true }
+}
+
+#[tauri::command(async)]
+fn telnet_open(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    host: String,
+    port: u16,
+    cols: u32,
+    rows: u32,
+) -> Result<SimpleResult, String> {
+    ssh::open_telnet(&state, &id, &host, port, cols, rows)?;
+    Ok(SimpleResult { ok: true })
+}
+
+#[tauri::command(async)]
+fn telnet_read(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    seq: u64,
+    rev: u64,
+    timeout: u64,
+) -> Result<ssh::ShellRead, String> {
+    ssh::read_telnet(&state, &id, seq, rev, timeout)
+}
+
+#[tauri::command(async)]
+fn telnet_write(state: State<'_, ssh::AppState>, id: String, data: String) -> Result<SimpleResult, String> {
+    ssh::write_telnet(&state, &id, &data)?;
+    Ok(SimpleResult { ok: true })
+}
+
+#[tauri::command(async)]
+fn telnet_resize(
+    state: State<'_, ssh::AppState>,
+    id: String,
+    cols: u32,
+    rows: u32,
+) -> SimpleResult {
+    let _ = ssh::resize_telnet(&state, &id, cols, rows);
+    SimpleResult { ok: true }
+}
+
+#[tauri::command(async)]
+fn telnet_close(state: State<'_, ssh::AppState>, id: String) -> SimpleResult {
+    ssh::close_telnet(&state, &id);
+    SimpleResult { ok: true }
+}
+
+#[tauri::command(async)]
+fn telnet_state(state: State<'_, ssh::AppState>, id: String) -> Result<SessionState, String> {
+    let connected = ssh::telnet_state(&state, &id)?;
+    Ok(SessionState { connected, shell: true })
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(ssh::AppState::default())
@@ -168,7 +282,19 @@ fn main() {
             ssh_shell_write,
             ssh_shell_resize,
             ssh_shell_close,
+            ssh_session_state,
             ssh_disconnect,
+            local_shell_open,
+            local_shell_read,
+            local_shell_write,
+            local_shell_resize,
+            local_shell_close,
+            telnet_open,
+            telnet_read,
+            telnet_write,
+            telnet_resize,
+            telnet_close,
+            telnet_state,
             ssh_list,
             local_list,
             local_home,

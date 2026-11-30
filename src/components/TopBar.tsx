@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react'
 import type { PageId } from '../types'
+import { APP_VERSION } from '../version'
 import type { BridgeState } from './BridgeDialog'
 import { MenuCheck } from './ui'
 
@@ -142,7 +143,7 @@ export function TopBar(props: TopBarProps) {
           <Terminal size={15} strokeWidth={2.2} />
         </span>
         <span className="brand-name">DebugInSSH</span>
-        <span className="brand-version">v1.0.0</span>
+        <span className="brand-version">v{APP_VERSION}</span>
       </div>
 
       <span className="titlebar-sep nav-sep" aria-hidden />
@@ -277,7 +278,7 @@ export function TopBar(props: TopBarProps) {
         {open === 'help' ? (
           <div className="menu-dropdown">
             {item('使用说明', <HelpCircle size={14} />, () => props.onToast('用顶部导航切换页面，标签页里打开终端和文件传输'))}
-            {item('检查更新', <RefreshCw size={14} />, () => props.onToast('已是最新版本 · v1.0.0'))}
+            {item('检查更新', <RefreshCw size={14} />, () => props.onToast(`已是最新版本 · v${APP_VERSION}`))}
             <a
               className="menu-item"
               href="https://github.com/MoonRiverHeart/debuginssh"
@@ -337,7 +338,7 @@ export function TopBar(props: TopBarProps) {
                 <Terminal size={16} strokeWidth={2.2} />
               </span>
               <span className="brand-name">DebugInSSH</span>
-              <span className="brand-version">v1.0.0</span>
+              <span className="brand-version">v{APP_VERSION}</span>
             </div>
             <nav className="sheet-nav" aria-label="主导航">
               <button
@@ -392,8 +393,8 @@ export function TopBar(props: TopBarProps) {
               <a className="side-link" href="https://github.com/MoonRiverHeart/debuginssh" target="_blank" rel="noreferrer">
                 <Github size={16} /> <span>GitHub</span>
               </a>
-              <button type="button" className="side-version" onClick={() => props.onToast('已是最新版本 · v1.0.0')}>
-                <span className="dot" /> v1.0.0 · 已是最新
+              <button type="button" className="side-version" onClick={() => props.onToast(`已是最新版本 · v${APP_VERSION}`)}>
+                <span className="dot" /> v{APP_VERSION} · 已是最新
               </button>
             </div>
           </div>

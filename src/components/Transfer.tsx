@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import type { AuthInput, FileItem } from '../api'
 import { backend, canConnect, errorText } from '../api'
+import { prettyPath } from '../term'
 import type { Connection, FileEntry, TransferTask } from '../types'
 import {
   isTransientTransferError,
@@ -166,7 +167,7 @@ export function TransferView({
     }
     try {
       const listing = await backend.listLocal(path)
-      setLeftPath(listing.path)
+      setLeftPath(prettyPath(listing.path))
       setLeftEntries(listing.entries.map(toEntry))
       setError('')
     } catch (err) {
@@ -204,7 +205,7 @@ export function TransferView({
         const sessionId = await ensureRemote(connection)
         if (!sessionId) return
         const listing = await backend.listRemote(sessionId, path)
-        setRightPath(listing.path)
+        setRightPath(prettyPath(listing.path))
         setRightEntries(listing.entries.map(toEntry))
         setError('')
       } catch (err) {
@@ -607,8 +608,8 @@ function FilePane({
   onNewFolder: () => void
   emptyHint?: string
 }) {
-  const [draft, setDraft] = useState(path)
-  useEffect(() => setDraft(path), [path])
+  const [draft, setDraft] = useState(() => prettyPath(path))
+  useEffect(() => setDraft(prettyPath(path)), [path])
   const showParent = path !== '/' && path !== '~'
   const rows = showParent
     ? [{ name: '..', kind: 'dir' as const, size: '—', modified: '', permission: '', owner: '' }, ...entries]
@@ -780,7 +781,7 @@ function FilePane({
           {selected.size}/{entries.length}
         </span>
         <span>·</span>
-        <span>{path}</span>
+        <span>{prettyPath(path)}</span>
       </div>
     </section>
   )

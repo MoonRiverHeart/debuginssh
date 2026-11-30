@@ -56,6 +56,17 @@ confirmed that an absent conflict policy normalises to the “skip” variant. T
 rule and the exact instructions are in §17; the rebuild now retries failed
 transfers with that delay and shows the attempt on the task card.
 
+### Newest pass (UiPreferences byte map and keepalive zero-interval)
+
+This pass reopened the preference serializer/deserializer and the keepalive
+resolver. It recovered the complete default map for the last 19 bytes of
+`UiPreferences` (including `diagnosticLogDefaultsVersion = 2` and the
+`autoCheckUpdates` / `showMacosMenuBarIcon` booleans), and found one real
+edge case after re-reading the disassembly: a keepalive interval of **0**
+disables the policy even when the enabled flag is true, because the original
+stores the `-1` sentinel. Both are now in the build; details and instruction
+quotes are in §18.
+
 ### This pass (audit, then rebuild)
 
 The functions that decide the values used by the rebuilt screens were opened
@@ -1156,3 +1167,328 @@ broken pipe、网络中断等），其余按永久错误处理。这个分类是
 （一次 `upload`/`download` 调用对应一个任务）上保持同样的可观察行为，
 属于重建版的应用方式，不是原程序对单文件另有常数。
 
+## 18. 本次反编译：UiPreferences 尾部字节图与保活零间隔
+
+本节记录最新一次 Deep/内置反编译的结果。所有函数都先用
+`native_functions_search` 按名字定位，再用 `native_function_pseudocode`
+读取；关键常数用 `native_function_disassemble` 逐条核对。
+
+### 18.1 本次读取的函数
+
+| 地址 | 符号 | 用途 |
+|---|---|---|
+| `0x19da500` | `fileterm_lib::commands::app_get_ui_preferences` | 写出一份完整默认值（0x770 字节） |
+| `0x198a390` | `<UiPreferences as Serialize>::serialize` | 按字段顺序写出 JSON 键；键→偏移的来源 |
+| `0x198ee10` | `UiPreferences::deserialize::__FieldVisitor::visit_str` | 反序列化键表；`fileListFontSize` 的键在 `0x3f6da0` |
+| `0x19e3d90` | `normalize_ui_preferences` | 版本迁移、字重、缩放、主题/标签栏归一化 |
+| `0x19db300` | `app_set_ui_preferences` | 合并输入、归一化、写盘并广播 |
+| `0x19cb650` | `<KeepalivePolicy>::from_profile` | 保活键、默认值、5–3600 s / 1–32 次、零间隔 |
+| `0x19c4260` | `<ReconnectPolicy>::delay_for_attempt` | 退避公式、指数上限 8、溢出饱和 |
+| `0x20b4320` | `LogLevel::parse` | 五个级别、trim + 小写、精确匹配 |
+| `0x19ed940` | `app_get_terminal_command_history` | 历史文件必须是 JSON 数组 |
+| `0x19ede90` | `app_set_terminal_command_history` | `take(0x1f4)` = 500、空白过滤 |
+| `0x1a04e00` | `prune_transfer_history` | 201 条触发、保留后回落 |
+
+### 18.2 UiPreferences 尾部字节图（`0x19da500` 的写入）
+
+`app_get_ui_preferences` 在返回前把默认值直接写进结构体。最后几次写入是：
+
+```asm
+mov  dword ptr [r12+0x738], 0
+mov  rax, 0x101019000000064     ; 64 00 00 00 90 01 01 01
+mov  qword ptr [r12+0x758], rax
+mov  byte  ptr [r12+0x760], 1
+mov  dword ptr [r12+0x761], 0
+mov  dword ptr [r12+0x765], 0x1010101
+mov  word  ptr [r12+0x769], 0x201
+```
+
+按小端展开，并与序列化器 `0x198a390` 的键顺序对照，得到：
+
+| 偏移 | 宽度 | 字段 | 默认值 | 证据 |
+|---|---|---|---|---|
+| `+0x720` | 24 | `overviewSectionOrder`（Vec） | `stats/recent/allConnections/quickActions` | `default_overview_section_order 0x19ed430`；§16 |
+| `+0x738` | u32 | `fileListFontSize`（输入键 `0x3f6da0`） | `0` | `app_get 0x19da500` 写 0；`normalize 0x19e3d90` 再次写 0 |
+| `+0x740` | 24 | `diagnosticLogCategories`（BTreeMap） | `default_categories` | 序列化器 `0x198a390` |
+| `+0x758` | u32 | `uiZoomPercent` | `100` | `0x19da500`；`0x19e3d90` 夹到 80–200 |
+| `+0x75c` | u16 | `terminalFontWeight` | `0x190` = 400 | `0x19da500`；`0x19e3d90` 只收 400/500/600 |
+| `+0x75e` | u8 | `basicLoggingEnabled` | `1`（开） | `0x19da500` 的 64 位常量末字节 |
+| `+0x75f` | u8 | `autoCheckUpdates` | `1`（开） | 同上 |
+| `+0x760` | u8 | `showMacosMenuBarIcon` | `1`（开） | `mov byte [r12+0x760],1` |
+| `+0x761` | u8 | `terminalZoomLocked` | `0` | `mov dword [r12+0x761],0` |
+| `+0x762` | u8 | `uiZoomLocked` | `0` | 同上 |
+| `+0x763` | u8 | `rememberWindowSize` | `0` | 同上 |
+| `+0x764` | u8 | `compactTabBar` | `0` | 同上 |
+| `+0x765` | u8 | `filePanelRememberRatio` | `1` | `mov dword [r12+0x765],0x1010101` |
+| `+0x766` | u8 | `overviewShowStats` | `1` | 同上 |
+| `+0x767` | u8 | `overviewShowRecent` | `1` | 同上 |
+| `+0x768` | u8 | `overviewShowAllConnections` | `1` | 同上 |
+| `+0x769` | u8 | `overviewShowQuickActions` | `1` | `mov word [r12+0x769],0x201` |
+| `+0x76a` | u8 | `diagnosticLogDefaultsVersion` | `2` | 同一个 16 位写入的高字节 |
+
+`fileListFontSize` 只出现在反序列化键表 `0x198ee10`（键地址 `0x3f6da0`），
+没有被序列化器 `0x198a390` 写出；`normalize_ui_preferences` 在
+`normalize` 开头把 `+0x738` 重写为 0（即“自动”）。这是输入兼容字段，
+不是可以持久化的可调项，所以重建版不把它做成设置项。
+
+### 18.3 `diagnosticLogDefaultsVersion`：0/1 迁移到 2
+
+`normalize_ui_preferences` 的第一段就是版本迁移：
+
+```
+cmp  byte [rsi+0x76a], 1
+ja   keep
+...  mov byte [rsi+0x76a], 2
+keep:
+```
+
+即保存值 `0` 或 `1` 一律改成 `2`，`2` 及以上保持不变；默认值也是 `2`
+（§18.2）。重建版新增 `DIAGNOSTIC_LOG_DEFAULTS_VERSION = 2` 和
+`normalizeDiagnosticLogDefaultsVersion()`，并在“设置 → 诊断与更新”显示
+当前日志格式版本。原生用 `>` 而不是 `>=`，所以 `2` 不会被改写。
+
+### 18.4 保活：间隔 0 等于关闭（本次修正）
+
+`KeepalivePolicy::from_profile`（`0x19cb650`）的反汇编在夹取之前先做
+零值判断：
+
+```asm
+0x19cb6b2  48 85 c9        test rcx, rcx        ; rcx = 间隔
+0x19cb6b5  0f 94 c0        sete al
+0x19cb6b8  40 80 f5 01     xor  bpl, 1          ; bpl = !enabled
+0x19cb6bc  40 08 c5        or   bpl, al         ; 关闭 或 间隔为 0
+0x19cb6bf  75 21           jne  0x19cb6e2        ; -> mov ebp,-1（哨兵）
+0x19cb6c1  48 83 f9 06     cmp  rcx, 6
+0x19cb6c5  b8 05 00 00 00  mov  eax, 5
+0x19cb6ca  48 0f 43 c1     cmovae rax, rcx      ; max(5, value)
+0x19cb6ce  48 3d 10 0e 00 00 cmp rax, 0xe10
+0x19cb6d4  41 bf 10 0e 00 00 mov r15d, 0xe10
+0x19cb6da  4c 0f 42 f8     cmovb r15, rax       ; min(3600, ...)
+```
+
+所以：`enabled = false` **或** 间隔为 `0` 时，策略字段写入 `-1` 哨兵；
+只有间隔非零才夹到 5–3600 秒。重建版原先只夹间隔（0 会变成 5 并继续
+保活），本次改为 `active = enabled && rawInterval > 0`，两种关闭路径都
+返回 `timeoutSentinel = -1`。缺失间隔仍默认 30 秒；`keepaliveMaxMisses`
+缺失或为 0 回落到 3，否则取 `min(32, value)`（`0x19cb70f`–`0x19cb723`）。
+
+### 18.5 退避：指数上限 8，溢出饱和到最大延迟
+
+`delay_for_attempt` 的反汇编逐条确认公式：
+
+```asm
+0x19c4262  sub  esi, 1          ; attempt - 1
+0x19c4265  cmovb esi, eax       ; attempt 0 -> 0（eax 已清零）
+0x19c4268  cmp  esi, 8
+0x19c426b  mov  ecx, 8
+0x19c4270  cmovb ecx, esi       ; exponent = min(attempt-1, 8)
+0x19c4273  mov  eax, 1
+0x19c4278  shl  eax, cl         ; 2^exponent
+0x19c427a  mul  qword [rdi+8]   ; × initialDelay
+0x19c427e  jo   0x19c42e5       ; 溢出 -> r8d = -1
+...
+0x19c42b3  cmp  r8d, -1
+0x19c42b7  cmove r8d, ecx       ; 溢出时取 maxDelay
+0x19c42bb  cmove rsi, rax
+0x19c42d6  cmovne r8d, ecx      ; 否则取 min(计算值, maxDelay)
+```
+
+公式仍是 `min(maxDelay, initialDelay × 2^min(attempt−1, 8))`，但溢出不
+是无上限，而是直接落到 `maxDelay`。JS 的 `Number` 在 2^8 × 300000 内
+不会溢出，重建版无需额外分支，`reconnectDelayMs` 与之一致。
+
+### 18.6 日志级别：先 trim，再按 ASCII 小写精确匹配
+
+`LogLevel::parse`（`0x20b4320`）先调用
+`str::trim_matches(char::is_whitespace)`，再用 SIMD/逐字节比较把 ASCII
+`A`–`Z` 转小写，最后只比较五个完整字符串：`trace`、`debug`、`info`、
+`warn`、`error`（`0x20b4320` 内分别对应长度 5/5/4/4/5）。不接受前缀
+（例如 `WARNING`）或空串。重建版 `normalizeLogLevel` 已做
+`trim().toUpperCase()` 后精确匹配，与原生一致。
+
+### 18.7 命令历史文件：读必须是数组，写固定 500
+
+- `app_get_terminal_command_history`（`0x19ed940`）把文件内容解析为
+  `serde_json::Value`，只接受数组（tag `4`）；否则返回空列表，然后逐项
+  `filter_map` 成 `{ command, createdAt }`。
+- `app_set_terminal_command_history`（`0x19ede90`）把输入交给
+  `take(0x1f4)` 的收集器：`str::trim_matches` 后丢弃空白，最多保留
+  **500** 条；条目步长 `0x20`（32 字节），文件名
+  `command-history.json`（20 字节，`0x14`）。
+- 原生 setter 本身不按命令去重；“同一命令只留最新”是前端在写入前做的
+  （§1），重建版保留了这两层。
+
+### 18.8 传输日志：201 触发，保留后收缩
+
+`prune_transfer_history`（`0x1a04e00`）开头：
+
+```asm
+0x1a04e11  48 8b 57 10                 mov rdx, [rdi+0x10]   ; len
+0x1a04e15  48 81 fa c9 00 00 00        cmp rdx, 0xc9
+0x1a04e1c  0f 82 05 01 00 00           jb  0x1a04f27        ; < 201 -> skip
+```
+
+只有长度 ≥ 201 才调用 `retained_task_indexes`（`0x1a04ae0`）并
+`retain`；`retain` 之后在 `0x1a050f3`–`0x1a05109` 用
+`max(len, 200) × 2` 与容量比较，容量过大才收缩。未完成/可恢复任务始终
+保留，已完成任务按 `updatedAt/createdAt` 从新到旧补满 200 条，再释放
+详情/manifest 负载（§5）。重建版 `retainTransferHistory` /
+`TRANSFER_HISTORY_PRUNE_AT = 201` / `TRANSFER_HISTORY_LIMIT = 200`
+与之一致。
+
+### 18.9 本次对构建的改动
+
+| 文件 | 改动 |
+|---|---|
+| `src/mechanics.ts` | `resolveKeepalive` 增加“间隔 ≤ 0 即关闭”，返回 `timeoutSentinel = -1`；新增 `BASIC_LOGGING_ENABLED_DEFAULT`、`AUTO_CHECK_UPDATES_DEFAULT`、`SHOW_MACOS_MENU_BAR_ICON_DEFAULT`、`DIAGNOSTIC_LOG_DEFAULTS_VERSION = 2`、`normalizeDiagnosticLogDefaultsVersion()` |
+| `src/components/Settings.tsx` | 新增“诊断与更新”分组：自动检查更新（默认开）、基础诊断日志（默认开）、诊断日志格式版本（默认 2），两个开关写入浏览器存储；版本读取经过 `normalizeDiagnosticLogDefaultsVersion()`；保活开关初始化时读取已存间隔，间隔为 0 显示为关闭（与原生 `-1` 哨兵一致） |
+| `MECHANICS.md` | 本节；顶部新增本次 pass 的摘要 |
+
+验证：`npm run build`（`tsc -b && vite build`）通过，产物
+`dist/assets/index-DHxlWKaK.js`；`resolveKeepalive(true, 0, 3)` 现在返回
+`enabled: false, timeoutSentinel: -1`，`resolveKeepalive(true, 30, 3)`
+仍返回 `enabled: true, intervalSeconds: 30, maxMisses: 3,
+timeoutSentinel: 0`。
+
+### 18.10 仍然没有恢复的
+
+- `diagnosticLogCategories` 的默认类别名在 `default_categories` 里由
+  一个静态数组构造，函数地址已定位但类别字符串是打包的 blob，未逐项
+  解码；重建版不展示这一映射。
+- `fileListFontSize` 的具体取值范围没有独立的归一化分支（归一化直接
+  写回 0），因此只记录“默认 0 / 输入兼容字段”，不做可调项。
+- 原生 DPI 缩放与窗口尺寸（`rememberWindowSize` 等）在网页端没有等价
+  物；重建版只保留字段默认值，不模拟窗口行为。
+
+
+
+## 19. v1.0.1 issue fixes (2026-11-30)
+
+Nine reports were reproduced from the code paths that caused them, fixed, and
+re-tested end to end against a real local sshd and a scripted Telnet server.
+
+### 19.1 zsh / oh-my-pwsh prompt corruption (#1)
+
+**Cause.** A PTY paints a screen: zsh (oh-my-zsh) redraws its prompt with
+`\r`, `ESC[K`, backspaces and colour/title escapes. The terminal split chunks on
+`\n` and deleted `\r`, so every redraw was concatenated. The zsh partial-line
+marker (`%` plus spaces) became visible and typed characters appeared several
+times.
+
+**Fix.** `src/term.ts` renders a chunk by replaying the screen edits: carriage
+return moves to column 0, backspace moves left, `ESC[K/J/C/D/G/H/P/@/X` edit the
+line buffer, SGR/OSC/DCS/title/charset sequences are dropped, incomplete escapes
+are held as `pending`, and CJK width/tabs stay aligned. Both SSH PTY lines and
+the live tail go through it. The bridge no longer cuts the live tail at the last
+`\r`.
+
+**Evidence.** `test/term.test.ts` includes a real oh-my-zsh redraw fixture and a
+browser run where the log shows `➜  ~` with no `%` or repeated text.
+
+### 19.2 Windows extended-length paths (#2)
+
+**Cause.** `fs::canonicalize` returns `\\?\C:\…` (or `\\?\UNC\server\share`),
+which is correct for the OS but unreadable in a breadcrumb; the UI showed it
+verbatim.
+
+**Fix.** Rust `display_local_path` strips the prefix before returning
+`DirListing.path`, `FileItem.path` and `local_home`; the React file panes also
+normalise every displayed path through `prettyPath`. File operations still use
+the original path.
+
+### 19.3 Windows local terminal defaulted to cmd / PowerShell errored (#3)
+
+**Cause.** The local terminal ran one command at a time through `cmd /C` (Rust)
+or `exec` (Node). Typing `powershell` started a redirected PowerShell with no
+console, so PSReadLine failed with “console output doesn't support virtual
+terminal processing”. A pipe also has no prompt, no interactive input and no
+job control.
+
+**Fix.** The local terminal now keeps one shell process per tab:
+
+- Rust (`local-service` and Tauri) opens a real PTY with `portable-pty`
+  (ConPTY on Windows, `openpty` on Unix), preferring `pwsh.exe`, then
+  `powershell.exe`, then `cmd.exe`; the user profile works.
+- The Node companion starts PowerShell (no profile) or `$SHELL`, and converts
+  the composer's bare `\r` to a newline for the pipe.
+- New endpoints `local/shell/open|read|write|resize|close` are implemented in
+  both backends and exposed through `api.ts`.
+
+### 19.4 Telnet was still handled as SSH (#4)
+
+**Cause.** Selecting the Telnet type only changed the badge/port. “Connect”
+always called the SSH login, so every Telnet host failed.
+
+**Fix.** Telnet now has its own transport in the Node and Rust backends:
+
+- TCP connect, `IAC WILL TTYPE/NAWS/SGA` and `DO SGA`, `DO TTYPE`/`DO NAWS`
+  answered, NAWS sent on connect and resize.
+- Incoming `IAC` commands and subnegotiations are stripped (with a partial-command
+  buffer across chunks), so `ÿû…` never reaches the log.
+- CRLF is applied on write; the same line buffer/read protocol as SSH is reused.
+- The frontend skips the SSH credential dialog for Telnet and answers the login
+  prompt in the terminal.
+
+### 19.5 A dead session stayed green (#5)
+
+**Cause.** The tab's status was only set when the initial connect failed. A
+later TCP drop closed the SSH client but nothing told the renderer.
+
+**Fix.** The session view polls every 5 s (`session/state`, `telnet/state`) and
+marks the tab/connection offline after two consecutive misses; a reconnect bar
+appears. The Node backend reports `connected:false` when the socket is gone; the
+Rust probe opens and closes a channel with a 2 s timeout (a keepalive write alone
+can sit in the socket buffer after the peer disappeared). `keepalive` remains
+enabled in both.
+
+### 19.6 Double-click did not reconnect a closed tab (#6)
+
+**Fix.** `TabBar` calls `reconnectTab` on double-click of a `closed` terminal
+tab. It reuses the tab's stored credentials, replaces the tab id with a fresh
+session id (so the old terminal unmounts and releases its dead session before
+the new login), and remounts the view. The reconnect bar uses the same path.
+The first version of this fix passed the prop only to the terminal view, not to
+`TabBar`; the browser check caught it before release.
+
+### 19.7 Optional saved password (#7)
+
+**Fix.** `src/secrets.ts` stores an opt-in password as AES-GCM ciphertext with a
+random per-install key in local storage. The credential dialog has a
+“记住密码，下次直接连接” checkbox and a clear risk note; `requestAuth` uses a
+saved password automatically; a rejected saved password is forgotten and the
+dialog is shown again; Settings → 安全 shows the count and clears all. This
+mirrors the original's `profile-secrets.json` option without pretending the
+browser is an OS keychain.
+
+### 19.8 ↑/↓ only worked in an empty box (#8)
+
+**Fix.** The composer keeps a history cursor and the half-typed draft. ↑ walks
+older commands even when text is present, ↓ walks back and finally restores the
+draft; typing resets the cursor. When the suggestion list is open, ↑/↓ still
+choose a suggestion (which is itself history/template selection).
+
+### 19.9 SFTP “Unable to startup channel” after idle (#9)
+
+**Cause.** The SFTP channel (or the whole TCP connection) can be closed by the
+server/firewall while the user is away. Node cached the dead `Sftp` object; Rust
+called `session.sftp()` on a dead session. The next list/upload/download then
+failed with `[Session(-21)] Unable to startup channel`.
+
+**Fix.** Node clears the cached channel on `close`/`error`; a `withSftp` wrapper
+invalidates it, rebuilds the SSH session from the remembered input and retries
+once. Rust `sftp_for` does the same with the saved `ConnectInput`. The status
+probe keeps dead sessions detectable. Verified by cutting an in-process TCP
+proxy and doing a list again: both backends reconnect and return entries.
+
+### 19.10 Tests added
+
+- `test/term.test.ts` (9): ANSI/OSC/CSI, CR redraw, backspace, pending escapes,
+  CJK width, Windows path form, real zsh fixture.
+- `test/secrets.test.ts` (4): AES round trip, no plaintext, per-connection
+  forget, clear, damaged record.
+- `test/integration.mjs` (10): SSH connect/PTY/exec, SFTP list/upload/download/
+  delete, local shell, Telnet negotiation/login, disconnect state, SFTP recovery
+  after a cut TCP proxy.
+- `test/browser-check.mjs` (8) and `test/browser-telnet.mjs` (5): real browser
+  runs for prompt formatting, command execution, ↑ history, status dot,
+  reconnect bar, double-click reconnect, Telnet login and no IAC leak.

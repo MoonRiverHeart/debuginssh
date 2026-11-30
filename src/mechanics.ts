@@ -279,6 +279,34 @@ export const TERMINAL_FONT_MAX = 28
 export const TERMINAL_FONT_WEIGHT_DEFAULT = 400
 export const TERMINAL_FONT_WEIGHTS = [400, 500, 600] as const
 
+/* ── Diagnostics / update preferences (UiPreferences +0x75e..+0x76a) ─────── */
+
+/**
+ * Defaults written by `app_get_ui_preferences` at 0x19da500: the 64-bit store
+ * 0x101019000000064 at +0x758 ends in two 1 bytes at +0x75e/+0x75f
+ * (basicLoggingEnabled, autoCheckUpdates), and `mov byte [r12+0x760], 1`
+ * enables the macOS menu-bar icon. The key order comes from the serializer
+ * 0x198a390: "diagnosticLogCategories" (BTreeMap at +0x740),
+ * "basicLoggingEnabled" (+0x75e), "diagnosticLogDefaultsVersion" (+0x76a),
+ * "autoCheckUpdates" (+0x75f), "showMacosMenuBarIcon" (+0x760).
+ */
+export const BASIC_LOGGING_ENABLED_DEFAULT = true
+export const AUTO_CHECK_UPDATES_DEFAULT = true
+export const SHOW_MACOS_MENU_BAR_ICON_DEFAULT = true
+
+/** Default at +0x76a is 2 (the trailing byte of `mov word [r12+0x769], 0x201`). */
+export const DIAGNOSTIC_LOG_DEFAULTS_VERSION = 2
+
+/**
+ * `normalize_ui_preferences` at 0x19e3d90 begins with
+ * `cmp byte [rsi+0x76a], 1; ja keep; ... mov byte [rsi+0x76a], 2`, so every
+ * stored version 0 or 1 is migrated to 2; newer versions are left alone.
+ */
+export function normalizeDiagnosticLogDefaultsVersion(value: number): number {
+  const version = Math.round(finiteOr(value, DIAGNOSTIC_LOG_DEFAULTS_VERSION))
+  return version <= 1 ? DIAGNOSTIC_LOG_DEFAULTS_VERSION : version
+}
+
 export const DEFAULT_THEME_ID = 'fileterm-dark'
 export const DEFAULT_THEME_VARIANT = 'classic'
 export const DEFAULT_TAB_BAR_LAYOUT = 'single-row'
@@ -544,28 +572,37 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
-/** Mirrors KeepalivePolicy::from_profile at 0x19cb650. */
+/**
+ * Mirrors KeepalivePolicy::from_profile at 0x19cb650.
+ *
+ * The disassembly gives two independent off-switches:
+ *  - `test rcx, rcx; sete al; xor bpl, 1; or bpl, al; jne ...sentinel` at
+ *    0x19cb6b2–0x19cb6bf: when the stored interval is 0 (or the enabled flag is
+ *    false) the policy is stored with the -1 sentinel, even if
+ *    `keepaliveEnabled` says true. A zero interval therefore means "off".
+ *  - otherwise the interval is `min(3600, max(5, value))` (`cmp rcx,6;
+ *    cmovae rax,rcx`, then `cmp rax,0xe10; cmovb`) and misses is
+ *    `min(32, value)` with 0 falling back to 3.
+ */
 export function resolveKeepalive(
   enabled: boolean,
   intervalSeconds: number,
   maxMisses: number,
 ): KeepalivePolicy {
-  const interval = clamp(
-    Math.round(finiteOr(intervalSeconds, KEEPALIVE_INTERVAL_DEFAULT)),
-    KEEPALIVE_INTERVAL_MIN,
-    KEEPALIVE_INTERVAL_MAX,
-  )
+  const rawInterval = Math.round(finiteOr(intervalSeconds, KEEPALIVE_INTERVAL_DEFAULT))
+  const interval = clamp(rawInterval, KEEPALIVE_INTERVAL_MIN, KEEPALIVE_INTERVAL_MAX)
   const rawMisses = Math.round(finiteOr(maxMisses, KEEPALIVE_MAX_MISSES_DEFAULT))
   const misses = clamp(
     rawMisses || KEEPALIVE_MAX_MISSES_DEFAULT,
     KEEPALIVE_MAX_MISSES_MIN,
     KEEPALIVE_MAX_MISSES_MAX,
   )
+  const active = enabled && rawInterval > 0
   return {
-    enabled,
+    enabled: active,
     intervalSeconds: interval,
     maxMisses: misses,
-    timeoutSentinel: enabled ? 0 : -1,
+    timeoutSentinel: active ? 0 : -1,
   }
 }
 

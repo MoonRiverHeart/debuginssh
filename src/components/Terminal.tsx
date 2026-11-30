@@ -23,7 +23,8 @@ import type { CommandTemplate, Connection, HistoryEntry, LogLevel, LogLine } fro
 import { LOG_LEVEL_COLORS } from '../data'
 import { COMMAND_HISTORY_LIMIT, COMMAND_HISTORY_UI_LIMIT, LOG_LEVELS } from '../mechanics'
 import { CommandText, RichText } from '../format'
-import { backend, errorText, shellSupported, type AuthInput, type ConnectInfo } from '../api'
+import { backend, errorText, localShellSupported, shellSupported, telnetSupported, type AuthInput, type ConnectInfo } from '../api'
+import { renderTerminalLine } from '../term'
 import { loadState, saveState } from '../storage'
 
 const ALL_LEVELS: LogLevel[] = [...LOG_LEVELS]
@@ -34,17 +35,12 @@ const MAX_TERMINAL_LINES = 4000
 const WINDOWS_COMMAND_MISS =
   /不是内部或外部命令|is not recognized as (?:an internal or external command|the name of a cmdlet|a name of a cmdlet)|CommandNotFoundException|无法将.+项识别为/i
 
-/* A PTY shell sends colour codes, a window title and cursor movement. The log
-   view is plain text, so drop the escape sequences instead of showing them. */
-const ANSI_ESCAPE =
-  /[\u001b\u009b](?:\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[[\]()#;?]*(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d\/#&.:=?%@~_]+)*)?\u0007|(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g
-
+/* A PTY paints a screen: zsh and oh-my-pwsh redraw their prompt with carriage
+   returns and erase-line sequences. `renderTerminalLine` replays those edits on
+   a line buffer, so the log shows the prompt once instead of gluing every
+   redraw together, and drops colour/title escapes. */
 function cleanShellText(text: string): string {
-  return text
-    .replace(ANSI_ESCAPE, '')
-    .replace(/\u009b/g, '')
-    .replace(/\r/g, '')
-    .replace(/\u0000/g, '')
+  return renderTerminalLine(text)
 }
 
 const SHELL_LIVE_ID = 'shell-live'
@@ -99,6 +95,8 @@ export function TerminalView({
   onHistorySeedUsed,
   onRecord,
   onToast,
+  onReconnect,
+  onAuthFailed,
 }: {
   sessionId: string
   connection: Connection
@@ -114,6 +112,8 @@ export function TerminalView({
   onHistorySeedUsed?: () => void
   onRecord: (entry: HistoryEntry) => void
   onToast: (text: string) => void
+  onReconnect?: () => void
+  onAuthFailed?: () => void
 }) {
   const [lines, setLines] = useState<LogLine[]>([])
   const [info, setInfo] = useState<ConnectInfo | null>(null)
@@ -125,6 +125,8 @@ export function TerminalView({
   const [historyPinned, setHistoryPinned] = useState(() => loadState('historyPinned', false))
   const [suggestIndex, setSuggestIndex] = useState(0)
   const [suggestDismissed, setSuggestDismissed] = useState(false)
+  const [historyIndex, setHistoryIndex] = useState(-1)
+  const historyDraft = useRef('')
   const [showTemplates, setShowTemplates] = useState(false)
   const [input, setInput] = useState('')
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
@@ -145,6 +147,7 @@ export function TerminalView({
   const stickToBottom = useRef(true)
   const lineId = useRef(0)
   const windowsHintShown = useRef(false)
+  const announcedClosed = useRef(false)
 
   const allOn = levels.size === ALL_LEVELS.length
   const levelCounts = useMemo(() => countByLevel(lines), [lines])
@@ -197,7 +200,10 @@ export function TerminalView({
   }
 
   function appendOutput(text: string, stderr: boolean) {
-    const parts = text.replace(/\r\n?/g, '\n').split('\n')
+    const parts = text
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((part) => cleanShellText(part))
     if (parts.length && parts[parts.length - 1] === '') parts.pop()
     if (!parts.length) return
     const stamp = clock()
@@ -260,20 +266,131 @@ export function TerminalView({
     })
   }
 
+  const isTelnet = connection.type === 'Telnet'
+
   useEffect(() => {
     let cancelled = false
+    let online = false
+    let heartbeat: number | null = null
+
+    async function readChannel(seq: number, rev: number, timeout: number) {
+      if (local) return backend.readLocalShell(sessionId, seq, rev, timeout)
+      if (isTelnet) return backend.readTelnet(sessionId, seq, rev, timeout)
+      return backend.readShell(sessionId, seq, rev, timeout)
+    }
+
+    async function pollChannel() {
+      while (!cancelled) {
+        try {
+          const chunk = await readChannel(shellSeq.current, shellRev.current, 20000)
+          if (cancelled) return
+          shellRev.current = chunk.rev
+          if (chunk.reset) {
+            shellSeq.current = 0
+            setLines((prev) => prev.filter((line) => line.source !== 'shell'))
+            appendSystem('终端输出太多，已丢弃最早的部分。', 'WARN')
+          }
+          shellSeq.current = chunk.seq
+          appendShellChunk(chunk.lines, chunk.tail)
+          if (chunk.closed) {
+            setShellMode(false)
+            if (!announcedClosed.current) {
+              announcedClosed.current = true
+              onStatus('closed')
+              appendSystem('会话已断开。双击标签页可以重新连接。', 'WARN')
+            }
+            return
+          }
+        } catch (error) {
+          if (cancelled) return
+          setShellMode(false)
+          if (!announcedClosed.current) {
+            announcedClosed.current = true
+            onStatus('closed')
+            appendSystem(`会话已断开：${errorText(error)}`, 'ERROR')
+          }
+          return
+        }
+      }
+    }
+
+    async function startChannel() {
+      shellSeq.current = 0
+      shellRev.current = 0
+      setShellMode(true)
+      appendSystem(
+        isTelnet
+          ? 'Telnet 终端已就绪：登录提示会直接出现在这里，输入用户名和密码即可。'
+          : local
+            ? '交互终端已就绪：这是一个持续运行的本机 Shell，Ctrl+C 可以中断。'
+            : '交互终端已就绪：cmd、xmake、python 等交互程序可以直接运行，Ctrl+C 可以中断。',
+      )
+      void pollChannel()
+    }
+
     async function start() {
       onStatus('connecting')
+      announcedClosed.current = false
       try {
         if (local) {
           const home = await backend.home()
           if (cancelled) return
+          let shellName = ''
+          let shellReady = false
+          if (localShellSupported()) {
+            try {
+              const opened = await backend.openLocalShell(sessionId, 120, 32)
+              shellName = opened.shell || ''
+              shellReady = true
+            } catch (error) {
+              appendSystem(`本机 Shell 启动失败，已改为逐条执行：${errorText(error)}`, 'WARN')
+            }
+          }
+          if (cancelled) return
           setInfo({ fingerprint: '本机进程', banner: '本地 Shell', latency_ms: 0, home })
           setBooted(true)
+          online = true
           onStatus('online')
-          appendSystem(`本地 Shell 已就绪 · 命令由本机 ${navigator.platform || '系统'} 执行`)
+          if (shellReady) {
+            appendSystem(
+              `本地 Shell 已就绪${shellName ? ` · ${shellName}` : ''} · 命令由本机 ${navigator.platform || '系统'} 执行`,
+            )
+            await startChannel()
+          } else {
+            appendSystem(`本地 Shell 已就绪 · 命令由本机 ${navigator.platform || '系统'} 逐条执行`)
+          }
           return
         }
+
+        if (isTelnet) {
+          if (!telnetSupported()) {
+            throw new Error('当前本地服务版本不支持 Telnet，请更新本地服务后重试。')
+          }
+          const result = await backend.telnetOpen(
+            sessionId,
+            connection.host,
+            connection.port,
+            120,
+            32,
+          )
+          if (cancelled) return
+          setInfo({
+            fingerprint: 'Telnet（明文）',
+            banner: result.banner || `Telnet ${connection.host}`,
+            latency_ms: result.latency_ms || 0,
+            home: '~',
+          })
+          setBooted(true)
+          online = true
+          onStatus('online')
+          appendSystem(
+            `已连接 Telnet ${connection.host}:${connection.port} · 明文传输，仅建议在可信网络使用`,
+            'WARN',
+          )
+          await startChannel()
+          return
+        }
+
         if (!auth) {
           throw new Error('缺少登录凭据，请关闭标签页后重新连接。')
         }
@@ -287,6 +404,7 @@ export function TerminalView({
         if (cancelled) return
         setInfo(result)
         setBooted(true)
+        online = true
         onStatus('online')
         appendSystem(
           `已连接到 ${connection.host}:${connection.port} · ${result.banner || 'SSH'} · ${result.latency_ms}ms`,
@@ -307,64 +425,66 @@ export function TerminalView({
             backend.closeShell(sessionId).catch(() => undefined)
             return
           }
-          shellSeq.current = 0
-          shellRev.current = 0
-          setShellMode(true)
-          appendSystem('交互终端已就绪：cmd、xmake、python 等交互程序可以直接运行，Ctrl+C 可以中断。')
-          void pollShell()
+          await startChannel()
         } catch (error) {
           appendSystem(`交互终端不可用，已改为逐条执行：${errorText(error)}`, 'WARN')
         }
       } catch (error) {
         if (cancelled) return
+        const message = errorText(error)
+        if (/认证|authentication|permission denied|password|口令|凭据/i.test(message)) {
+          onAuthFailed?.()
+        }
         onStatus('closed')
-        appendSystem(errorText(error), 'ERROR')
+        appendSystem(message, 'ERROR')
       }
     }
 
-    async function pollShell() {
-      while (!cancelled) {
-        try {
-          const chunk = await backend.readShell(
-            sessionId,
-            shellSeq.current,
-            shellRev.current,
-            20000,
-          )
-          if (cancelled) return
-          shellRev.current = chunk.rev
-          if (chunk.reset) {
-            shellSeq.current = 0
-            setLines((prev) => prev.filter((line) => line.source !== 'shell'))
-            appendSystem('终端输出太多，已丢弃最早的部分。', 'WARN')
-          }
-          shellSeq.current = chunk.seq
-          appendShellChunk(chunk.lines, chunk.tail)
-          if (chunk.closed) {
-            setShellMode(false)
-            appendSystem('交互终端已结束，命令会改为逐条执行。', 'WARN')
-            return
-          }
-        } catch (error) {
-          if (cancelled) return
-          setShellMode(false)
-          appendSystem(`交互终端已断开：${errorText(error)}`, 'ERROR')
+    let missedChecks = 0
+    async function checkAlive() {
+      if (!online || cancelled) return
+      try {
+        const state = local
+          ? { connected: true }
+          : isTelnet
+            ? await backend.telnetState(sessionId)
+            : await backend.sessionState(sessionId)
+        if (state.connected) {
+          missedChecks = 0
           return
         }
+        // Two misses in a row: one slow probe is not enough to call a working
+        // session dead and offer a reconnect.
+        missedChecks += 1
+        if (missedChecks >= 2 && !cancelled && !announcedClosed.current) {
+          announcedClosed.current = true
+          setShellMode(false)
+          onStatus('closed')
+          appendSystem('连接已断开。双击标签页可以重新连接。', 'ERROR')
+        }
+      } catch {
+        /* A transient poll failure is not itself proof the session died. */
       }
     }
 
     void start()
+    heartbeat = window.setInterval(() => void checkAlive(), 5000)
     return () => {
       cancelled = true
-      if (!local) {
+      if (heartbeat !== null) window.clearInterval(heartbeat)
+      if (local) {
+        backend.closeLocalShell(sessionId).catch(() => undefined)
+      } else if (isTelnet) {
+        backend.closeTelnet(sessionId).catch(() => undefined)
+      } else {
         backend.closeShell(sessionId).catch(() => undefined)
         backend.disconnect(sessionId).catch(() => undefined)
       }
     }
-    // The tab owns this session for its whole lifetime.
+    // The tab owns this session for its whole lifetime; a reconnect remounts
+    // the view with a new key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId])
+  }, [sessionId, connection.type])
 
   useEffect(() => {
     if (stickToBottom.current && !paused) {
@@ -426,6 +546,12 @@ export function TerminalView({
     setLevels((prev) => (prev.size === ALL_LEVELS.length ? new Set<LogLevel>() : new Set(ALL_LEVELS)))
   }
 
+  async function writeChannel(data: string) {
+    if (local) return backend.writeLocalShell(sessionId, data)
+    if (isTelnet) return backend.writeTelnet(sessionId, data)
+    return backend.writeShell(sessionId, data)
+  }
+
   async function runCommand(raw: string) {
     const command = raw.trim()
     /* In a live shell an empty line is meaningful: it answers programs that
@@ -442,7 +568,7 @@ export function TerminalView({
       setSuggestDismissed(true)
       setShowTemplates(false)
       try {
-        await backend.writeShell(sessionId, `${command}\r`)
+        await writeChannel(`${command}\r`)
         /* A one-letter line is usually an answer to a running program's
            question (xmake's y/n), not a command worth remembering. */
         if (command.length > 1) {
@@ -524,13 +650,14 @@ export function TerminalView({
   }
 
   function submit() {
+    setHistoryIndex(-1)
     void runCommand(input)
   }
 
   async function interrupt() {
     if (!shellMode) return
     try {
-      await backend.writeShell(sessionId, '\u0003')
+      await writeChannel('\u0003')
     } catch (error) {
       appendSystem(errorText(error), 'ERROR')
     }
@@ -605,13 +732,44 @@ export function TerminalView({
   }, [input])
 
   const suggestOpen =
-    Boolean(input.trim()) && !suggestDismissed && suggestions.length > 0 && booted && !running
+    Boolean(input.trim()) &&
+    !suggestDismissed &&
+    suggestions.length > 0 &&
+    booted &&
+    !running &&
+    historyIndex < 0
   const suggestActive = suggestIndex >= 0 && suggestIndex < suggestions.length
 
   function fillSuggestion(suggestion: Suggestion) {
     setInput(suggestion.command)
     setSuggestDismissed(true)
+    setHistoryIndex(-1)
     inputRef.current?.focus()
+  }
+
+  /* ↑/↓ always walk the recorded commands, not only when the box is empty.
+     The half-typed line is kept as a draft and comes back when ↓ passes the
+     newest entry. */
+  function stepHistory(direction: 1 | -1) {
+    if (!history.length) return
+    if (direction === 1) {
+      if (historyIndex < 0) historyDraft.current = input
+      const next = Math.min(historyIndex + 1, history.length - 1)
+      setHistoryIndex(next)
+      setInput(history[next].command)
+      setSuggestDismissed(true)
+    } else {
+      if (historyIndex < 0) return
+      const next = historyIndex - 1
+      setHistoryIndex(next)
+      setInput(next < 0 ? historyDraft.current : history[next].command)
+      setSuggestDismissed(true)
+    }
+    inputRef.current?.focus()
+    requestAnimationFrame(() => {
+      const field = inputRef.current
+      if (field) field.setSelectionRange(field.value.length, field.value.length)
+    })
   }
 
   // 0x19ede90 persists up to 500 entries; the original dock renders the newest 40.
@@ -767,11 +925,12 @@ export function TerminalView({
             <span className={`status-dot ${status === 'closed' ? 'offline' : 'online'}`} />
             {connection.name}
             <span className="term-chip" style={{ height: 20, fontSize: 10 }}>
-              {local ? '本机' : 'SSH'}
+              {local ? '本机' : connection.type === 'SSH/SFTP' ? 'SSH' : connection.type}
             </span>
           </div>
           <div className="term-host">
-            {connection.username}@{connection.host}:{connection.port} · {connection.type}
+            {connection.username ? `${connection.username}@` : ''}
+            {connection.host}:{connection.port} · {connection.type}
           </div>
         </div>
         <div className="term-head-spacer" />
@@ -1028,6 +1187,15 @@ export function TerminalView({
           <div ref={bottomRef} />
         </div>
 
+        {status === 'closed' && onReconnect ? (
+          <div className="term-reconnect-bar" role="status">
+            <span>会话已断开，历史输出仍然保留。</span>
+            <button type="button" className="btn btn-primary tiny" onClick={onReconnect}>
+              重新连接
+            </button>
+          </div>
+        ) : null}
+
         {showHistory && !historyPinned ? (
           <>
             <button
@@ -1056,6 +1224,7 @@ export function TerminalView({
             onChange={(e) => {
               setInput(e.target.value)
               setSuggestDismissed(false)
+              setHistoryIndex(-1)
             }}
             onKeyDown={(e) => {
               if (shellMode && e.ctrlKey && (e.key === 'c' || e.key === 'C')) {
@@ -1102,30 +1271,37 @@ export function TerminalView({
                 }
               }
               if (e.key === 'Enter') submit()
-              if (e.key === 'ArrowUp' && !input) {
+              if (e.key === 'ArrowUp') {
                 e.preventDefault()
-                const last = history[0]
-                if (last) setInput(last.command)
+                stepHistory(1)
+                return
+              }
+              if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                stepHistory(-1)
+                return
               }
             }}
             aria-autocomplete="list"
             aria-expanded={suggestOpen}
             aria-controls={suggestOpen ? 'cmd-suggestions' : undefined}
             placeholder={
-              shellMode
-                ? '输入命令或回答提示，回车发送；Ctrl+C 中断…'
-                : running
-                  ? '命令执行中，请稍候…'
-                  : booted
-                    ? '输入命令并回车，会自动记录到命令历史…'
-                    : '连接尚未就绪…'
+              status === 'closed'
+                ? '会话已断开，双击标签页或点“重新连接”'
+                : shellMode
+                  ? '输入命令或回答提示，回车发送；Ctrl+C 中断…'
+                  : running
+                    ? '命令执行中，请稍候…'
+                    : booted
+                      ? '输入命令并回车，会自动记录到命令历史…'
+                      : '连接尚未就绪…'
             }
             aria-label="命令输入"
             spellCheck={false}
-            disabled={!booted || (!shellMode && running)}
+            disabled={status === 'closed' || !booted || (!shellMode && running)}
           />
           <span className="hint">
-            {shellMode ? 'Ctrl+C 中断' : running ? '执行中…' : '↑ 上一条'}
+            {shellMode ? 'Ctrl+C 中断 · ↑↓ 历史' : running ? '执行中…' : '↑↓ 历史'}
           </span>
         </div>
         <button

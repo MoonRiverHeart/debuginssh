@@ -19,6 +19,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
+import net from 'node:net'
 import { spawn, exec as execChild } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import ssh2 from 'ssh2'
@@ -26,13 +27,15 @@ import ssh2 from 'ssh2'
 const { Client } = ssh2
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const DIST = path.resolve(HERE, '..', 'dist')
-const APP_VERSION = '1.0.0'
+const APP_VERSION = '1.0.1'
 const MAX_BODY = 1024 * 1024
 const MAX_OUTPUT = 8 * 1024 * 1024
 const EXEC_TIMEOUT_MS = 120_000
 
 const sessions = new Map()
 const shells = new Map()
+const localShells = new Map()
+const telnetChannels = new Map()
 const MAX_SHELL_LINES = 5000
 const SHELL_POLL_MS = 20_000
 
@@ -353,16 +356,11 @@ function runRemoteCommand(client, command, timeoutMs = EXEC_TIMEOUT_MS) {
 
 function shellTail(shell) {
   if (!shell.partial.length) return ''
-  let text = decodeOutputBytes(shell.partial)
-  const cut = Math.max(text.lastIndexOf('\r'), text.lastIndexOf('\n'))
-  if (cut >= 0) text = text.slice(cut + 1)
-  text = text.replace(/\u0000/g, '')
-  let out = ''
-  for (const character of text) {
-    if (character === '\b') out = out.slice(0, -1)
-    else out += character
-  }
-  return out.slice(-4000)
+  /* Keep the raw prefix: a carriage-return redraw is only meaningful together
+     with the text it overwrites. The renderer replays it; cutting at the last
+     \r would lose the beginning of the visible line. */
+  const text = decodeOutputBytes(shell.partial).replace(/\u0000/g, '')
+  return text.slice(-4000)
 }
 
 function notifyShell(shell) {
@@ -502,15 +500,349 @@ function getSftp(session) {
   session.sftpPending = new Promise((resolve, reject) => {
     session.client.sftp((error, sftp) => {
       session.sftpPending = null
-      if (error) reject(new Error(`无法打开 SFTP：${error.message}`))
-      else {
-        session.sftp = sftp
-        resolve(sftp)
+      if (error) {
+        reject(new Error(`无法打开 SFTP：${error.message}`))
+        return
       }
+      session.sftp = sftp
+      /* The server (or a NAT/firewall) can close an idle channel without
+         closing SSH. A cached dead channel is what makes the next transfer
+         fail with “Unable to startup channel”; drop it as soon as it goes. */
+      const forget = () => {
+        if (session.sftp === sftp) session.sftp = null
+      }
+      sftp.on?.('close', forget)
+      sftp.on?.('error', forget)
+      resolve(sftp)
     })
   })
   return session.sftpPending
 }
+
+function closeLocalShell(id) {
+  const shell = localShells.get(id)
+  if (!shell) return
+  localShells.delete(id)
+  shell.closed = true
+  try {
+    shell.stream.close()
+  } catch {
+    /* already gone */
+  }
+  notifyShell(shell)
+}
+
+function findOnPath(names) {
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean)
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = path.join(dir, name)
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK)
+        return candidate
+      } catch {
+        /* try the next candidate */
+      }
+    }
+  }
+  return ''
+}
+
+/**
+ * The local terminal used to run one command at a time with cmd.exe, so typing
+ * `powershell` started a redirected PowerShell with no console and its profile
+ * failed with “console output doesn't support virtual terminal processing”.
+ * Keep one shell process per tab instead, and on Windows start PowerShell
+ * directly (pwsh when installed). `-NoProfile` is only for this pipe-based
+ * fallback; the native helper runs a real ConPTY and keeps the profile.
+ */
+function localShellCommand() {
+  if (process.platform === 'win32') {
+    const explicit = (process.env.DEBUGINSSH_SHELL || '').trim()
+    if (explicit) return { command: explicit, args: ['-NoLogo', '-NoProfile'] }
+    const pwsh =
+      findOnPath(['pwsh.exe', 'pwsh']) ||
+      findOnPath(['powershell.exe', 'powershell'])
+    if (pwsh) return { command: pwsh, args: ['-NoLogo', '-NoProfile'] }
+    return { command: process.env.ComSpec || 'cmd.exe', args: [] }
+  }
+  const shell = (process.env.DEBUGINSSH_SHELL || process.env.SHELL || '/bin/bash').trim()
+  const base = path.basename(shell)
+  return { command: shell, args: base === 'bash' || base === 'zsh' ? ['-i'] : [] }
+}
+
+function openLocalShell(id, cols, rows) {
+  const existing = localShells.get(id)
+  if (existing && !existing.closed) return Promise.resolve({ ok: true, reused: true })
+  const spec = localShellCommand()
+  const width = Math.max(20, Math.min(400, Number(cols) || 120))
+  const height = Math.max(6, Math.min(200, Number(rows) || 32))
+  return new Promise((resolve, reject) => {
+    let proc
+    let settled = false
+    try {
+      proc = spawn(spec.command, spec.args, {
+        cwd: os.homedir(),
+        env: {
+          ...process.env,
+          TERM: 'xterm-256color',
+          COLORTERM: 'truecolor',
+          CLICOLOR: '1',
+        },
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    } catch (error) {
+      reject(new Error(`无法启动本机 Shell：${error.message}`))
+      return
+    }
+    const shell = {
+      id,
+      stream: {
+        write: (data) => {
+          if (!shell.closed) proc.stdin.write(data)
+        },
+        close: () => {
+          try {
+            proc.kill()
+          } catch {
+            /* already gone */
+          }
+        },
+        setWindow: () => {},
+      },
+      lines: [],
+      base: 0,
+      seq: 0,
+      rev: 0,
+      partial: Buffer.alloc(0),
+      closed: false,
+      error: null,
+      waiters: [],
+      shell: path.basename(spec.command),
+    }
+    localShells.set(id, shell)
+    proc.stdout.on('data', (chunk) => feedShell(shell, chunk))
+    proc.stderr.on('data', (chunk) => feedShell(shell, chunk))
+    proc.on('error', (error) => {
+      shell.error = error.message
+      shell.closed = true
+      notifyShell(shell)
+    })
+    proc.on('exit', () => {
+      if (shell.closed) return
+      if (shell.partial.length) {
+        shell.lines.push(Buffer.from(shell.partial))
+        shell.seq += 1
+        shell.partial = Buffer.alloc(0)
+      }
+      shell.closed = true
+      notifyShell(shell)
+    })
+    /* A shell that cannot start fails asynchronously. Report the real reason
+       rather than leaving the terminal on “starting…” forever. */
+    proc.once('spawn', () => {
+      if (settled) return
+      settled = true
+      resolve({ ok: true, reused: false, cols: width, rows: height, shell: shell.shell })
+    })
+    proc.once('error', (error) => {
+      if (settled) return
+      settled = true
+      localShells.delete(id)
+      reject(new Error(`无法启动本机 Shell：${error.message}`))
+    })
+  })
+}
+
+/* ------------------------------------------------------------------ */
+/* Telnet                                                              */
+/* ------------------------------------------------------------------ */
+
+const TELNET = { IAC: 255, DONT: 254, DO: 253, WONT: 252, WILL: 251, SB: 250, SE: 240, TTYPE: 24, NAWS: 31 }
+
+function telnetNegotiate(socket, width, height) {
+  const bytes = []
+  const cmd = (...values) => bytes.push(...values)
+  cmd(TELNET.IAC, TELNET.WILL, TELNET.TTYPE)
+  cmd(TELNET.IAC, TELNET.WILL, TELNET.NAWS)
+  cmd(TELNET.IAC, TELNET.WILL, 3) // suppress go-ahead
+  cmd(TELNET.IAC, TELNET.DO, 3)
+  socket.write(Buffer.from(bytes))
+  telnetNaws(socket, width, height)
+}
+
+function telnetNaws(socket, width, height) {
+  const w = Math.max(1, Math.min(65535, width || 120))
+  const h = Math.max(1, Math.min(65535, height || 32))
+  try {
+    socket.write(
+      Buffer.from([
+        TELNET.IAC, TELNET.SB, TELNET.NAWS,
+        (w >> 8) & 0xff, w & 0xff, (h >> 8) & 0xff, h & 0xff,
+        TELNET.IAC, TELNET.SE,
+      ]),
+    )
+  } catch {
+    /* the socket may already be closed */
+  }
+}
+
+/* Strip Telnet commands and answer the few options we advertise. A Telnet
+   server sends IAC negotiation before and during the login prompt; those bytes
+   are not text and used to appear as `ÿý` in the log. The parser keeps a
+   partial command for the next chunk. */
+function filterTelnet(socket, state, chunk) {
+  const data = state.pending.length ? Buffer.concat([state.pending, chunk]) : chunk
+  const out = []
+  let i = 0
+  while (i < data.length) {
+    const byte = data[i]
+    if (byte !== TELNET.IAC) {
+      out.push(byte)
+      i += 1
+      continue
+    }
+    if (i + 1 >= data.length) break
+    const command = data[i + 1]
+    if (command === TELNET.IAC) {
+      out.push(TELNET.IAC)
+      i += 2
+      continue
+    }
+    if (command === TELNET.SB) {
+      let end = -1
+      for (let j = i + 2; j + 1 < data.length; j += 1) {
+        if (data[j] === TELNET.IAC && data[j + 1] === TELNET.SE) {
+          end = j
+          break
+        }
+      }
+      if (end < 0) break
+      const option = data[i + 2]
+      const payload = data.subarray(i + 3, end)
+      if (option === TELNET.TTYPE && payload[0] === 1) {
+        socket.write(
+          Buffer.from([TELNET.IAC, TELNET.SB, TELNET.TTYPE, 0, ...Buffer.from('xterm-256color'), TELNET.IAC, TELNET.SE]),
+        )
+      }
+      i = end + 2
+      continue
+    }
+    if (
+      command === TELNET.WILL ||
+      command === TELNET.WONT ||
+      command === TELNET.DO ||
+      command === TELNET.DONT
+    ) {
+      if (i + 2 >= data.length) break
+      const option = data[i + 2]
+      if (command === TELNET.DO) {
+        if (option === TELNET.TTYPE) {
+          socket.write(
+            Buffer.from([TELNET.IAC, TELNET.SB, TELNET.TTYPE, 0, ...Buffer.from('xterm-256color'), TELNET.IAC, TELNET.SE]),
+          )
+        } else if (option === TELNET.NAWS) {
+          telnetNaws(socket, state.width, state.height)
+        } else if (option === 3) {
+          socket.write(Buffer.from([TELNET.IAC, TELNET.WILL, option]))
+        } else {
+          socket.write(Buffer.from([TELNET.IAC, TELNET.WONT, option]))
+        }
+      } else if (command === TELNET.WILL) {
+        socket.write(Buffer.from([TELNET.IAC, TELNET.DO, option]))
+      }
+      i += 3
+      continue
+    }
+    // Other two-byte Telnet commands (NOP, GA, AYT …) carry no text.
+    i += 2
+  }
+  state.pending = Buffer.from(data.subarray(i))
+  return Buffer.from(out)
+}
+
+function openTelnet(id, host, port, cols, rows) {
+  const existing = telnetChannels.get(id)
+  if (existing && !existing.closed) return Promise.resolve({ ok: true, reused: true })
+  const width = Math.max(20, Math.min(400, Number(cols) || 120))
+  const height = Math.max(6, Math.min(200, Number(rows) || 32))
+  return new Promise((resolve, reject) => {
+    const started = Date.now()
+    const socket = net.connect({ host, port: Number(port) || 23 })
+    const parser = { pending: Buffer.alloc(0), width, height }
+    const channel = {
+      id,
+      socket,
+      lines: [],
+      base: 0,
+      seq: 0,
+      rev: 0,
+      partial: Buffer.alloc(0),
+      closed: false,
+      error: null,
+      waiters: [],
+      banner: '',
+      started,
+      stream: {
+        write: (data) => {
+          if (channel.closed) return
+          // Telnet needs CRLF on the wire; the terminal sends a bare CR.
+          socket.write(data.replace(/\r(?!\n)/g, '\r\n'))
+        },
+        close: () => socket.destroy(),
+        setWindow: (nextRows, nextCols) => {
+          parser.width = nextCols
+          parser.height = nextRows
+          telnetNaws(socket, nextCols, nextRows)
+        },
+      },
+    }
+    const timer = setTimeout(() => {
+      if (channel.closed) return
+      channel.closed = true
+      socket.destroy()
+      reject(new Error(`Telnet 连接超时：${host}:${port} 没有在 15 秒内响应`))
+    }, 15_000)
+    socket.once('connect', () => {
+      clearTimeout(timer)
+      channel.banner = `${host}:${port}`
+      telnetChannels.set(id, channel)
+      telnetNegotiate(socket, width, height)
+      resolve({ ok: true, reused: false, banner: channel.banner, latency_ms: Date.now() - started })
+    })
+    socket.on('data', (chunk) => {
+      const text = filterTelnet(socket, parser, chunk)
+      if (text.length) feedShell(channel, text)
+    })
+    socket.on('error', (error) => {
+      channel.error = error.message
+      channel.closed = true
+      if (!telnetChannels.has(id)) reject(new Error(`Telnet 连接失败：${error.message}`))
+      notifyShell(channel)
+    })
+    socket.on('close', () => {
+      clearTimeout(timer)
+      channel.closed = true
+      notifyShell(channel)
+    })
+  })
+}
+
+function closeTelnet(id) {
+  const channel = telnetChannels.get(id)
+  if (!channel) return
+  telnetChannels.delete(id)
+  channel.closed = true
+  try {
+    channel.socket.destroy()
+  } catch {
+    /* already gone */
+  }
+  notifyShell(channel)
+}
+
 
 async function removeRemote(sftp, target) {
   const info = await new Promise((resolve, reject) => {
@@ -610,7 +942,73 @@ function localExec(command) {
 function sessionFor(id) {
   const session = sessions.get(id)
   if (!session) throw new Error('会话已断开，请重新连接')
+  if (session.dead) throw new Error('会话已断开，请重新连接')
   return session
+}
+
+/* File actions may revive a session that went idle; they must be allowed to
+   see a dead record so they can rebuild it. */
+function sessionRecord(id) {
+  const session = sessions.get(id)
+  if (!session) throw new Error('会话已断开，请重新连接')
+  return session
+}
+
+function trackSession(session) {
+  const id = session.id
+  session.client.on('close', () => {
+    session.dead = true
+    closeShell(id)
+    closeTelnet(id)
+    /* Keep the record (and the credentials in memory) so the next file action
+       can silently rebuild the SSH session; `session/state` reports it as
+       disconnected meanwhile. */
+  })
+  session.client.on('end', () => {
+    session.dead = true
+    closeShell(id)
+    closeTelnet(id)
+  })
+}
+
+async function reconnectSession(session) {
+  if (!session.input) throw new Error('会话已断开，请重新连接')
+  const { client, info } = await connectSsh(session.input)
+  try {
+    session.client.end()
+  } catch {
+    /* already gone */
+  }
+  session.client = client
+  session.info = info
+  session.sftp = null
+  session.sftpPending = null
+  session.dead = false
+  trackSession(session)
+  return session
+}
+
+const CHANNEL_ERROR =
+  /channel|closed|not connected|timed out|timeout|no response|socket|ECONN|EPIPE|ETIMEDOUT|Unable to startup/i
+
+/**
+ * Run an SFTP action with one transparent recovery. A server may close an idle
+ * SFTP channel (or the NAT may drop the TCP connection) while the user is away;
+ * the next click should work instead of failing with “Unable to startup
+ * channel”.
+ */
+async function withSftp(session, action) {
+  if (session.dead) await reconnectSession(session)
+  try {
+    return await action(await getSftp(session))
+  } catch (error) {
+    const message = String(error?.message || error)
+    if (!CHANNEL_ERROR.test(message)) throw error
+    session.sftp = null
+    session.sftpPending = null
+    await reconnectSession(session)
+    return action(await getSftp(session))
+  }
 }
 
 async function handleApi(req, res, url) {
@@ -624,6 +1022,8 @@ async function handleApi(req, res, url) {
       ssh: true,
       sftp: true,
       shell: true,
+      localShell: true,
+      telnet: true,
       platform: `${process.platform}-${process.arch}`,
       node: process.version,
     })
@@ -644,16 +1044,38 @@ async function handleApi(req, res, url) {
       const previous = sessions.get(input.id)
       if (previous) {
         closeShell(input.id)
-        previous.client.end()
+        try {
+          previous.client.end()
+        } catch {
+          /* already gone */
+        }
         sessions.delete(input.id)
       }
-      client.on('close', () => {
-        closeShell(input.id)
-        const current = sessions.get(input.id)
-        if (current?.client === client) sessions.delete(input.id)
-      })
-      sessions.set(input.id, { client, info, sftp: null, sftpPending: null })
+      const session = {
+        id: input.id,
+        input,
+        client,
+        info,
+        sftp: null,
+        sftpPending: null,
+        dead: false,
+      }
+      trackSession(session)
+      sessions.set(input.id, session)
       json(res, 200, info)
+      return
+    }
+    case 'session/state': {
+      const id = String(body.id ?? '')
+      const session = sessions.get(id)
+      const connected = Boolean(
+        session &&
+          !session.dead &&
+          session.client &&
+          session.client._sock &&
+          !session.client._sock.destroyed,
+      )
+      json(res, 200, { connected, shell: shells.has(id) || localShells.has(id) })
       return
     }
     case 'test': {
@@ -709,23 +1131,122 @@ async function handleApi(req, res, url) {
       json(res, 200, { ok: true })
       return
     }
+    case 'local/shell/open': {
+      json(res, 200, await openLocalShell(String(body.id ?? ''), body.cols, body.rows))
+      return
+    }
+    case 'local/shell/read': {
+      const shell = localShells.get(String(body.id ?? ''))
+      if (!shell) throw new Error('本地终端没有启动，请重新连接')
+      const seq = Math.max(0, Number(body.seq) || 0)
+      const rev = Math.max(0, Number(body.rev) || 0)
+      const wait = Math.min(SHELL_POLL_MS, Math.max(0, Number(body.timeout) || SHELL_POLL_MS))
+      await waitForShell(shell, seq, rev, wait)
+      json(res, 200, shellSnapshot(shell, seq))
+      return
+    }
+    case 'local/shell/write': {
+      const shell = localShells.get(String(body.id ?? ''))
+      if (!shell) throw new Error('本地终端已经结束，请重新连接')
+      const data = String(body.data ?? '')
+      if (data && !shell.closed) {
+        /* The shell reads lines from a pipe, not a PTY, so a bare CR from the
+           input box must become the newline it is waiting for. */
+        shell.stream.write(data.replace(/\r(?!\n)/g, '\n'))
+      }
+      json(res, 200, { ok: true })
+      return
+    }
+    case 'local/shell/resize': {
+      json(res, 200, { ok: true })
+      return
+    }
+    case 'local/shell/close': {
+      closeLocalShell(String(body.id ?? ''))
+      json(res, 200, { ok: true })
+      return
+    }
+    case 'telnet/open': {
+      const id = String(body.id ?? '')
+      json(
+        res,
+        200,
+        await openTelnet(
+          id,
+          String(body.host ?? ''),
+          Number(body.port) || 23,
+          body.cols,
+          body.rows,
+        ),
+      )
+      return
+    }
+    case 'telnet/read': {
+      const channel = telnetChannels.get(String(body.id ?? ''))
+      if (!channel) throw new Error('Telnet 会话没有启动，请重新连接')
+      const seq = Math.max(0, Number(body.seq) || 0)
+      const rev = Math.max(0, Number(body.rev) || 0)
+      const wait = Math.min(SHELL_POLL_MS, Math.max(0, Number(body.timeout) || SHELL_POLL_MS))
+      await waitForShell(channel, seq, rev, wait)
+      json(res, 200, shellSnapshot(channel, seq))
+      return
+    }
+    case 'telnet/write': {
+      const channel = telnetChannels.get(String(body.id ?? ''))
+      if (!channel) throw new Error('Telnet 会话已经结束，请重新连接')
+      const data = String(body.data ?? '')
+      if (data && !channel.closed) channel.stream.write(data)
+      json(res, 200, { ok: true })
+      return
+    }
+    case 'telnet/resize': {
+      const channel = telnetChannels.get(String(body.id ?? ''))
+      if (channel && !channel.closed) {
+        const cols = Math.max(20, Math.min(400, Number(body.cols) || 120))
+        const rows = Math.max(6, Math.min(200, Number(body.rows) || 32))
+        channel.stream.setWindow(rows, cols)
+      }
+      json(res, 200, { ok: true })
+      return
+    }
+    case 'telnet/close': {
+      closeTelnet(String(body.id ?? ''))
+      json(res, 200, { ok: true })
+      return
+    }
+    case 'telnet/state': {
+      const channel = telnetChannels.get(String(body.id ?? ''))
+      json(res, 200, { connected: Boolean(channel && !channel.closed), shell: Boolean(channel) })
+      return
+    }
     case 'disconnect': {
       closeShell(String(body.id ?? ''))
+      closeLocalShell(String(body.id ?? ''))
+      closeTelnet(String(body.id ?? ''))
       const session = sessions.get(body.id)
       if (session) {
-        session.client.end()
+        try {
+          session.client.end()
+        } catch {
+          /* already gone */
+        }
         sessions.delete(body.id)
       }
       json(res, 200, { ok: true })
       return
     }
     case 'list': {
-      const session = sessionFor(body.id)
-      const sftp = await getSftp(session)
+      const session = sessionRecord(body.id)
       const target = normalizeRemotePath(String(body.path ?? '~'), session.info.home)
-      const entries = await new Promise((resolve, reject) => {
-        sftp.readdir(target, (error, rows) => (error ? reject(new Error(error.message)) : resolve(rows)))
-      })
+      const entries = await withSftp(
+        session,
+        (sftp) =>
+          new Promise((resolve, reject) => {
+            sftp.readdir(target, (error, rows) =>
+              error ? reject(new Error(error.message)) : resolve(rows),
+            )
+          }),
+      )
       const mapped = entries
         .filter((entry) => entry.filename !== '.' && entry.filename !== '..')
         .map((entry) => {
@@ -772,49 +1293,57 @@ async function handleApi(req, res, url) {
       return
     }
     case 'mkdir': {
-      const session = sessionFor(body.id)
-      const sftp = await getSftp(session)
+      const session = sessionRecord(body.id)
       const target = normalizeRemotePath(String(body.path ?? ''), session.info.home)
-      await new Promise((resolve, reject) => {
-        sftp.mkdir(target, (error) => (error ? reject(new Error(error.message)) : resolve()))
-      })
+      await withSftp(
+        session,
+        (sftp) =>
+          new Promise((resolve, reject) => {
+            sftp.mkdir(target, (error) => (error ? reject(new Error(error.message)) : resolve()))
+          }),
+      )
       json(res, 200, { ok: true })
       return
     }
     case 'delete': {
-      const session = sessionFor(body.id)
-      const sftp = await getSftp(session)
+      const session = sessionRecord(body.id)
       const target = normalizeRemotePath(String(body.path ?? ''), session.info.home)
-      await removeRemote(sftp, target)
+      await withSftp(session, (sftp) => removeRemote(sftp, target))
       json(res, 200, { ok: true })
       return
     }
     case 'upload': {
-      const session = sessionFor(body.id)
-      const sftp = await getSftp(session)
+      const session = sessionRecord(body.id)
       const localPath = path.resolve(expandHome(String(body.localPath ?? '')))
       const remotePath = normalizeRemotePath(String(body.remotePath ?? ''), session.info.home)
-      const bytes = await new Promise((resolve, reject) => {
-        sftp.fastPut(localPath, remotePath, (error) => {
-          if (error) reject(new Error(error.message))
-          else fsp.stat(localPath).then((s) => resolve(s.size)).catch(() => resolve(0))
-        })
-      })
+      const bytes = await withSftp(
+        session,
+        (sftp) =>
+          new Promise((resolve, reject) => {
+            sftp.fastPut(localPath, remotePath, (error) => {
+              if (error) reject(new Error(error.message))
+              else fsp.stat(localPath).then((s) => resolve(s.size)).catch(() => resolve(0))
+            })
+          }),
+      )
       json(res, 200, bytes)
       return
     }
     case 'download': {
-      const session = sessionFor(body.id)
-      const sftp = await getSftp(session)
+      const session = sessionRecord(body.id)
       const remotePath = normalizeRemotePath(String(body.remotePath ?? ''), session.info.home)
       const localPath = path.resolve(expandHome(String(body.localPath ?? '')))
       await fsp.mkdir(path.dirname(localPath), { recursive: true })
-      const bytes = await new Promise((resolve, reject) => {
-        sftp.fastGet(remotePath, localPath, (error) => {
-          if (error) reject(new Error(error.message))
-          else fsp.stat(localPath).then((s) => resolve(s.size)).catch(() => resolve(0))
-        })
-      })
+      const bytes = await withSftp(
+        session,
+        (sftp) =>
+          new Promise((resolve, reject) => {
+            sftp.fastGet(remotePath, localPath, (error) => {
+              if (error) reject(new Error(error.message))
+              else fsp.stat(localPath).then((s) => resolve(s.size)).catch(() => resolve(0))
+            })
+          }),
+      )
       json(res, 200, bytes)
       return
     }

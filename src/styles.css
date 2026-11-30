@@ -7674,3 +7674,54 @@ input[type='range'] {
 .home-quick-grid .home-tile {
   padding: 10px 12px;
 }
+
+/* A closed session keeps its log readable; this bar is the explicit way back. */
+.term-reconnect-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated, var(--surface-2));
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+/* Opt-in password saving: a checkbox with an explicit risk note. */
+.conn-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-input, rgba(255, 255, 255, 0.02));
+  cursor: pointer;
+}
+.conn-check input {
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+.conn-check span {
+  display: grid;
+  gap: 3px;
+}
+.conn-check b {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.conn-check small {
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-3);
+}

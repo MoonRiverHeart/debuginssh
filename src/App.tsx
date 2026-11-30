@@ -34,6 +34,14 @@ import { Settings } from './components/Settings'
 import { Keys, Proxies, Sessions } from './components/Misc'
 import { Toast } from './components/ui'
 import { BridgeDialog, type BridgeState } from './components/BridgeDialog'
+import {
+  clearSavedPasswords,
+  forgetPassword,
+  getSavedPassword,
+  hasSavedPassword,
+  savePassword,
+  savedPasswordCount,
+} from './secrets'
 
 const LOCAL_CONNECTION: Connection = {
   id: 'local',
@@ -110,6 +118,7 @@ export default function App() {
     connection: Connection
     resolve: (auth: AuthInput | null) => void
   } | null>(null)
+  const [savedPasswordTotal, setSavedPasswordTotal] = useState(() => savedPasswordCount())
   const authRef = useRef<Record<string, AuthInput>>({})
   const connectionsFileRef = useRef<HTMLInputElement>(null)
 
@@ -267,16 +276,23 @@ export default function App() {
   )
 
   const requestAuth = useCallback(
-    (connection: Connection) => {
+    async (connection: Connection) => {
       if (!canConnect()) {
         setBridgeOpen(true)
-        return Promise.resolve<AuthInput | null>(null)
+        return null
+      }
+      /* A password the person chose to save is the quick-connect path: skip
+         the dialog and log in with it. If it is rejected, the terminal calls
+         onAuthFailed, which forgets it and asks again next time. */
+      if (connection.auth === 'password') {
+        const saved = await getSavedPassword(connection.id)
+        if (saved) return { kind: 'password', password: saved } as AuthInput
       }
       return new Promise<AuthInput | null>((resolve) => {
         setCredential({ connection, resolve })
       })
     },
-    [showToast],
+    [],
   )
 
   const openTerminal = useCallback(
@@ -288,10 +304,12 @@ export default function App() {
         setActiveId(existing.id)
         return existing.id
       }
-      const auth = await requestAuth(conn)
-      if (!auth) return undefined
+      /* Telnet has no pre-shared credential: the server asks for a login at
+         the prompt, so the text goes straight into the terminal. */
+      const auth = conn.type === 'Telnet' ? undefined : await requestAuth(conn)
+      if (conn.type !== 'Telnet' && !auth) return undefined
       const id = `term-${conn.id}-${Date.now()}`
-      authRef.current[id] = auth
+      if (auth) authRef.current[id] = auth
       const tab: Tab = {
         id,
         kind: 'terminal',
@@ -304,6 +322,48 @@ export default function App() {
       return id
     },
     [requestAuth, tabs],
+  )
+
+  /* Double-clicking a closed tab reconnects it in place. A fresh session id
+     makes the old terminal unmount (and release its dead session) before the
+     new one connects, so a late disconnect cannot race the new login. */
+  const reconnectTab = useCallback(
+    async (id: string) => {
+      const tab = tabs.find((item) => item.id === id)
+      if (!tab || tab.kind !== 'terminal' || tab.status !== 'closed') return
+      const local = tab.connectionId === LOCAL_CONNECTION.id
+      const conn = local ? LOCAL_CONNECTION : connections.find((c) => c.id === tab.connectionId)
+      if (!local && !conn) return
+      const target = conn as Connection
+      /* The old tab still holds the credentials it connected with; reuse them
+         so double-click reconnects without asking again. */
+      const auth =
+        local || target.type === 'Telnet'
+          ? undefined
+          : authRef.current[id] ?? (await requestAuth(target))
+      if (!local && target.type !== 'Telnet' && !auth) return
+      const nextId = local
+        ? `term-local-${Date.now()}`
+        : `term-${target.id}-${Date.now()}`
+      if (auth) authRef.current[nextId] = auth
+      setTabs((prev) =>
+        prev.map((item) =>
+          item.id === id ? { ...item, id: nextId, status: 'connecting' } : item,
+        ),
+      )
+      setActiveId((current) => (current === id ? nextId : current))
+      showToast(`正在重新连接 ${tab.title}…`)
+    },
+    [connections, requestAuth, showToast, tabs],
+  )
+
+  const handleAuthFailed = useCallback(
+    (connectionId: string) => {
+      forgetPassword(connectionId)
+      setSavedPasswordTotal(savedPasswordCount())
+      showToast('保存的密码被服务器拒绝，已清除；请重新连接并输入密码')
+    },
+    [showToast],
   )
 
   const openLocalTerminal = useCallback(
@@ -620,6 +680,10 @@ export default function App() {
         onHistorySeedUsed={() => setHistorySeed(null)}
         onRecord={(entry) => setHistory((prev) => appendCommandHistory(prev, entry))}
         onToast={showToast}
+        onReconnect={() => void reconnectTab(tab.id)}
+        onAuthFailed={() => {
+          if (!local && conn) handleAuthFailed(conn.id)
+        }}
       />
     )
   }
@@ -695,6 +759,7 @@ export default function App() {
             onSelect={setActiveId}
             onClose={closeTab}
             onAdd={addTab}
+            onReconnect={reconnectTab}
             onOpenSettings={() => setSettingsOpen(true)}
           />
           <div className="tab-content">
@@ -797,6 +862,12 @@ export default function App() {
           }}
           onClose={() => setSettingsOpen(false)}
           onClearHistory={() => setHistory([])}
+          savedPasswordCount={savedPasswordTotal}
+          onClearSavedPasswords={() => {
+            clearSavedPasswords()
+            setSavedPasswordTotal(0)
+            showToast('已清除全部保存的密码')
+          }}
           onToast={showToast}
         />
       ) : null}

@@ -7,23 +7,27 @@ type Mode = 'key' | 'password' | 'agent'
 
 export function CredentialDialog({
   connection,
+  saved = false,
   onCancel,
   onSubmit,
 }: {
   connection: Connection
+  saved?: boolean
   onCancel: () => void
-  onSubmit: (auth: AuthInput, keyPath?: string) => void
+  onSubmit: (auth: AuthInput, keyPath: string | undefined, remember: boolean) => void
 }) {
   const [mode, setMode] = useState<Mode>(connection.auth === 'password' ? 'password' : 'key')
   const [keyPath, setKeyPath] = useState(connection.keyPath || '~/.ssh/id_ed25519')
   const [passphrase, setPassphrase] = useState('')
   const [password, setPassword] = useState('')
+  const [remember, setRemember] = useState(false)
 
   useEffect(() => {
     setMode(connection.auth === 'password' ? 'password' : 'key')
     setKeyPath(connection.keyPath || '~/.ssh/id_ed25519')
     setPassphrase('')
     setPassword('')
+    setRemember(false)
   }, [connection])
 
   const canSubmit = mode === 'password' ? password.length > 0 : mode === 'key' ? keyPath.trim().length > 0 : true
@@ -31,14 +35,15 @@ export function CredentialDialog({
   function submit() {
     if (!canSubmit) return
     if (mode === 'password') {
-      onSubmit({ kind: 'password', password }, keyPath.trim() || undefined)
+      onSubmit({ kind: 'password', password }, keyPath.trim() || undefined, remember)
     } else if (mode === 'key') {
       onSubmit(
         { kind: 'key', keyPath: keyPath.trim(), passphrase: passphrase || undefined },
         keyPath.trim(),
+        false,
       )
     } else {
-      onSubmit({ kind: 'agent' }, keyPath.trim() || undefined)
+      onSubmit({ kind: 'agent' }, keyPath.trim() || undefined, false)
     }
   }
 
@@ -131,18 +136,39 @@ export function CredentialDialog({
             ) : null}
 
             {mode === 'password' ? (
-              <label className="conn-field" style={{ marginTop: 14 }}>
-                <span>密码</span>
-                <input
-                  autoFocus
-                  type="password"
-                  autoComplete="off"
-                  value={password}
-                  placeholder="输入服务器密码"
-                  onChange={(event) => setPassword(event.target.value)}
-                  onKeyDown={(event) => { if (event.key === 'Enter') submit() }}
-                />
-              </label>
+              <>
+                <label className="conn-field" style={{ marginTop: 14 }}>
+                  <span>密码</span>
+                  <input
+                    autoFocus
+                    type="password"
+                    autoComplete="off"
+                    value={password}
+                    placeholder="输入服务器密码"
+                    onChange={(event) => setPassword(event.target.value)}
+                    onKeyDown={(event) => { if (event.key === 'Enter') submit() }}
+                  />
+                </label>
+                <label className="conn-check">
+                  <input
+                    type="checkbox"
+                    checked={remember}
+                    onChange={(event) => setRemember(event.target.checked)}
+                  />
+                  <span>
+                    <b>记住密码，下次直接连接</b>
+                    <small>
+                      使用本机随机密钥加密后保存在这个浏览器里；能防误看，但不能防本机上
+                      有权限的程序。私人设备再勾选。
+                    </small>
+                  </span>
+                </label>
+                {saved ? (
+                  <div className="conn-foot-hint" style={{ marginTop: 8 }}>
+                    这台设备已经保存了此连接的密码，连接时会自动使用；可在设置 → 安全里清除。
+                  </div>
+                ) : null}
+              </>
             ) : null}
 
             {mode === 'agent' ? (
@@ -152,7 +178,7 @@ export function CredentialDialog({
             ) : null}
 
             <div className="conn-foot-hint" style={{ marginTop: 14 }}>
-              凭据只用于本次连接，不会写入浏览器存储或配置文件。
+              凭据只在连接时使用；只有勾选“记住密码”才会保存密码。
             </div>
           </section>
         </div>

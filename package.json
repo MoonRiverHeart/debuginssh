@@ -1,7 +1,7 @@
 {
   "name": "debuginssh",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "DebugInSSH — a focused SSH workspace for connections, terminal logs, commands and file transfer.",
   "scripts": {
@@ -11,7 +11,8 @@
     "tauri": "tauri",
     "app": "npm run build && node bridge/server.mjs",
     "bridge": "node bridge/server.mjs",
-    "service": "npm run build && cd local-service && cargo build --release"
+    "service": "npm run build && cd local-service && cargo build --release",
+    "test": "node --experimental-strip-types --test test/term.test.ts test/secrets.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",

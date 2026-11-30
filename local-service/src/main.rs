@@ -166,6 +166,8 @@ fn handle(mut request: Request, state: &Arc<ssh::AppState>, port: u16) {
                     "ssh": true,
                     "sftp": true,
                     "shell": true,
+                    "localShell": true,
+                    "telnet": true,
                     "platform": std::env::consts::OS,
                     "native": true
                 }),
@@ -259,8 +261,100 @@ fn dispatch(route: &str, body: &Value, state: &Arc<ssh::AppState>) -> Result<Val
             ssh::close_shell(state, string(body, "id").as_str());
             Ok(json!({ "ok": true }))
         }
+        "session/state" => {
+            let id = string(body, "id");
+            let connected = ssh::session_state(state, id.as_str()).unwrap_or(false);
+            let shell = state
+                .shells
+                .lock()
+                .map(|values| values.contains_key(&id))
+                .unwrap_or(false);
+            Ok(json!({ "connected": connected, "shell": shell }))
+        }
+        "local/shell/open" => {
+            let cols = body.get("cols").and_then(Value::as_u64).unwrap_or(120) as u32;
+            let rows = body.get("rows").and_then(Value::as_u64).unwrap_or(32) as u32;
+            let result = ssh::open_local_shell(state, string(body, "id").as_str(), cols, rows)?;
+            Ok(serde_json::to_value(result).map_err(|error| error.to_string())?)
+        }
+        "local/shell/read" => {
+            let seq = body.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let rev = body.get("rev").and_then(Value::as_u64).unwrap_or(0);
+            let timeout = body.get("timeout").and_then(Value::as_u64).unwrap_or(20_000);
+            let result = ssh::read_local_shell(
+                state,
+                string(body, "id").as_str(),
+                seq,
+                rev,
+                timeout,
+            )?;
+            Ok(serde_json::to_value(result).map_err(|error| error.to_string())?)
+        }
+        "local/shell/write" => {
+            ssh::write_local_shell(state, string(body, "id").as_str(), string(body, "data").as_str())?;
+            Ok(json!({ "ok": true }))
+        }
+        "local/shell/resize" => {
+            let cols = body.get("cols").and_then(Value::as_u64).unwrap_or(120) as u32;
+            let rows = body.get("rows").and_then(Value::as_u64).unwrap_or(32) as u32;
+            ssh::resize_local_shell(state, string(body, "id").as_str(), cols, rows)?;
+            Ok(json!({ "ok": true }))
+        }
+        "local/shell/close" => {
+            ssh::close_local_shell(state, string(body, "id").as_str());
+            Ok(json!({ "ok": true }))
+        }
+        "telnet/open" => {
+            let cols = body.get("cols").and_then(Value::as_u64).unwrap_or(120) as u32;
+            let rows = body.get("rows").and_then(Value::as_u64).unwrap_or(32) as u32;
+            let port = body.get("port").and_then(Value::as_u64).unwrap_or(23) as u16;
+            ssh::open_telnet(
+                state,
+                string(body, "id").as_str(),
+                string(body, "host").as_str(),
+                port,
+                cols,
+                rows,
+            )?;
+            Ok(json!({ "ok": true, "banner": "Telnet" }))
+        }
+        "telnet/read" => {
+            let seq = body.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let rev = body.get("rev").and_then(Value::as_u64).unwrap_or(0);
+            let timeout = body.get("timeout").and_then(Value::as_u64).unwrap_or(20_000);
+            let result = ssh::read_telnet(
+                state,
+                string(body, "id").as_str(),
+                seq,
+                rev,
+                timeout,
+            )?;
+            Ok(serde_json::to_value(result).map_err(|error| error.to_string())?)
+        }
+        "telnet/write" => {
+            ssh::write_telnet(state, string(body, "id").as_str(), string(body, "data").as_str())?;
+            Ok(json!({ "ok": true }))
+        }
+        "telnet/resize" => {
+            let cols = body.get("cols").and_then(Value::as_u64).unwrap_or(120) as u32;
+            let rows = body.get("rows").and_then(Value::as_u64).unwrap_or(32) as u32;
+            ssh::resize_telnet(state, string(body, "id").as_str(), cols, rows)?;
+            Ok(json!({ "ok": true }))
+        }
+        "telnet/close" => {
+            ssh::close_telnet(state, string(body, "id").as_str());
+            Ok(json!({ "ok": true }))
+        }
+        "telnet/state" => {
+            let id = string(body, "id");
+            let connected = ssh::telnet_state(state, id.as_str()).unwrap_or(false);
+            Ok(json!({ "connected": connected, "shell": true }))
+        }
         "disconnect" => {
-            ssh::disconnect(state, string(body, "id").as_str());
+            let id = string(body, "id");
+            ssh::disconnect(state, id.as_str());
+            ssh::close_local_shell(state, id.as_str());
+            ssh::close_telnet(state, id.as_str());
             Ok(json!({ "ok": true }))
         }
         "list" => {

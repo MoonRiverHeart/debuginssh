@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { APP_VERSION } from '../version'
 import {
   Check,
   ChevronDown,
@@ -13,11 +14,14 @@ import {
   X,
 } from 'lucide-react'
 import {
+  AUTO_CHECK_UPDATES_DEFAULT,
+  BASIC_LOGGING_ENABLED_DEFAULT,
   clampTerminalFont,
   clampTerminalFontWeight,
   COMMAND_HISTORY_LIMIT,
   COMMAND_HISTORY_UI_LIMIT,
   COMMAND_SEND_SELECTED_LIMIT,
+  DIAGNOSTIC_LOG_DEFAULTS_VERSION,
   IDLE_LOCK_MINUTES_ALLOWED,
   KEEPALIVE_INTERVAL_DEFAULT,
   KEEPALIVE_MAX_MISSES_DEFAULT,
@@ -25,6 +29,7 @@ import {
   MONITORING_METRIC_LABELS,
   MONITORING_METRIC_ORDER,
   moveOverviewSection,
+  normalizeDiagnosticLogDefaultsVersion,
   normalizePort,
   OVERVIEW_SECTION_DESCRIPTIONS,
   OVERVIEW_SECTION_LABELS,
@@ -166,6 +171,8 @@ export function Settings({
   onLockNow,
   onClose,
   onClearHistory,
+  savedPasswordCount,
+  onClearSavedPasswords,
   onToast,
 }: {
   theme: 'dark' | 'light'
@@ -183,13 +190,17 @@ export function Settings({
   onLockNow: () => void
   onClose: () => void
   onClearHistory: () => void
+  savedPasswordCount: number
+  onClearSavedPasswords: () => void
   onToast: (text: string) => void
 }) {
   const [customFont, setCustomFont] = useState(false)
   const [fontDraft, setFontDraft] = useState(String(fontSize))
-  const [keepaliveEnabled, setKeepaliveEnabled] = useState<boolean>(() =>
-    loadState('keepaliveEnabled', true),
-  )
+  const [keepaliveEnabled, setKeepaliveEnabled] = useState<boolean>(() => {
+    /* Native zero interval means "off"; reflect that in the toggle. */
+    const storedInterval = loadState('keepaliveInterval', KEEPALIVE_INTERVAL_DEFAULT)
+    return loadState('keepaliveEnabled', true) && Number(storedInterval) > 0
+  })
   const [interval, setIntervalValue] = useState<number>(() =>
     loadState('keepaliveInterval', KEEPALIVE_INTERVAL_DEFAULT),
   )
@@ -218,6 +229,15 @@ export function Settings({
   )
   const [defaultsOpen, setDefaultsOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() =>
+    loadState('autoCheckUpdates', AUTO_CHECK_UPDATES_DEFAULT),
+  )
+  const [basicLogging, setBasicLogging] = useState<boolean>(() =>
+    loadState('basicLoggingEnabled', BASIC_LOGGING_ENABLED_DEFAULT),
+  )
+  const diagnosticVersion = normalizeDiagnosticLogDefaultsVersion(
+    loadState('diagnosticLogDefaultsVersion', DIAGNOSTIC_LOG_DEFAULTS_VERSION),
+  )
 
   const keepalive = resolveKeepalive(keepaliveEnabled, interval, misses)
   const reconnect = resolveReconnectPolicy(reconnectOn, attempts, initialDelay, maxDelay)
@@ -233,6 +253,14 @@ export function Settings({
   useEffect(() => {
     saveState('keepaliveMisses', keepalive.maxMisses)
   }, [keepalive.maxMisses])
+
+  useEffect(() => {
+    saveState('autoCheckUpdates', autoCheckUpdates)
+  }, [autoCheckUpdates])
+
+  useEffect(() => {
+    saveState('basicLoggingEnabled', basicLogging)
+  }, [basicLogging])
 
   useEffect(() => {
     saveState('reconnectEnabled', reconnectOn)
@@ -906,9 +934,29 @@ export function Settings({
                 </button>
               </div>
             </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>保存的密码</span>
+                <small>默认不保存；连接时勾选“记住密码”才会加密保存在本机</small>
+              </div>
+              <div className="setting-inline-value">
+                <span className="mono">{savedPasswordCount} 个</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost tiny danger-text"
+                  disabled={savedPasswordCount === 0}
+                  onClick={() => {
+                    onClearSavedPasswords()
+                  }}
+                >
+                  <Trash2 size={12} /> 清除
+                </button>
+              </div>
+            </div>
             <div className="setting-note">
               <Lock size={12} /> 原版只接受 0 / 1 / 2 / 3 / 5 / 10 / 20 / 30 / 60 / 90 / 120 / 150 / 180
-              分钟，其他值归一为 0；锁屏密码至少 8 位并校验大小写字母。锁屏密码只用于本机校验，不写入浏览器存储。
+              分钟，其他值归一为 0；锁屏密码至少 8 位并校验大小写字母。保存的密码用本机随机密钥
+              AES-GCM 加密，能防误看，但不能防本机上有权限的程序。
             </div>
           </section>
 
@@ -945,6 +993,65 @@ export function Settings({
                   <Trash2 size={12} /> 清空
                 </button>
               </div>
+            </div>
+          </section>
+
+          <section className="setting-group">
+            <div className="setting-group-head">
+              <h3>诊断与更新</h3>
+              <span>原版默认 · 日志格式 v{diagnosticVersion}</span>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>自动检查更新</span>
+                <small>autoCheckUpdates（UiPreferences +0x75f），原版默认开启</small>
+              </div>
+              <div className="choice-grid two inline-choices">
+                <button
+                  type="button"
+                  className={`choice-tile compact ${autoCheckUpdates ? 'on' : ''}`}
+                  aria-pressed={autoCheckUpdates}
+                  onClick={() => setAutoCheckUpdates(true)}
+                >
+                  开启
+                </button>
+                <button
+                  type="button"
+                  className={`choice-tile compact ${!autoCheckUpdates ? 'on' : ''}`}
+                  aria-pressed={!autoCheckUpdates}
+                  onClick={() => setAutoCheckUpdates(false)}
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>基础诊断日志</span>
+                <small>basicLoggingEnabled（UiPreferences +0x75e），原版默认开启</small>
+              </div>
+              <div className="choice-grid two inline-choices">
+                <button
+                  type="button"
+                  className={`choice-tile compact ${basicLogging ? 'on' : ''}`}
+                  aria-pressed={basicLogging}
+                  onClick={() => setBasicLogging(true)}
+                >
+                  开启
+                </button>
+                <button
+                  type="button"
+                  className={`choice-tile compact ${!basicLogging ? 'on' : ''}`}
+                  aria-pressed={!basicLogging}
+                  onClick={() => setBasicLogging(false)}
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+            <div className="setting-note">
+              诊断日志默认版本存在 UiPreferences +0x76a，原版默认为 2；归一化函数
+              0x19e3d90 会把 0 和 1 迁移成 2，更高版本原样保留。
             </div>
           </section>
 
@@ -999,7 +1106,7 @@ export function Settings({
                 </div>
                 <div>
                   <span>构建版本</span>
-                  <b>DebugInSSH v1.0.0</b>
+                  <b>DebugInSSH v{APP_VERSION}</b>
                 </div>
                 <p>
                   连接、命令历史与设置保存在这台设备的浏览器存储中；密码和私钥口令只在连接时使用，不会保存。

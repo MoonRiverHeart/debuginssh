@@ -8,6 +8,7 @@ export function TabBar({
   onSelect,
   onClose,
   onAdd,
+  onReconnect,
   onOpenSettings,
 }: {
   tabs: Tab[]
@@ -15,6 +16,7 @@ export function TabBar({
   onSelect: (id: string) => void
   onClose: (id: string) => void
   onAdd: () => void
+  onReconnect?: (id: string) => void
   onOpenSettings: () => void
 }) {
   return (
@@ -28,6 +30,16 @@ export function TabBar({
             tabIndex={0}
             className={`tab ${tab.id === activeId ? 'active' : ''}`}
             onClick={() => onSelect(tab.id)}
+            onDoubleClick={() => {
+              if (tab.kind === 'terminal' && tab.status === 'closed' && onReconnect) {
+                onReconnect(tab.id)
+              }
+            }}
+            title={
+              tab.kind === 'terminal' && tab.status === 'closed'
+                ? `${tab.title}（已断开，双击重新连接）`
+                : tab.title
+            }
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') onSelect(tab.id)
             }}

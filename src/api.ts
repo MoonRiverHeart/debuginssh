@@ -57,6 +57,8 @@ export interface BridgeInfo {
   version?: string
   native?: boolean
   shell?: boolean
+  localShell?: boolean
+  telnet?: boolean
 }
 
 export interface ShellRead {
@@ -87,6 +89,17 @@ export function runtimeMode(): RuntimeMode {
    one-shot exec, so the terminal falls back to that. */
 export function shellSupported(): boolean {
   return isDesktop || (runtime === 'bridge' && bridgeMeta.shell === true)
+}
+
+/* The local terminal used to be one-shot exec. The native helper and the Node
+   companion can both keep a local shell process alive, which is what makes
+   PowerShell and interactive programs behave like a terminal. */
+export function localShellSupported(): boolean {
+  return isDesktop || (runtime === 'bridge' && bridgeMeta.localShell === true)
+}
+
+export function telnetSupported(): boolean {
+  return isDesktop || (runtime === 'bridge' && bridgeMeta.telnet === true)
 }
 
 export function bridgeBase(): string {
@@ -159,6 +172,8 @@ async function checkOne(base: string): Promise<boolean> {
       ok?: boolean
       ssh?: boolean
       shell?: boolean
+      localShell?: boolean
+      telnet?: boolean
       app?: string
       version?: string
       native?: boolean
@@ -169,6 +184,8 @@ async function checkOne(base: string): Promise<boolean> {
         version: data.version,
         native: data.native === true,
         shell: data.shell === true,
+        localShell: data.localShell === true,
+        telnet: data.telnet === true,
       }
       return true
     }
@@ -223,6 +240,18 @@ const ENDPOINTS: Record<string, string> = {
   ssh_shell_write: '/api/shell/write',
   ssh_shell_resize: '/api/shell/resize',
   ssh_shell_close: '/api/shell/close',
+  ssh_session_state: '/api/session/state',
+  local_shell_open: '/api/local/shell/open',
+  local_shell_read: '/api/local/shell/read',
+  local_shell_write: '/api/local/shell/write',
+  local_shell_resize: '/api/local/shell/resize',
+  local_shell_close: '/api/local/shell/close',
+  telnet_open: '/api/telnet/open',
+  telnet_read: '/api/telnet/read',
+  telnet_write: '/api/telnet/write',
+  telnet_resize: '/api/telnet/resize',
+  telnet_close: '/api/telnet/close',
+  telnet_state: '/api/telnet/state',
   ssh_disconnect: '/api/disconnect',
   ssh_list: '/api/list',
   local_list: '/api/local/list',
@@ -299,6 +328,39 @@ export const backend = {
   resizeShell: (id: string, cols: number, rows: number) =>
     invoke<{ ok: boolean }>('ssh_shell_resize', { id, cols, rows }),
   closeShell: (id: string) => invoke<{ ok: boolean }>('ssh_shell_close', { id }),
+  sessionState: (id: string) =>
+    invoke<{ connected: boolean; shell: boolean }>('ssh_session_state', { id }),
+  openLocalShell: (id: string, cols: number, rows: number) =>
+    invoke<{ ok: boolean; reused: boolean; shell?: string }>('local_shell_open', {
+      id,
+      cols,
+      rows,
+    }),
+  readLocalShell: (id: string, seq: number, rev: number, timeout: number) =>
+    invoke<ShellRead>('local_shell_read', { id, seq, rev, timeout }),
+  writeLocalShell: (id: string, data: string) =>
+    invoke<{ ok: boolean }>('local_shell_write', { id, data }),
+  resizeLocalShell: (id: string, cols: number, rows: number) =>
+    invoke<{ ok: boolean }>('local_shell_resize', { id, cols, rows }),
+  closeLocalShell: (id: string) =>
+    invoke<{ ok: boolean }>('local_shell_close', { id }),
+  telnetOpen: (id: string, host: string, port: number, cols: number, rows: number) =>
+    invoke<{ ok: boolean; banner?: string; latency_ms?: number }>('telnet_open', {
+      id,
+      host,
+      port,
+      cols,
+      rows,
+    }),
+  readTelnet: (id: string, seq: number, rev: number, timeout: number) =>
+    invoke<ShellRead>('telnet_read', { id, seq, rev, timeout }),
+  writeTelnet: (id: string, data: string) =>
+    invoke<{ ok: boolean }>('telnet_write', { id, data }),
+  resizeTelnet: (id: string, cols: number, rows: number) =>
+    invoke<{ ok: boolean }>('telnet_resize', { id, cols, rows }),
+  closeTelnet: (id: string) => invoke<{ ok: boolean }>('telnet_close', { id }),
+  telnetState: (id: string) =>
+    invoke<{ connected: boolean; shell: boolean }>('telnet_state', { id }),
   disconnect: (id: string) => invoke<{ ok: boolean }>('ssh_disconnect', { id }),
   listRemote: (id: string, path: string) =>
     invoke<DirListing>('ssh_list', { id, path }),
