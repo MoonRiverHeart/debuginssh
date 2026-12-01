@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import {
   ArrowRightLeft,
   ChevronDown,
@@ -42,7 +42,7 @@ type OpenKey = 'file' | 'view' | 'window' | 'help' | 'tools' | 'sheet' | null
 const TOOLS: { id: PageId; label: string; desc: string; icon: typeof LayoutGrid }[] = [
   { id: 'commands', label: '快捷命令', desc: '保存常用命令，一键填入终端', icon: SquareTerminal },
   { id: 'keys', label: '密钥管理', desc: '查看本机密钥与指纹', icon: KeyRound },
-  { id: 'proxies', label: '代理与隧道', desc: 'SOCKS5、HTTP 与 SSH 隧道', icon: Shield },
+  { id: 'proxies', label: '代理', desc: 'SOCKS5 与 HTTP CONNECT', icon: Shield },
   { id: 'sessions', label: '后台会话', desc: '查看仍在运行的长任务', icon: RotateCw },
 ]
 
@@ -71,6 +71,38 @@ export function TopBar(props: TopBarProps) {
   const [open, setOpen] = useState<OpenKey>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const toolsRef = useRef<HTMLDivElement>(null)
+  const dragCleanup = useRef<(() => void) | null>(null)
+
+  useEffect(() => () => dragCleanup.current?.(), [])
+
+  /* The title bar drags only after the pointer really moves; a plain click
+     stays free for the double-click to maximize/restore (#52). Tauri's
+     only maximizes on double-click and cannot restore,
+     so the attribute is gone and this handler owns both gestures. */
+  function beginTitlebarDrag(event: ReactMouseEvent<HTMLElement>) {
+    if (event.button !== 0) return
+    const target = event.target as HTMLElement
+    if (target.closest('button, a, input, select, textarea, .menu-root')) return
+    const startX = event.clientX
+    const startY = event.clientY
+    let started = false
+    const cleanup = () => {
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', cleanup)
+      if (dragCleanup.current === cleanup) dragCleanup.current = null
+    }
+    const onMove = (move: MouseEvent) => {
+      if (started) return
+      if (Math.abs(move.clientX - startX) + Math.abs(move.clientY - startY) <= 4) return
+      started = true
+      cleanup()
+      void startWindowDrag()
+    }
+    dragCleanup.current?.()
+    dragCleanup.current = cleanup
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', cleanup)
+  }
 
   useEffect(() => {
     function onDown(e: MouseEvent) {
@@ -143,19 +175,21 @@ export function TopBar(props: TopBarProps) {
 
       <div
         className="top-brand"
-        data-tauri-drag-region
-        onMouseDown={(event) => {
-          if (event.button === 0) void startWindowDrag()
+        onMouseDown={beginTitlebarDrag}
+        onDoubleClick={(event) => {
+          if ((event.target as HTMLElement).closest('button, a')) return
+          event.preventDefault()
+          props.onMaximize()
         }}
       >
-        <span className="brand-logo" aria-hidden data-tauri-drag-region>
+        <span className="brand-logo" aria-hidden>
           <Terminal size={15} strokeWidth={2.2} />
         </span>
-        <span className="brand-name" data-tauri-drag-region>DebugInSSH</span>
-        <span className="brand-version" data-tauri-drag-region>v{APP_VERSION}</span>
+        <span className="brand-name">DebugInSSH</span>
+        <span className="brand-version">v{APP_VERSION}</span>
       </div>
 
-      <span className="titlebar-sep nav-sep" aria-hidden data-tauri-drag-region />
+      <span className="titlebar-sep nav-sep" aria-hidden />
 
       <nav className="topnav" aria-label="主导航">
         {navButton('home', '概览', LayoutGrid)}
@@ -203,7 +237,7 @@ export function TopBar(props: TopBarProps) {
         {navButton('settings', '设置', Settings)}
       </nav>
 
-      <span className="titlebar-sep nav-sep" aria-hidden data-tauri-drag-region />
+      <span className="titlebar-sep nav-sep" aria-hidden />
 
       <div className="menu-root">
         <button
@@ -316,9 +350,10 @@ export function TopBar(props: TopBarProps) {
 
       <div
         className="titlebar-drag"
-        data-tauri-drag-region
-        onMouseDown={(event) => {
-          if (event.button === 0) void startWindowDrag()
+        onMouseDown={beginTitlebarDrag}
+        onDoubleClick={(event) => {
+          event.preventDefault()
+          props.onMaximize()
         }}
       />
 
@@ -358,11 +393,11 @@ export function TopBar(props: TopBarProps) {
           <button type="button" className="nav-backdrop" aria-label="关闭导航" onClick={close} />
           <div className="topnav-sheet" role="dialog" aria-label="导航">
             <div className="sheet-brand">
-              <span className="brand-logo" aria-hidden data-tauri-drag-region>
+              <span className="brand-logo" aria-hidden>
                 <Terminal size={16} strokeWidth={2.2} />
               </span>
-              <span className="brand-name" data-tauri-drag-region>DebugInSSH</span>
-              <span className="brand-version" data-tauri-drag-region>v{APP_VERSION}</span>
+              <span className="brand-name">DebugInSSH</span>
+              <span className="brand-version">v{APP_VERSION}</span>
             </div>
             <nav className="sheet-nav" aria-label="主导航">
               <button

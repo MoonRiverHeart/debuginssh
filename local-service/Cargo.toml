@@ -1,6 +1,6 @@
 [package]
 name = "debuginssh-local"
-version = "1.2.3"
+version = "1.2.4"
 edition = "2021"
 description = "DebugInSSH local companion: serves the web app and its SSH/SFTP bridge on loopback"
 license = "MIT"

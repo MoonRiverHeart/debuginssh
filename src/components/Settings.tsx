@@ -40,6 +40,7 @@ import {
   KEEPALIVE_INTERVAL_DEFAULT,
   KEEPALIVE_MAX_MISSES_DEFAULT,
   MONITORING_DEFAULT_INTERVAL_SECONDS,
+  MONITORING_INTERVAL_CHOICES,
   MONITORING_METRIC_LABELS,
   MONITORING_METRIC_ORDER,
   moveOverviewSection,
@@ -76,6 +77,7 @@ import {
 } from '../mechanics'
 import { loadState, saveState } from '../storage'
 import {
+  AI_BEAUTIFY_TIMEOUT_DEFAULT,
   AI_COMMAND_DEFAULT,
   AI_TIMEOUT_DEFAULT,
   AI_TIMEOUT_MAX,
@@ -85,6 +87,7 @@ import {
   TERMINAL_LINE_HEIGHT_MAX,
   TERMINAL_LINE_HEIGHT_MIN,
   TERMINAL_LINE_HEIGHT_PRESETS,
+  clampAiTimeout,
   clampBackgroundBlur,
   clampBackgroundOpacity,
   clampLineHeight,
@@ -103,7 +106,7 @@ const UPDATE_CHANNEL_LABELS: Record<UpdateChannel, { title: string; note: string
   beta: { title: 'Beta', note: '原版默认' },
   stable: { title: 'Stable', note: '稳定版' },
 }
-const MONITORING_INTERVAL_PRESETS = [1, 2, 5, 10]
+const MONITORING_INTERVAL_PRESETS = MONITORING_INTERVAL_CHOICES
 const INTERVAL_PRESETS = [15, 30, 60, 120]
 const MISS_PRESETS = [2, 3, 5, 8]
 const RECONNECT_INITIAL_PRESETS = [500, 1000, 2000, 5000]
@@ -298,7 +301,7 @@ export function Settings({
     String(loadState('defaultPort', 22)),
   )
   const [defaultPath, setDefaultPath] = useState<string>(() =>
-    loadState('defaultRemotePath', '~'),
+    loadState('defaultRemotePath', ''),
   )
   const [defaultsOpen, setDefaultsOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -373,7 +376,7 @@ export function Settings({
   }, [defaultPort])
 
   useEffect(() => {
-    saveState('defaultRemotePath', defaultPath || '~')
+    saveState('defaultRemotePath', defaultPath)
   }, [defaultPath])
 
   async function pickBackground(file: File) {
@@ -1086,9 +1089,9 @@ export function Settings({
               <div className="setting-inline">
                 <div className="setting-inline-label">
                   <span>采样间隔</span>
-                  <small>默认 1 秒 · 当前每 {monitoring.intervalSeconds}s</small>
+                  <small>默认 1 秒 · 原生只接受 1/5/15/30/60 秒 · 当前每 {monitoring.intervalSeconds}s</small>
                 </div>
-                <div className="choice-grid four inline-choices">
+                <div className="choice-grid five inline-choices">
                   {MONITORING_INTERVAL_PRESETS.map((seconds) => (
                     <button
                       type="button"
@@ -1153,9 +1156,9 @@ export function Settings({
               label="默认远程路径"
               value={defaultPath}
               mono
-              placeholder="~"
-              hint="打开文件传输时先进入这里"
-              onSave={(next) => setDefaultPath(next || '~')}
+              placeholder="留空 = 按协议"
+              hint="留空按原版 initial_remote_path_for_profile（0x1e53200）：SSH「.」/ FTP「/」/ Telnet 空"
+              onSave={(next) => setDefaultPath(next.trim())}
             />
             </> : null}
           </section>
@@ -1253,8 +1256,10 @@ export function Settings({
             </div>
             <div className="setting-inline">
               <div className="setting-inline-label">
-                <span>超时</span>
-                <small>{AI_TIMEOUT_MIN}–{AI_TIMEOUT_MAX} 秒；超时会中止本次分析</small>
+                <span>分析超时</span>
+                <small>
+                  读取日志并给出排查建议，默认 {AI_TIMEOUT_DEFAULT} 秒；{AI_TIMEOUT_MIN}–{AI_TIMEOUT_MAX} 秒
+                </small>
               </div>
               <div className="setting-inline-value">
                 <label className="mini-field">
@@ -1263,14 +1268,43 @@ export function Settings({
                     type="number"
                     min={AI_TIMEOUT_MIN}
                     max={AI_TIMEOUT_MAX}
-                    value={ai.timeoutSeconds}
+                    value={ai.analyzeTimeoutSeconds}
                     className="mono"
                     onChange={(event) => {
                       const value = Number(event.target.value)
                       if (Number.isFinite(value)) {
                         onAiChange({
                           ...ai,
-                          timeoutSeconds: Math.round(Math.min(AI_TIMEOUT_MAX, Math.max(AI_TIMEOUT_MIN, value))),
+                          analyzeTimeoutSeconds: clampAiTimeout(value, ai.analyzeTimeoutSeconds),
+                        })
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>美化超时</span>
+                <small>
+                  重新排版长日志通常更慢，默认 {AI_BEAUTIFY_TIMEOUT_DEFAULT} 秒；{AI_TIMEOUT_MIN}–{AI_TIMEOUT_MAX} 秒
+                </small>
+              </div>
+              <div className="setting-inline-value">
+                <label className="mini-field">
+                  <span>秒</span>
+                  <input
+                    type="number"
+                    min={AI_TIMEOUT_MIN}
+                    max={AI_TIMEOUT_MAX}
+                    value={ai.beautifyTimeoutSeconds}
+                    className="mono"
+                    onChange={(event) => {
+                      const value = Number(event.target.value)
+                      if (Number.isFinite(value)) {
+                        onAiChange({
+                          ...ai,
+                          beautifyTimeoutSeconds: clampAiTimeout(value, ai.beautifyTimeoutSeconds),
                         })
                       }
                     }}

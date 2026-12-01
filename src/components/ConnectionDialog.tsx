@@ -11,13 +11,21 @@ import {
 } from 'lucide-react'
 import type { Connection, ProxyRule } from '../types'
 import {
+  CONNECTION_DEFAULT_GROUP,
+  DEVICE_MODES,
+  DEVICE_MODE_LABELS,
+  hasProxyJumpConflict,
+  initialRemotePath,
   MAX_JUMP_HOSTS,
   MONITORING_DEFAULT_INTERVAL_SECONDS,
   MONITORING_DEFAULT_METRICS,
   MONITORING_METRIC_ORDER,
   monitoringEnabledForProfile,
+  normalizeDeviceMode,
   normalizeJumpHost,
   parseJumpHosts,
+  PROXY_JUMP_CONFLICT_MESSAGE,
+  PROXY_KIND_LABELS,
   RECONNECT_MODE_DEFAULT,
 } from '../mechanics'
 import {
@@ -47,9 +55,11 @@ function makeInitial(initial: Connection | null): Connection {
       port: normalizeStoredPort(loadState('defaultPort', 22)),
       username: 'deploy',
       type: 'SSH/SFTP',
-      group: '默认分组',
+      group: CONNECTION_DEFAULT_GROUP,
       note: '',
-      remotePath: '~',
+      /* initial_remote_path_for_profile (0x1e53200): a saved global default
+         seeds the profile; blank means the native per-type path. */
+      remotePath: initialRemotePath('SSH/SFTP', loadState('defaultRemotePath', '')),
       auth: 'key',
       keyPath: '~/.ssh/id_ed25519',
       status: 'idle',
@@ -97,6 +107,7 @@ export function ConnectionDialog({
   // be monitored, and exec must be available.
   const monitoringSupported = monitoringEnabledForProfile({
     type: form.type === 'SSH/SFTP' ? 'ssh' : form.type.toLowerCase(),
+    deviceMode: form.deviceMode,
     enableExecChannel: true,
     enableResourceMonitoring: true,
   })
@@ -112,10 +123,19 @@ export function ConnectionDialog({
             ? 21
             : 22
         : current.port
+      /* Follow the native per-type path while the field still holds the old
+         type's default; a custom path is kept as typed. */
+      const oldDefault = initialRemotePath(current.type, '')
+      const nextPath =
+        current.remotePath.trim() === '' || current.remotePath.trim() === oldDefault
+          ? initialRemotePath(type, '')
+          : current.remotePath
       return {
         ...current,
         type,
         port: nextPort,
+        remotePath: nextPath,
+        deviceMode: normalizeDeviceMode(type, current.deviceMode),
         /* Telnet logs in at its own prompt and FTP has no key auth; only an
            SSH profile keeps the key/password choice (#21). */
         auth: type === 'SSH/SFTP' ? current.auth : 'password',
@@ -137,8 +157,19 @@ export function ConnectionDialog({
       ? `最多 ${MAX_JUMP_HOSTS} 跳，当前 ${jumpEntries.length} 跳`
       : ''
 
+  /* resolve_ssh_route refuses a proxy plus jump hosts on the same SSH profile. */
+  const proxyJumpConflict = hasProxyJumpConflict({
+    type: form.type,
+    proxyId: form.proxyId,
+    jumpHosts: jumpEntries,
+  })
+
   function save() {
     if (jumpError) return
+    if (proxyJumpConflict) {
+      onToast(PROXY_JUMP_CONFLICT_MESSAGE)
+      return
+    }
     const name = form.name.trim() || form.host.trim() || '未命名连接'
     const host = form.host.trim() || 'example.com'
     /* Issue #27: 0 is stored as "use the protocol default" instead of being
@@ -154,6 +185,9 @@ export function ConnectionDialog({
       port,
       jumpHosts,
       proxyId: form.proxyId || undefined,
+      group: form.group.trim() || CONNECTION_DEFAULT_GROUP,
+      remotePath: form.remotePath.trim(),
+      deviceMode: normalizeDeviceMode(form.type, form.deviceMode),
       auth: authMode === 'ssh' ? form.auth : 'password',
     })
   }
@@ -488,18 +522,45 @@ export function ConnectionDialog({
                     <option value="">不使用代理</option>
                     {proxies.map((proxy) => (
                       <option key={proxy.id} value={proxy.id}>
-                        {proxy.name} · {proxy.kind} · {proxy.host}:{proxy.port}
+                        {proxy.name} · {PROXY_KIND_LABELS[proxy.kind]} · {proxy.host}:{proxy.port}
                       </option>
                     ))}
                   </select>
                 </label>
+                {authMode === 'ssh' ? (
+                  <label className="conn-field">
+                    <span>设备模式</span>
+                    <select
+                      value={form.deviceMode ?? ''}
+                      onChange={(e) =>
+                        set(
+                          'deviceMode',
+                          (e.target.value || undefined) as Connection['deviceMode'],
+                        )
+                      }
+                    >
+                      <option value="">不指定</option>
+                      {DEVICE_MODES.map((mode) => (
+                        <option key={mode} value={mode}>
+                          {DEVICE_MODE_LABELS[mode]} · {mode}
+                        </option>
+                      ))}
+                    </select>
+                    <small className="conn-foot-hint">
+                      仅 SSH 保存；原版 0x1e53390 只接受 server / network-device
+                    </small>
+                  </label>
+                ) : null}
                 <label className="conn-field">
                   <span>远程路径</span>
                   <input
                     value={form.remotePath}
-                    placeholder="~"
+                    placeholder={initialRemotePath(form.type, '') || '留空'}
                     onChange={(e) => set('remotePath', e.target.value)}
                   />
+                  <small className="conn-foot-hint">
+                    留空按原生默认：SSH「.」/ FTP「/」/ Telnet 空（0x1e53200）
+                  </small>
                 </label>
                 <label className="conn-field">
                   <span>备注</span>
@@ -518,10 +579,13 @@ export function ConnectionDialog({
                     <>
                       资源监控：默认开启 · 每 {MONITORING_DEFAULT_INTERVAL_SECONDS}s ·{' '}
                       {MONITORING_DEFAULT_METRICS.length}/{MONITORING_METRIC_ORDER.length} 项
-                      <span style={{ color: 'var(--text-4)' }}> · 网络设备与关闭 exec 通道的配置不受监控</span>
+                      <span style={{ color: 'var(--text-4)' }}> · 关闭 exec 通道的配置不受监控</span>
                     </>
                   ) : (
-                    <>资源监控：此连接类型不启用（原生只对 ssh 类型生效）</>
+                    <>
+                      资源监控：此配置不启用（原生只对 ssh 类型生效，且
+                      deviceMode=network-device 时不启用）
+                    </>
                   )}
                 </div>
               </div>

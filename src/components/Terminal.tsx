@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
@@ -34,11 +35,14 @@ import {
   COMMAND_HISTORY_LIMIT,
   COMMAND_HISTORY_UI_LIMIT,
   LOG_LEVELS,
+  REMOTE_COMMAND_MAX_BYTES,
   TERMINAL_OUTPUT_DROP_PREFIX,
   TERMINAL_OUTPUT_RESYNC_NOTICE,
   TERMINAL_OUTPUT_WARN_INTERVAL_MS,
   capTerminalOutput,
   terminalOutputDropNotice,
+  truncateNetworkDeviceOutput,
+  validateRemoteCommand,
   type TerminalRenderer,
 } from '../mechanics'
 import { CommandText, RichText } from '../format'
@@ -55,6 +59,7 @@ import {
   buildLogUnits,
   filterTerminalLines,
   isCommandEcho,
+  lastSentence,
   createStagedEntry,
   filterLogUnits,
   filterStagedEntries,
@@ -166,6 +171,13 @@ function AnalysisPanel({
   onRetry?: () => void
   onCopy: () => void
 }) {
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const tail = result.status === 'done' ? lastSentence(result.text) : ''
+  useEffect(() => {
+    if (result.status !== 'done') return
+    const body = bodyRef.current
+    if (body) body.scrollTop = body.scrollHeight
+  }, [result.status, result.text])
   return (
     <div className={`unit-analysis ${result.status} ${result.mode}`}>
       <div className="unit-analysis-head">
@@ -217,8 +229,16 @@ function AnalysisPanel({
       ) : result.status === 'error' ? (
         <pre className="unit-analysis-text error">{result.text}</pre>
       ) : (
-        <div className="unit-analysis-md" data-testid="ai-markdown">
-          <MarkdownView text={result.text} />
+        <div className="unit-analysis-body">
+          <div className="unit-analysis-md" data-testid="ai-markdown" ref={bodyRef}>
+            <MarkdownView text={result.text} />
+          </div>
+          {tail && result.text.length > tail.length + 40 ? (
+            <div className="unit-analysis-last" title="AI 回复的最后一句">
+              <span>最后一句</span>
+              <p>{tail}</p>
+            </div>
+          ) : null}
         </div>
       )}
     </div>
@@ -333,6 +353,8 @@ export function TerminalView({
   const [filterIndex, setFilterIndex] = useState(-1)
   const [filterHistoryAll, setFilterHistoryAll] = useState(false)
   const [collapsedUnits, setCollapsedUnits] = useState<Set<string>>(new Set())
+  const [timelineIndex, setTimelineIndex] = useState<number | null>(null)
+  const [timelineHover, setTimelineHover] = useState<number | null>(null)
   const [unitQuery, setUnitQuery] = useState('')
   const [stagingOpen, setStagingOpen] = useState(false)
   const [stagingQuery, setStagingQuery] = useState('')
@@ -757,9 +779,9 @@ export function TerminalView({
       }
     }
 
-    async function startChannel() {
-      shellSeq.current = 0
-      shellRev.current = 0
+    async function startChannel(start?: { seq: number; rev: number }) {
+      shellSeq.current = start?.seq ?? 0
+      shellRev.current = start?.rev ?? 0
       setShellMode(true)
       appendSystem(
         isTelnet
@@ -784,11 +806,78 @@ export function TerminalView({
           let shellReady = false
           const size = measureTerminalSize(scrollRef.current)
           ptySize.current = size
+          let shellSeqStart = 0
+          let shellRevStart = 0
           if (localShellSupported()) {
             try {
               const opened = await backend.openLocalShell(sessionId, size.cols, size.rows)
               shellName = opened.shell || ''
-              shellReady = true
+              /* A PTY can open and still be one-way (issue #50): Windows
+                 PowerShell under ConPTY, or an older companion, may accept
+                 input but never return output, leaving every unit at “0 行”.
+                 Probe it with `echo PTY_OK`. The echoed command line is
+                 `echo PTY_OK`, so only the shell's real answer is exactly
+                 `PTY_OK`; silence means we fall back to one-shot execution. */
+              await backend.writeLocalShell(sessionId, 'echo PTY_OK\r')
+              let seq = 0
+              let rev = 0
+              let answered = false
+              const probeLines: string[] = []
+              let probeTail = ''
+              const deadline = Date.now() + 4000
+              while (!cancelled && Date.now() < deadline) {
+                const chunk = await backend.readLocalShell(
+                  sessionId,
+                  seq,
+                  rev,
+                  Math.max(250, deadline - Date.now()),
+                )
+                seq = chunk.seq
+                rev = chunk.rev
+                probeLines.push(...chunk.lines)
+                probeTail = chunk.tail
+                /* A PTY may prefix the output with OSC title sequences
+                   (`ESC ] 2 ; … BEL`), so compare after the same cleaning the
+                   log uses; the echoed command line still reads
+                   `echo PTY_OK`, never exactly `PTY_OK`. */
+                if (
+                  chunk.lines.some((line) => cleanShellText(line).trim() === 'PTY_OK') ||
+                  cleanShellText(chunk.tail).trim() === 'PTY_OK'
+                ) {
+                  answered = true
+                  break
+                }
+                if (chunk.closed) break
+              }
+              if (cancelled) return
+              if (answered) {
+                shellReady = true
+                shellSeqStart = seq
+                shellRevStart = rev
+                /* Show the shell's own banner/prompt, but not the probe. */
+                const visible = probeLines.filter((line) => {
+                  const text = cleanShellText(line).trim()
+                  /* The prompt may be on the same line as the echoed probe
+                     (`➜ ~ echo PTY_OK`), so drop that whole line too. */
+                  return (
+                    text !== '' &&
+                    text !== 'PTY_OK' &&
+                    !(text.length <= 140 && text.endsWith('echo PTY_OK'))
+                  )
+                })
+                if (visible.length) {
+                  appendShellChunk(
+                    visible,
+                    cleanShellText(probeTail).trim() === 'PTY_OK' ? '' : probeTail,
+                  )
+                }
+              } else {
+                backend.closeLocalShell(sessionId).catch(() => undefined)
+                appendSystem(
+                  '本机 Shell 没有返回测试输出，已改为逐条执行命令；输出仍会显示在这里。',
+                  'WARN',
+                )
+              }
             } catch (error) {
               appendSystem(`本机 Shell 启动失败，已改为逐条执行：${errorText(error)}`, 'WARN')
             }
@@ -802,7 +891,7 @@ export function TerminalView({
             appendSystem(
               `本地 Shell 已就绪${shellName ? ` · ${shellName}` : ''} · 命令由本机 ${navigator.platform || '系统'} 执行`,
             )
-            await startChannel()
+            await startChannel({ seq: shellSeqStart, rev: shellRevStart })
           } else {
             appendSystem(`本地 Shell 已就绪 · 命令由本机 ${navigator.platform || '系统'} 逐条执行`)
           }
@@ -1038,10 +1127,24 @@ export function TerminalView({
   }
 
   async function runCommand(raw: string) {
-    const command = raw.trim()
-    /* In a live shell an empty line is meaningful: it answers programs that
-       ask to press Enter. Outside it, there is nothing to execute. */
-    if (!command && !shellMode) return
+    const checked = validateRemoteCommand(raw)
+    const command = checked.value
+    /* The native validator (0x2856310) trims, refuses empty input and accepts
+       at most 0x10000 bytes. An interactive shell may legitimately send an
+       empty line (to answer a prompt), so only the byte cap applies there. */
+    if (!checked.ok && checked.bytes > REMOTE_COMMAND_MAX_BYTES) {
+      const message = checked.error || ''
+      onToast(message)
+      appendSystem(message, 'ERROR')
+      return
+    }
+    if (!shellMode && !checked.ok) {
+      if (checked.bytes === 0) return
+      const message = checked.error || ''
+      onToast(message)
+      appendSystem(message, 'ERROR')
+      return
+    }
     if (!booted) {
       onToast('连接尚未就绪')
       return
@@ -1276,7 +1379,9 @@ export function TerminalView({
     }))
     openResult(id)
     try {
-      const result = await backend.aiAnalyze(prompt, ai.command, ai.timeoutSeconds)
+      const timeoutSeconds =
+        mode === 'beautify' ? ai.beautifyTimeoutSeconds : ai.analyzeTimeoutSeconds
+      const result = await backend.aiAnalyze(prompt, ai.command, timeoutSeconds)
       setAiResults((prev) => ({
         ...prev,
         [id]: {
@@ -1321,7 +1426,18 @@ export function TerminalView({
         return
       }
     }
-    void analyze(base, buildAiPrompt(unit, hostLabel), 'AI 分析', 'analyze', base)
+    let prompt = buildAiPrompt(unit, hostLabel)
+    /* truncate_network_device_output (0x28566a0) keeps the last 64 KiB of a
+       network-device transcript on a UTF-8 boundary; apply the same cut when a
+       Telnet unit is handed to the AI. */
+    if (isTelnet) {
+      const output = truncateNetworkDeviceOutput(unitPlainText(unit))
+      if (output.truncated) {
+        prompt = buildAiPromptFromText(unit.command, output.text, hostLabel)
+        onToast('网络设备输出超过 64 KiB，已只把最后 64 KiB 发给 AI')
+      }
+    }
+    void analyze(base, prompt, 'AI 分析', 'analyze', base)
   }
 
   function openBeautify(unit: LogUnit) {
@@ -1993,29 +2109,6 @@ export function TerminalView({
         </button>
       </div>
 
-      {visibleUnits.length > 1 ? (
-        <div className="unit-timeline" aria-label="命令时间线" data-testid="unit-timeline">
-          <span className="unit-timeline-caption">命令时间线</span>
-          <div className="unit-timeline-rail">
-            {visibleUnits.map((unit, index) => (
-              <button
-                type="button"
-                key={unit.id}
-                className={`unit-timeline-node ${unit.status}`}
-                title={`${unit.time} · ${unit.command || '会话开始'}`}
-                onClick={() => focusUnit(unit.id)}
-              >
-                <span className="unit-timeline-index">{index + 1}</span>
-                <span className="unit-timeline-copy">
-                  <b>{unit.command || '会话开始'}</b>
-                  <small>{unit.time}</small>
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-      ) : null}
-
       <div className={`terminal-main ${showHistory && historyPinned ? 'with-pinned' : ''}`}>
         {showHistory && historyPinned ? historyPanel : null}
         <div
@@ -2286,7 +2379,11 @@ export function TerminalView({
                     })}
                     {screenText === null && unit.lines.length === 0 ? (
                       <div className="unit-empty">
-                        {unit.command && !query ? '命令已执行，没有输出。' : '没有匹配这一过滤条件的输出'}
+                        {unit.command && !query
+                          ? unit.id === currentUnitId.current && (shellMode || running)
+                            ? '命令已发送，正在等待终端输出…'
+                            : '命令已执行，没有输出。'
+                          : '没有匹配这一过滤条件的输出'}
                       </div>
                     ) : null}
                     {activeEntry ? (
@@ -2382,6 +2479,80 @@ export function TerminalView({
           ) : null}
           <div ref={bottomRef} />
         </div>
+
+        {visibleUnits.length > 1 ? (
+          <nav
+            className="unit-timeline"
+            aria-label="命令时间线：上下方向键选择，回车跳到对应命令"
+            data-testid="unit-timeline"
+            tabIndex={0}
+            onKeyDown={(event) => {
+              if (!visibleUnits.length) return
+              const at = timelineIndex ?? (event.key === 'ArrowUp' ? 0 : visibleUnits.length - 1)
+              let next = at
+              if (event.key === 'ArrowDown') next = Math.min(visibleUnits.length - 1, at + 1)
+              else if (event.key === 'ArrowUp') next = Math.max(0, at - 1)
+              else if (event.key === 'Home') next = 0
+              else if (event.key === 'End') next = visibleUnits.length - 1
+              else if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                if (timelineIndex !== null && visibleUnits[timelineIndex]) {
+                  focusUnit(visibleUnits[timelineIndex].id)
+                }
+                return
+              } else return
+              event.preventDefault()
+              setTimelineIndex(next)
+              focusUnit(visibleUnits[next].id)
+            }}
+          >
+            <div className="unit-timeline-rail" onMouseLeave={() => setTimelineHover(null)}>
+              {visibleUnits.map((unit, index) => {
+                const shown = timelineHover ?? timelineIndex
+                return (
+                  <button
+                    type="button"
+                    key={unit.id}
+                    className={`unit-timeline-tick ${unit.status} ${shown === index ? 'selected' : ''}`}
+                    aria-label={`第 ${index + 1} 个命令 · ${unit.time} · ${unit.command || '会话开始'}`}
+                    aria-pressed={shown === index}
+                    onMouseEnter={() => setTimelineHover(index)}
+                    onFocus={() => setTimelineHover(index)}
+                    onBlur={() => setTimelineHover(null)}
+                    onClick={() => {
+                      setTimelineIndex(index)
+                      focusUnit(unit.id)
+                    }}
+                  >
+                    <span />
+                  </button>
+                )
+              })}
+            </div>
+            {(() => {
+              const shown = timelineHover ?? timelineIndex
+              if (shown === null || !visibleUnits[shown]) return null
+              const unit = visibleUnits[shown]
+              return (
+                <div
+                  className="unit-timeline-tip"
+                  role="tooltip"
+                  style={{ top: `${((shown + 0.5) / visibleUnits.length) * 100}%` }}
+                >
+                  <span className="unit-timeline-tip-time">{unit.time}</span>
+                  <b>{unit.command || '会话开始'}</b>
+                  <small>
+                    {unit.status === 'failed'
+                      ? '有错误'
+                      : unit.status === 'running'
+                        ? '执行中'
+                        : `${unit.lines.length} 行`}
+                  </small>
+                </div>
+              )
+            })()}
+          </nav>
+        ) : null}
 
         {stagingOpen ? (
           <aside className="staging-panel" role="dialog" aria-label="暂存区">

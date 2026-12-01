@@ -2432,3 +2432,242 @@ checks. The result uses the same saved-result map and Markdown panel.
 | #49 | 记住密码的勾选值没有传到 `savePassword()` | 凭据提交回调接收 `remember` 并写入本机加密存储，重启后自动读取 | `src/App.tsx`、`src/secrets.ts` |
 
 验证：`npm test` **55/55** 通过；`npm run build` 通过。Windows 弹窗、Tauri 原生拖动/关闭和 PWA 覆盖安装需要真实的 Windows/Tauri/PWA 环境，当前 Linux 沙箱只做了代码与构建层验证，发布后由 Windows/Linux CI 安装包继续覆盖。
+
+## 28. 本次反编译：远程命令上限、网络设备输出、采样间隔与特权密码
+
+本次用 Deep 模式重新打开 `/bin/fileterm`
+（sha256 `d719a114…b32820`），按“字符串 → 引用 → 函数”的顺序读取了
+`services::action_review` 和 `sessions::ssh::session` 里的四个函数。它们
+都是重建版实际用到、但此前只写了近似值或没有落地的规则。
+
+### 28.1 本次读取的函数
+
+| 函数 | 地址 | 大小 | 用途 |
+| --- | --- | --- | --- |
+| `validate_remote_exec_command` | `0x2856310` | 88 条指令 | 远程命令去空白、空命令报错、64 KiB 上限 |
+| `truncate_network_device_output` | `0x28566a0` | 70 条指令 | 网络设备输出只留最后 64 KiB，按 UTF-8 边界切 |
+| `resource_monitoring_interval_seconds` | `0x27e2c50` | 24 条指令 | 采样间隔只接受 1/5/15/30/60 秒 |
+| `validate_privileged_password` | `0x28561d0` | 83 条指令 | 特权命令密码 1–4096 字节、拒绝控制字符 |
+| `truncate_characters` | `0x293c9d0` | 39 行伪代码 | 按字符数截断并追加 `" … [line truncated]"` |
+
+### 28.2 远程命令：去空白、拒绝空串、最多 65536 字节（`0x2856310`）
+
+`validate_remote_exec_command` 的入参是命令的 `&str`（指针 + 字节长度），
+返回 `Result<String, String>`。它先用 `trim_matches(is_whitespace)` 去掉首尾
+空白：
+
+```text
+0x2856326  call trim_matches(is_whitespace)
+0x285632b  mov  r14, rdx          ; 去空白后的字节长度
+0x285634b  test r14, r14
+0x285634e  je   0x28563e7         ; 空串 -> 错误
+```
+
+空串的错误消息由两段 16 字节直接写入，共 32 字节：
+
+```text
+0x28563fc  movups xmm0, [0x402990]   ; "ust not be empty"
+0x2856407  movups xmm0, [0x402980]   ; "Remote command m"
+```
+
+即 **`Remote command must not be empty`**。
+
+长度检查在 `0x285637f`：
+
+```text
+0x285637f  cmp r14, 0x10000       ; 65536 字节
+0x2856386  jbe 0x285642e          ; <= 65536 -> 接受
+```
+
+超过上限时，格式化参数 `0x3f9fc0` 是一个 u64 **64**，格式串在
+`0x3c3666`（`0x3c3667` 是 27 字节的 `"Remote command exceeds the "`
+前缀），拼出的完整消息是：
+
+> **`Remote command exceeds the 64 KiB limit`**
+
+接受路径（`0x285642e`）把**去空白后的**命令写回 `Result`，并把标签置为
+`-1`（`Ok`），所以原版执行的是 trim 之后的命令，不是原始输入。
+
+重建版规则：`validateRemoteCommand()` 用 UTF-8 字节数（不是 JS 的
+`length`）比较；`65536` 字节接受，`65537` 拒绝；空串和纯空白拒绝。
+
+### 28.3 网络设备输出：只保留最后 64 KiB（`0x28566a0`）
+
+`truncate_network_device_output` 接收一段输出字符串，长度在 `+0x10`：
+
+```text
+0x28566ae  mov  rax, [rsi+0x10]   ; 字节长度
+0x28566b2  cmp  rax, 0x10001
+0x28566b8  jae  truncate           ; >= 65537 才截断
+0x28566d3  lea  r12, [rax-0x10000] ; 从 len-65536 开始
+0x28566de  mov  r15d, 0x10000      ; 最多 65536 字节
+0x28566f0  cmp  byte [rbx+r12], 0xbf
+0x28566f5  jg   found              ; 有符号比较：ASCII/首字节处停
+0x28566f7  inc  r12 / dec r15      ; 0x80..0xBF 续字节跳过
+```
+
+注意 `jg` 是**有符号**跳转：`0x80..0xBF`（续字节）为负，`0x00..0x7F`
+和 `0xC0..0xFF` 为正。所以它跳过的正是 UTF-8 续字节，结果从完整字符开始。
+`+0x18` 的返回值字节是“已截断”标志（0 = 未截断，1 = 截断）。
+
+重建版规则：`truncateNetworkDeviceOutput()` 用 `TextEncoder` 取最后
+65536 字节，再跳过 `(byte & 0xC0) === 0x80` 的续字节；结果不会出现
+`�`。Telnet 单元送到 AI 分析时使用这段文本，并在截断时提示
+“网络设备输出超过 64 KiB，已只把最后 64 KiB 发给 AI”。
+
+### 28.4 采样间隔：只接受 1/5/15/30/60 秒（`0x27e2c50`）
+
+这是本次最重要的修正。`resource_monitoring_interval_seconds` 不是范围
+钳制，而是精确集合：
+
+```text
+0x27e2c54  lea rdi, [0x1455260]      ; 33 字节的 profile 键
+0x27e2c5b  mov esi, 0x21
+0x27e2c60  call 读 profile
+0x27e2c73  cmp byte [rcx], 2         ; 必须是数字
+0x27e2c85  cmp rcx, 0x3c             ; > 60 -> 默认
+0x27e2c8b  mov rdx, 0x1000000040008022
+0x27e2c95  bt  rdx, rcx              ; 位图测试
+0x27e2c99  jae default               ; 位为 0 -> 默认
+0x27e2c9b  mov rax, rcx              ; 接受原值
+```
+
+`0x1000000040008022` 的置位下标是 **1、5、15、30、60**（已用逐位展开
+核对）。默认值在函数开头 `eax = 1`，所以：
+
+- `1, 5, 15, 30, 60` → 原样返回；
+- `0, 2, 3, 10, 20, 45, 61, 120, 负数` → **1**，不是邻近档位；
+- 超过 60 的检查在 `bt` 之前，`61` 也不会碰巧命中 60 位。
+
+重建版规则：`MONITORING_INTERVAL_CHOICES = [1, 5, 15, 30, 60]`，
+`normalizeMonitoringInterval()` 只接受这五个值，其余（含 `NaN`、
+`Infinity`）都归一为 1。设置页的五个档位与原生集合一致，原来多出来的
+2 秒和 10 秒已删除。
+
+### 28.5 特权命令密码：1–4096 字节，拒绝控制字符（`0x28561d0`）
+
+```text
+0x28561d4  lea rax, [rdx-0x1001]
+0x28561db  cmp rax, 0xffffffffffffefff
+0x28561e1  ja  scan                  ; 长度 1..4096 才进入扫描
+0x2856263  cmp eax, 0x20
+0x2856266  jae ok                    ; 拒绝 C0（< 0x20）
+0x28562e0  add eax, -0x7f
+0x28562e3  cmp eax, 0x21
+0x28562e6  jae ok                    ; 拒绝 0x7f..0x9f（DEL + C1）
+```
+
+长度 0 或大于 4096 都落到同一错误；错误文本在 `0x145af0c`，44 字节：
+
+> **`Privileged command password input is invalid`**
+
+重建版规则：`validatePrivilegedPassword()` 检查 1–4096 字节，并用
+`/[\u0000-\u001f\u007f-\u009f]/` 拒绝 C0/DEL/C1。该函数作为原生规则
+导出并有测试；重建版目前没有“特权命令密码”输入框，所以还没有接到某个
+具体表单上，避免把 sudo 密码规则误用到 SSH 登录密码。
+
+### 28.6 附带确认：按字符截断的后缀（`0x293c9d0`）
+
+`truncate_characters` 用 `chars().take(n)` 截断，超出时追加 21 字节：
+
+```text
+0x14d3d2f: 20 e2 80 a6 20 5b 6c 69 6e 65 20 74 72 75 6e 63 61 74 65 64 5d
+           " … [line truncated]"
+```
+
+后缀是原版的原文，但每个调用点传入的 `n` 没有在本次恢复出来，所以没有
+替换重建版 `AI_PROMPT_MAX_CHARS = 60000` 的猜测值；这一点记录在
+§28.8。
+
+### 28.7 本次对构建的改动
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/mechanics.ts` | 新增 `MONITORING_INTERVAL_CHOICES`（1/5/15/30/60）、`normalizeMonitoringInterval` 精确集合；新增 `REMOTE_COMMAND_MAX_BYTES`、`validateRemoteCommand`、两条原文错误；新增 `truncateNetworkDeviceOutput`；新增 `validatePrivilegedPassword` |
+| `src/components/Settings.tsx` | 采样间隔档位改为原生五档，五列网格，注释写明“原生只接受 1/5/15/30/60 秒” |
+| `src/components/Terminal.tsx` | 提交命令前走 `validateRemoteCommand`：>64 KiB 拒绝并显示原文错误，exec 模式空串不执行；交互式 shell 仍允许空行回车；Telnet 单元送 AI 前按 64 KiB 保留尾部 |
+| `bridge/server.mjs` | `/api/exec` 增加同样的 trim / 空串 / 65536 字节校验，超限返回 400 与原文错误 |
+| `test/mechanics.test.ts` | 四条新测试：采样集合与位图、远程命令边界（65536 接受 / 65537 拒绝 / 中文按字节）、64 KiB UTF-8 尾部切分、密码长度与控制字符 |
+
+### 28.8 验证与仍然没有恢复的
+
+验证：
+
+- `npm test` **71/71** 通过（新增 4 条）。
+- `npm run build` 通过，产物 `dist/assets/index-Cd4R_JTT.js`、
+  `index-CVoFfoTr.css`。
+- 静态检查产物里包含 `Remote command exceeds the 64 KiB limit`、
+  `Remote command must not be empty` 和五个采样档位。
+
+仍然没有恢复的：
+
+- `truncate_characters` 各调用点传入的字符上限（`n`）没有定位到；因此
+  AI 提示词的 60000 字符上限仍是重建版的保护值，不是原生常量。
+- `/api/shell/write`、本地服务的 PTY 写入没有加 64 KiB 限制：原版的
+  `validate_remote_exec_command` 是给一次性远程命令（action review /
+  MCP）用的，交互式 PTY 写入走的是另一条路径，本次没有读到它的上限。
+- `local-service`（Rust 本地服务）的 `/api/exec` 还没有同步这条校验；
+  浏览器端和 Node companion 已经拦截，重新打包本地服务后会一致。
+- 网络设备 64 KiB 规则只用在 Telnet 单元的 AI 上下文；原版终端显示队列
+  另有 128 KiB 上限（§25），两者不是同一条规则。
+
+
+## 29. v1.2.4 的五个新报告（#50–#54）
+
+这一节记录的是重建版自身的回归修复，不是从原二进制新恢复的常量。
+
+### 29.1 本地终端（#50）
+
+旧流程在 `openLocalShell` 返回成功后就假定 PTY 双向可用；如果 Shell 接受了
+输入却永远不返回输出（或旧版本地服务只开了一个“看起来成功”的终端），每个
+命令单元都会停在 0 行，并显示“命令已执行，没有输出”。
+
+新流程在打开 PTY 后先写一条 `echo PTY_OK\r`，并在 4 秒内轮询
+`local/shell/read`。PTY 可能把 OSC 标题序列（`ESC ] 2 ; … BEL`）和结果放在
+同一行，所以比较前使用与日志相同的 `cleanShellText()`；回显行是
+`echo PTY_OK`（可能带提示符前缀），只有真正的输出才是 `PTY_OK`。探测成功才
+进入持续 Shell；静默或失败时关闭这个 PTY，退回逐条执行（`local_exec`），
+并在终端里写明原因。命令单元在当前单元仍有输出时为“正在等待终端输出…”，
+不再提前断言没有输出。
+
+### 29.2 命令时间线（#51）
+
+原来的横向条带包含序号和命令文字，还会出现横向滚动条。现在改为日志右侧
+26px 的竖向轨道：每个命令一个 3px 细刻度，状态色区分完成 / 有错误 / 执行中，
+不显示任何文字。鼠标点击、↑/↓、Home/End 选择，Enter 跳转；选中或悬停时
+在轨道左侧弹出时间、命令和行数。窄屏轨道缩到 20px。
+
+### 29.3 Windows 标题栏双击（#52）
+
+`data-tauri-drag-region` 的原生双击只会最大化，不会还原；WebView2 还可能在
+`maximize()` 后保留放大前的客户区，直到窗口再次获得焦点。现在拖拽由
+`beginTitlebarDrag` 在指针移动超过 4px 后调用 `window_start_drag`，双击由
+`onDoubleClick` 调用 `window_toggle_maximize`。Rust 端在切换后延迟 120ms
+调用 `set_focus()`，触发窗口重新布局。浏览器里双击仍走浏览器的全屏回退。
+
+### 29.4 AI 超时（#53）
+
+`AiAnalysisSettings` 现在有两个独立字段：
+
+- `analyzeTimeoutSeconds`，默认 180 秒；
+- `beautifyTimeoutSeconds`，默认 300 秒。
+
+旧配置只有一个 `timeoutSeconds` 时，两个字段都继承它；范围仍是 20–900 秒。
+`analyze()` 按 `mode` 选择对应值传给 `ai_analyze`。
+
+### 29.5 AI 最后一句（#54）
+
+`lastSentence()` 从 Markdown 末尾向上找第一条真正的句子：跳过代码围栏、表格行、
+分隔线和标题，去掉链接/强调标记，取该行最后一个句号/问号/感叹号结尾的句子，
+超过 220 字符截断。分析结果面板在完成时滚到底部，并在结果下方固定显示这句
+“最后一句”；短答案不重复显示。DSH 无头模式仍然一次性返回全文，所以这句在
+分析完成时出现，不是逐 token 流式。
+
+### 29.6 验证
+
+- `npm test`：72/72 通过（新增 `lastSentence` 用例，AI 超时迁移用例）。
+- `npm run build`：通过。
+- 浏览器实测：本机 PTY 探测成功，`pwd` 输出 `/home/xiaoshunzhi`，`ls` 输出
+  当前目录；右侧时间线出现 3 个细刻度，点击第二个弹出 `pwd` 和时间。
+- 设置面板实测出现“分析超时（默认 180）”和“美化超时（默认 300）”两个数字框。
+- Windows 双击最大化、真实 Tauri 窗口布局无法在 Linux 沙箱里真机验证。

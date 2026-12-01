@@ -6,6 +6,8 @@
  * screens follow the original's rules instead of invented demo numbers.
  */
 
+import type { ProxyRule } from './types'
+
 /* ── Command history ──────────────────────────────────────────────────────── */
 
 /** command-history.json keeps at most this many entries (0x1f4 in 0x19ede90). */
@@ -69,6 +71,24 @@ export const MONITORING_DEFAULT_ENABLED = true
 export const MONITORING_DEFAULT_INTERVAL_SECONDS = 1
 export const MONITORING_DEFAULT_EXEC_CHANNEL = true
 export const MONITORING_DEFAULT_USE_EMPTY_PASSWORD = false
+
+/**
+ * `resource_monitoring_interval_seconds` at 0x27e2c50 does not clamp to a
+ * range; it accepts exactly five sample intervals and falls back to 1 s for
+ * everything else:
+ *   0x27e2c50  lea rdi, [0x1455260]   ; 33-byte profile key
+ *   0x27e2c85  cmp rcx, 0x3c          ; any value above 60 -> default
+ *   0x27e2c8b  mov rdx, 0x1000000040008022
+ *   0x27e2c95  bt  rdx, rcx           ; bit set = accepted
+ *   0x27e2c99  jae default            ; bit clear -> 1
+ * Bits 1, 5, 15, 30 and 60 are set in that mask, so the accepted values are
+ * exactly 1, 5, 15, 30 and 60 seconds. 2, 10, 45, 61, 0 and negatives all
+ * become 1, never a neighbouring preset.
+ */
+export const MONITORING_INTERVAL_CHOICES = [1, 5, 15, 30, 60] as const
+export const MONITORING_INTERVAL_MAX_SECONDS = 60
+/** The 64-bit mask `bt` tests at 0x27e2c8b. */
+export const MONITORING_INTERVAL_BITMASK = 0x1000000040008022n
 
 /**
  * `default_resource_monitoring_metrics` at 0x19f13d0 builds a 7-entry list,
@@ -148,10 +168,118 @@ export function normalizeMonitoringMetrics(metrics: readonly string[]): string[]
   return MONITORING_METRIC_ORDER.filter((metric) => selected.has(metric))
 }
 
-/** A missing interval reads as the native 1-second default. */
+/** A missing or unsupported interval reads as the native 1-second default. */
 export function normalizeMonitoringInterval(value: number): number {
   const seconds = Math.round(finiteOr(value, MONITORING_DEFAULT_INTERVAL_SECONDS))
-  return seconds >= 1 ? seconds : MONITORING_DEFAULT_INTERVAL_SECONDS
+  return (MONITORING_INTERVAL_CHOICES as readonly number[]).includes(seconds)
+    ? seconds
+    : MONITORING_DEFAULT_INTERVAL_SECONDS
+}
+
+/* ── Remote exec command validation (0x2856310) ───────────────────────────── */
+
+/**
+ * `validate_remote_exec_command` at 0x2856310, read instruction by
+ * instruction:
+ *   0x2856326  call trim_matches(is_whitespace)   ; leading/trailing space
+ *   0x285634b  test r14, r14 / je empty            ; empty after trim
+ *   0x285637f  cmp r14, 0x10000                   ; length in BYTES
+ *   0x2856386  jbe accept                         ; 65536 is accepted
+ * and the two exact messages:
+ *   0x28563fc  movups [0x402990] + 0x2856407 [0x402980]
+ *              -> "Remote command must not be empty" (32 bytes)
+ *   0x285638c  lea rax, [0x3f9fc0] ; format arg
+ *   0x28563a4  lea rsi, [0x3c3666] ; "Remote command exceeds the 64 KiB limit"
+ * The accepted value is the trimmed command, not the raw input.
+ */
+export const REMOTE_COMMAND_MAX_BYTES = 65_536
+export const REMOTE_COMMAND_EMPTY_ERROR = 'Remote command must not be empty'
+export const REMOTE_COMMAND_TOO_LONG_ERROR = 'Remote command exceeds the 64 KiB limit'
+
+export interface RemoteCommandCheck {
+  ok: boolean
+  /** The trimmed command the original would execute. */
+  value: string
+  error?: string
+  bytes: number
+}
+
+export function validateRemoteCommand(raw: string): RemoteCommandCheck {
+  const value = raw.trim()
+  const bytes = utf8ByteLength(value)
+  if (bytes === 0) {
+    return { ok: false, value, error: REMOTE_COMMAND_EMPTY_ERROR, bytes }
+  }
+  if (bytes > REMOTE_COMMAND_MAX_BYTES) {
+    return { ok: false, value, error: REMOTE_COMMAND_TOO_LONG_ERROR, bytes }
+  }
+  return { ok: true, value, bytes }
+}
+
+/* ── Network-device output (0x28566a0) ────────────────────────────────────── */
+
+/**
+ * `truncate_network_device_output` at 0x28566a0 keeps the TAIL of a long
+ * device transcript, not the head:
+ *   0x28566ae  mov rax, [rsi+0x10]   ; string length
+ *   0x28566b2  cmp rax, 0x10001      ; <= 65536 bytes: unchanged
+ *   0x28566b8  jae truncate
+ *   0x28566d3  lea r12, [rax-0x10000]
+ *   0x28566de  mov r15d, 0x10000
+ *   0x28566f0  cmp byte [rbx+r12], 0xbf
+ *   0x28566f5  jg  found             ; signed: ASCII/lead byte stops the scan
+ *   0x28566f7  inc r12 / dec r15     ; continuation (0x80..0xBF) skipped
+ * The result is at most 64 KiB and starts on a UTF-8 character boundary.
+ * The function also returns a "truncated" flag (byte +0x18 = 1).
+ */
+export const NETWORK_DEVICE_OUTPUT_MAX_BYTES = 65_536
+
+export interface NetworkDeviceOutput {
+  text: string
+  truncated: boolean
+  bytes: number
+  keptBytes: number
+}
+
+export function truncateNetworkDeviceOutput(text: string): NetworkDeviceOutput {
+  const bytes = utf8ByteLength(text)
+  if (bytes <= NETWORK_DEVICE_OUTPUT_MAX_BYTES) {
+    return { text, truncated: false, bytes, keptBytes: bytes }
+  }
+  const encoded = new TextEncoder().encode(text)
+  let start = encoded.length - NETWORK_DEVICE_OUTPUT_MAX_BYTES
+  /* Skip continuation bytes so the first kept byte starts a character. */
+  while (start < encoded.length && (encoded[start] & 0xc0) === 0x80) start += 1
+  return {
+    text: new TextDecoder().decode(encoded.subarray(start)),
+    truncated: true,
+    bytes,
+    keptBytes: encoded.length - start,
+  }
+}
+
+/* ── Privileged command password (0x28561d0) ─────────────────────────────── */
+
+/**
+ * `validate_privileged_password` at 0x28561d0 accepts 1..=4096 bytes and
+ * rejects every C0/C1 control character (including DEL):
+ *   0x28561d4  lea rax, [rdx-0x1001] / cmp / ja scan   ; len in 1..4096
+ *   0x2856263  cmp eax, 0x20 / jb reject               ; C0 controls
+ *   0x28562e0  add eax, -0x7f / cmp eax, 0x21 / jae ok ; rejects 0x7f..0x9f
+ * The exact error at 0x145af0c is
+ *   "Privileged command password input is invalid" (44 bytes).
+ */
+export const PRIVILEGED_PASSWORD_MIN_BYTES = 1
+export const PRIVILEGED_PASSWORD_MAX_BYTES = 4096
+export const PRIVILEGED_PASSWORD_ERROR = 'Privileged command password input is invalid'
+
+export function validatePrivilegedPassword(value: string): RemoteCommandCheck {
+  const bytes = utf8ByteLength(value)
+  const control = /[\u0000-\u001f\u007f-\u009f]/.test(value)
+  if (bytes < PRIVILEGED_PASSWORD_MIN_BYTES || bytes > PRIVILEGED_PASSWORD_MAX_BYTES || control) {
+    return { ok: false, value, error: PRIVILEGED_PASSWORD_ERROR, bytes }
+  }
+  return { ok: true, value, bytes }
 }
 
 export interface MonitoringProfileLike {
@@ -239,22 +367,486 @@ export function normalizeJumpHost(spec: string): string | null {
   return value
 }
 
-/* ── Proxy usage guard (0x2965250, message 0x3ccbbc) ──────────────────────── */
+/* ── Proxy profiles (fileterm_lib::services::proxies) ─────────────────────── */
 
-/** How many saved connections still point at this proxy (proxy_usage_info). */
-export function proxyUsageCount(
-  connections: readonly { proxyId?: string }[],
-  proxyId: string,
-): number {
-  return connections.filter((connection) => connection.proxyId === proxyId).length
+/** stores (ProxyPaths::for_app, 0x2916130): proxies.json + proxy-secrets.json. */
+export const PROXY_STORE_FILE = 'proxies.json'
+export const PROXY_SECRETS_FILE = 'proxy-secrets.json'
+/** proxy_usage_info (0x2965250) reads this field from every profile. */
+export const PROXY_USAGE_CONNECTION_FIELD = 'proxyProfileId'
+/** save/delete emit this event after the files are written (0x14d6084). */
+export const PROXY_CHANGED_EVENT = 'proxies:changed'
+
+/**
+ * The only two type strings save (0x29660e0) accepts, compared inline:
+ *   0x296630c  length 4, `cmp dword [type], 0x70747468`      ; "http"
+ *   0x2967a90  length 6, `cmp dword [type], 0x6b636f73`      ; "sock"
+ *              `cmp word [type+4], 0x3573`                  ; "s5"
+ * Anything else returns the error at 0x14d603a.
+ */
+export const PROXY_KINDS = ['socks5', 'http'] as const
+export type ProxyKind = (typeof PROXY_KINDS)[number]
+export const PROXY_KIND_LABELS: Record<ProxyKind, string> = {
+  socks5: 'SOCKS5',
+  http: 'HTTP CONNECT',
+}
+export const PROXY_KIND_COLORS: Record<ProxyKind, string> = {
+  socks5: '#38bdf8',
+  http: '#c084fc',
+}
+/** StoredProxyProfile.port is a u16 at +0x88; 0 is rejected (0x14d6010). */
+export const PROXY_PORT_MIN = 1
+export const PROXY_PORT_MAX = 65535
+
+/**
+ * Exact messages assembled by save (0x29660e0) from .rodata at 0x14d6000:
+ *   name   "请输入代理名称。"                                (0x14d602a, 27 bytes)
+ *   host   "请输入代理服务器地址"                            (0x14d6048, 30 bytes)
+ *   port   "请输入有效的代理端口"                            (0x14d6068, 30 bytes)
+ *   type   "不支持的代理类型，仅支持 SOCKS5 和 HTTP CONNECT" (0x14d6088, 60 bytes)
+ * and by delete (0x2967f60): "要删除的代理不存在" at 0x14667dc.
+ */
+export const PROXY_ERRORS = {
+  name: '请输入代理名称。',
+  host: '请输入代理服务器地址',
+  port: '请输入有效的代理端口',
+  type: '不支持的代理类型，仅支持 SOCKS5 和 HTTP CONNECT',
+  missingOnDelete: '要删除的代理不存在',
+} as const
+
+/**
+ * save compares the stored string exactly against "socks5" and "http".
+ * Legacy rebuild labels are accepted only when hydrating (below).
+ */
+export function normalizeProxyKind(value: unknown): ProxyKind | null {
+  /* save compares the stored bytes exactly: no trim, no case folding. */
+  if (value === 'socks5') return 'socks5'
+  if (value === 'http') return 'http'
+  return null
+}
+
+/** Hydration-only: maps the rebuild's earlier "SOCKS5"/"HTTP CONNECT" labels. */
+export function proxyKindFromLabel(value: unknown): ProxyKind | null {
+  const exact = normalizeProxyKind(value)
+  if (exact) return exact
+  if (typeof value !== 'string') return null
+  const raw = value.trim().toLowerCase()
+  if (raw === 'socks5') return 'socks5'
+  if (raw === 'http') return 'http'
+  if (raw === 'http connect' || raw === 'http-connect') return 'http'
+  if (raw === 'socks') return 'socks5'
+  return null
+}
+
+export interface ProxyInput {
+  id?: string | null
+  name: string
+  kind: string
+  host: string
+  port: number | string
+  username?: string | null
+  password?: string | null
+}
+
+export interface ProxyValidatedInput {
+  name: string
+  kind: ProxyKind
+  host: string
+  port: number
+  username?: string
+  password?: string
+}
+
+export type ProxyValidation =
+  | { ok: true; value: ProxyValidatedInput }
+  | { ok: false; error: string }
+
+/**
+ * Mirrors save (0x29660e0) in native order:
+ *   1. trim the name, reject empty            (0x14d602a)
+ *   2. trim the host, reject empty            (0x14d6048)
+ *   3. reject port 0 (the field is a u16)     (0x14d6068)
+ *   4. accept only "socks5"/"http"            (0x14d603a)
+ * Username and password are Option<String>; an empty one becomes None.
+ * Only name and host are trimmed — the credential strings are stored as typed.
+ */
+export function validateProxyInput(input: ProxyInput): ProxyValidation {
+  const name = String(input.name ?? '').trim()
+  if (!name) return { ok: false, error: PROXY_ERRORS.name }
+  const host = String(input.host ?? '').trim()
+  if (!host) return { ok: false, error: PROXY_ERRORS.host }
+  const port = Number(input.port)
+  if (!Number.isInteger(port) || port < PROXY_PORT_MIN || port > PROXY_PORT_MAX) {
+    return { ok: false, error: PROXY_ERRORS.port }
+  }
+  const kind = normalizeProxyKind(input.kind)
+  if (!kind) return { ok: false, error: PROXY_ERRORS.type }
+  const username =
+    typeof input.username === 'string' && input.username.length > 0 ? input.username : undefined
+  const password =
+    typeof input.password === 'string' && input.password.length > 0 ? input.password : undefined
+  return {
+    ok: true,
+    value: {
+      name,
+      host,
+      port,
+      kind,
+      ...(username ? { username } : {}),
+      ...(password ? { password } : {}),
+    },
+  }
+}
+
+/** now_millis (0x2963e30): SystemTime since the Unix epoch, whole milliseconds. */
+export function proxyNow(now = Date.now()): number {
+  return Math.max(0, Math.floor(Number.isFinite(now) ? now : 0))
+}
+
+/** save builds the id with uuid::Uuid::new_v4().to_string() (0x2aa1c00 call). */
+export function newProxyId(): string {
+  const c = globalThis.crypto
+  if (c && typeof c.randomUUID === 'function') return c.randomUUID()
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (token) => {
+    const value = Math.floor(Math.random() * 16)
+    return (token === 'x' ? value : (value & 0x3) | 0x8).toString(16)
+  })
+}
+
+/** A new profile: id + createdAt + updatedAt all produced by save. */
+export function createProxyRule(
+  input: ProxyValidatedInput,
+  now = Date.now(),
+  id = newProxyId(),
+): ProxyRule {
+  const stamp = proxyNow(now)
+  const base = {
+    id,
+    name: input.name,
+    kind: input.kind,
+    host: input.host,
+    port: input.port,
+    createdAt: stamp,
+    updatedAt: stamp,
+  }
+  return {
+    ...base,
+    ...(input.username ? { username: input.username } : {}),
+  }
 }
 
 /**
- * The native refusal at 0x3ccbbc: "该代理正在被以下 N 个连接使用，请先解绑再删除；".
- * A proxy that is still referenced cannot be deleted.
+ * Editing keeps the record's id and createdAt; save only refreshes updatedAt
+ * (the update branch copies the old +0x78 createdAt back into the record).
  */
-export function proxyInUseMessage(count: number): string {
-  return `该代理正在被以下 ${count} 个连接使用，请先解绑再删除；`
+export function updateProxyRule(
+  existing: ProxyRule,
+  input: ProxyValidatedInput,
+  now = Date.now(),
+): ProxyRule {
+  return {
+    ...existing,
+    name: input.name,
+    kind: input.kind,
+    host: input.host,
+    port: input.port,
+    username: input.username,
+    updatedAt: proxyNow(now),
+  }
+}
+
+/**
+ * Hydrates the stored profile array. Proxies written by the earlier rebuild
+ * used labels ("SOCKS5"/"HTTP CONNECT"/"SSH 隧道") and an `auth` string; the
+ * first two are mapped to native ids, every other type is dropped. Invalid
+ * records are dropped rather than invented, matching the store's strict shape.
+ */
+export function hydrateProxyRules(stored: unknown): ProxyRule[] {
+  if (!Array.isArray(stored)) return []
+  const rules: ProxyRule[] = []
+  const seen = new Set<string>()
+  for (const raw of stored) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const record = raw as Record<string, unknown>
+    const kind = proxyKindFromLabel(record.kind ?? record.type)
+    const name = typeof record.name === 'string' ? record.name.trim() : ''
+    const host = typeof record.host === 'string' ? record.host.trim() : ''
+    const port = Number(record.port)
+    if (!kind || !name || !host) continue
+    if (!Number.isInteger(port) || port < PROXY_PORT_MIN || port > PROXY_PORT_MAX) continue
+    const id =
+      typeof record.id === 'string' && record.id.trim() ? record.id.trim() : newProxyId()
+    if (seen.has(id)) continue
+    seen.add(id)
+    const createdAt = Number(record.createdAt)
+    const updatedAt = Number(record.updatedAt)
+    const stamp = proxyNow()
+    const username =
+      typeof record.username === 'string' && record.username.length > 0
+        ? record.username
+        : undefined
+    rules.push({
+      id,
+      name,
+      kind,
+      host,
+      port,
+      createdAt: Number.isFinite(createdAt) ? proxyNow(createdAt) : stamp,
+      updatedAt: Number.isFinite(updatedAt) ? proxyNow(updatedAt) : stamp,
+      ...(username ? { username } : {}),
+    })
+  }
+  return rules
+}
+
+/** Connections whose profile claims this proxy id, in save order. */
+export function proxyUsageNames(
+  connections: readonly { proxyId?: string; name?: string }[],
+  proxyId: string,
+): string[] {
+  return connections
+    .filter((connection) => connection.proxyId === proxyId)
+    .map((connection) => connection.name?.trim() || '未命名连接')
+}
+
+/** How many saved connections still point at this proxy (proxy_usage_info). */
+export function proxyUsageCount(
+  connections: readonly { proxyId?: string; name?: string }[],
+  proxyId: string,
+): number {
+  return proxyUsageNames(connections, proxyId).length
+}
+
+/**
+ * The native refusal at 0x3ccbbb, a format string followed by the names joined
+ * with "、" at 0x14d60da:
+ *   "该代理正在被以下 N 个连接使用，请先解绑再删除：<name1>、<name2>"
+ * delete (0x2967f60) refuses while the usage map for the id is non-empty.
+ */
+export function proxyInUseMessage(names: readonly string[]): string {
+  const list = names.map((name) => name.trim() || '未命名连接')
+  return `该代理正在被以下 ${list.length} 个连接使用，请先解绑再删除：${list.join('、')}`
+}
+
+/**
+ * resolve_ssh_route (0x27c6548/0x27c77da/0x27c79d1) refuses an SSH profile that
+ * carries both a proxy and jump hosts:
+ *   "<Proxy and Jump Host are mutually exclusive for SSH profile '...'>"
+ * The proxy and jump-host routes are alternatives, not a chain.
+ */
+export const PROXY_JUMP_CONFLICT_MESSAGE = '代理与跳板机不能同时使用，请二选一'
+export function hasProxyJumpConflict(profile: {
+  type?: string
+  proxyId?: string
+  jumpHosts?: readonly string[]
+}): boolean {
+  const ssh = profile.type === 'SSH/SFTP' || profile.type === 'ssh'
+  return ssh && Boolean(profile.proxyId) && (profile.jumpHosts?.length ?? 0) > 0
+}
+
+/**
+ * ProxyTestResult's serde body (0x2987ea0) writes exactly three keys:
+ *   "success" (bool), "latencyMs" (Option<u64>), "error" (Option<String>)
+ * (key bytes at 0x1465e7f: success / latencyMs / 5-byte key; the command at
+ * 0x1ab6930 wraps services::proxies::test_proxy).
+ */
+export interface ProxyTestResult {
+  success: boolean
+  latencyMs?: number
+  error?: string
+}
+
+/* ── Connection profiles (0x1e53200 / 0x1e53390 / 0x215e100 / 0x215fab0) ── */
+
+/**
+ * heal_profiles (0x215e100) inserts a missing `group` as the 6 UTF-8 bytes
+ * e9 bb 98 e8 ae a4 — "默认" — and a missing `parentId` as "". The value is
+ * built inline in the instruction stream (0xe898bbe9 / 0xa4ae), not read from
+ * .rodata, so it appears at no string address.
+ */
+export const CONNECTION_DEFAULT_GROUP = '默认'
+export const CONNECTION_ROOT_PARENT_ID = ''
+/** profiles.json holds the profile records (0x1423ee5, 13 bytes). */
+export const CONNECTION_PROFILE_FILE = 'profiles.json'
+/** touch_profile's refusal is the 17-byte "Profile not found" at 0x1423bfe. */
+export const PROFILE_NOT_FOUND_MESSAGE = 'Profile not found'
+/** create_profile inserts `lastUsedAt` only through touch; absent means never. */
+export const CONNECTION_NEVER_USED = 0
+
+/**
+ * configured_device_mode_for_profile (0x1e53390) only inspects profiles whose
+ * type is exactly "ssh"; any other type returns None. It accepts the 14-byte
+ * "network-device" and the 6-byte "server" and returns None for every other
+ * string, including "", "desktop" and case variants.
+ */
+export const DEVICE_MODES = ['server', 'network-device'] as const
+export type DeviceMode = (typeof DEVICE_MODES)[number]
+export const DEVICE_MODE_LABELS: Record<DeviceMode, string> = {
+  server: '标准服务器',
+  'network-device': '网络设备',
+}
+
+/** Native type ids are "ssh" / "ftp" / "telnet" / "serial". */
+export function isSshConnectionType(type: unknown): boolean {
+  return type === 'ssh' || type === 'SSH/SFTP'
+}
+
+/**
+ * initial_remote_path_for_profile (0x1e53200):
+ *   1. read the 10-byte `remotePath`; trim whitespace; if non-empty use it;
+ *   2. otherwise type "ssh" -> "." (0x2e), type "ftp" -> "/" (0x2f);
+ *   3. every other type (including telnet and a missing type) -> "".
+ */
+export function initialRemotePath(type: unknown, stored: unknown): string {
+  if (typeof stored === 'string') {
+    const trimmed = stored.trim()
+    if (trimmed) return trimmed
+  }
+  if (type === 'ssh' || type === 'SSH/SFTP') return '.'
+  if (type === 'ftp' || type === 'FTP') return '/'
+  return ''
+}
+
+/**
+ * configured_device_mode_for_profile (0x1e53390): SSH only, exact values
+ * "server" / "network-device"; every other type and value becomes undefined.
+ */
+export function normalizeDeviceMode(type: unknown, value: unknown): DeviceMode | undefined {
+  if (!isSshConnectionType(type)) return undefined
+  return value === 'server' || value === 'network-device' ? value : undefined
+}
+
+/**
+ * touch_profile (0x215fab0) writes `lastUsedAt` = SystemTime since the Unix
+ * epoch in whole milliseconds (the `*1000 + nanos/1_000_000` sequence) and
+ * leaves every other field untouched. The rebuild calls it when a tab opens.
+ */
+export function touchConnectionProfile<T extends { lastUsedAt?: number }>(
+  profile: T,
+  now = Date.now(),
+): T {
+  const stamp = Math.max(0, Math.floor(finiteOr(now, 0)))
+  return { ...profile, lastUsedAt: stamp }
+}
+
+/** Display helper for the value touch_profile stores; UI-only, not native. */
+export function formatLastUsedAt(value: unknown, now = Date.now()): string {
+  const stamp = Number(value)
+  if (!Number.isFinite(stamp) || stamp <= 0) return '从未连接'
+  const delta = Math.max(0, now - stamp)
+  if (delta < 60_000) return '刚刚'
+  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)} 分钟前`
+  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)} 小时前`
+  const date = new Date(stamp)
+  return `${date.getMonth() + 1}月${date.getDate()}日`
+}
+
+export interface ConnectionProfileLike {
+  id: string
+  type?: string
+  group?: unknown
+  parentId?: unknown
+  order?: unknown
+  remotePath?: unknown
+  deviceMode?: unknown
+  createdAt?: unknown
+  updatedAt?: unknown
+  lastUsedAt?: unknown
+}
+
+function nonNegativeInt(value: unknown, fallback: number): number {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return fallback
+  return Math.max(0, Math.floor(number))
+}
+
+/**
+ * Mirrors heal_profiles (0x215e100) for the fields the rebuild stores:
+ *   - missing/non-string `group`    -> "默认"
+ *   - missing/non-string `parentId` -> ""
+ *   - `remotePath` is kept as a string (the per-type default is resolved by
+ *     initialRemotePath at open time, not written into the profile)
+ *   - deviceMode is re-normalised through configured_device_mode_for_profile
+ *   - order/createdAt/updatedAt get whole millisecond fallbacks; lastUsedAt
+ *     stays 0 until touch_profile runs.
+ */
+export function healConnectionProfile<T extends ConnectionProfileLike>(
+  profile: T,
+  fallbackOrder = 0,
+  now = Date.now(),
+): T {
+  const stamp = Math.max(0, Math.floor(finiteOr(now, 0)))
+  return {
+    ...profile,
+    group: typeof profile.group === 'string' ? profile.group : CONNECTION_DEFAULT_GROUP,
+    parentId:
+      typeof profile.parentId === 'string' ? profile.parentId : CONNECTION_ROOT_PARENT_ID,
+    order: nonNegativeInt(profile.order, Math.max(0, Math.floor(fallbackOrder))),
+    remotePath: typeof profile.remotePath === 'string' ? profile.remotePath : '',
+    deviceMode: normalizeDeviceMode(profile.type, profile.deviceMode),
+    createdAt: nonNegativeInt(profile.createdAt, stamp),
+    updatedAt: nonNegativeInt(profile.updatedAt, stamp),
+    lastUsedAt: nonNegativeInt(profile.lastUsedAt, CONNECTION_NEVER_USED),
+  }
+}
+
+/** Hydrates a stored profiles.json array, healing it entry by entry. */
+export function hydrateConnectionProfiles<T extends ConnectionProfileLike>(
+  profiles: readonly T[],
+  now = Date.now(),
+): T[] {
+  return profiles.map((profile, index) => healConnectionProfile(profile, index, now))
+}
+
+/**
+ * Native profiles are listed in `order` (epoch ms written at creation), while
+ * the overview's 最近连接 follows touch_profile's lastUsedAt. Never-used
+ * profiles (0) fall back to their creation order.
+ */
+export function sortConnectionsByRecent<
+  T extends { lastUsedAt?: number; order?: number; createdAt?: number },
+>(profiles: readonly T[]): T[] {
+  return [...profiles].sort((a, b) => {
+    const used = nonNegativeInt(b.lastUsedAt, 0) - nonNegativeInt(a.lastUsedAt, 0)
+    if (used !== 0) return used
+    const order =
+      nonNegativeInt(a.order, nonNegativeInt(a.createdAt, 0)) -
+      nonNegativeInt(b.order, nonNegativeInt(b.createdAt, 0))
+    return order
+  })
+}
+
+/**
+ * create_profile (0x21613c0) writes id/group/parentId/order plus the two
+ * timestamps; update_profile (0x2162930) keeps id/createdAt and refreshes
+ * updatedAt. group and remotePath are trimmed by the dialog, matching the
+ * native record's String fields.
+ */
+export function stampConnectionProfile<T extends ConnectionProfileLike>(
+  profile: T,
+  existing: { createdAt?: number; lastUsedAt?: number } | null,
+  now = Date.now(),
+): T {
+  const stamp = Math.max(0, Math.floor(finiteOr(now, 0)))
+  const createdAt =
+    existing && Number.isFinite(Number(existing.createdAt))
+      ? nonNegativeInt(existing.createdAt, stamp)
+      : nonNegativeInt(profile.createdAt, stamp)
+  return {
+    ...profile,
+    group: (typeof profile.group === 'string' ? profile.group.trim() : '') || CONNECTION_DEFAULT_GROUP,
+    parentId:
+      typeof profile.parentId === 'string' ? profile.parentId : CONNECTION_ROOT_PARENT_ID,
+    order: Number.isFinite(Number(profile.order)) ? nonNegativeInt(profile.order, stamp) : stamp,
+    remotePath: typeof profile.remotePath === 'string' ? profile.remotePath.trim() : '',
+    deviceMode: normalizeDeviceMode(profile.type, profile.deviceMode),
+    createdAt,
+    updatedAt: stamp,
+    lastUsedAt: nonNegativeInt(
+      existing?.lastUsedAt ?? profile.lastUsedAt,
+      CONNECTION_NEVER_USED,
+    ),
+  }
 }
 
 /* ── Interface preferences ────────────────────────────────────────────────── */

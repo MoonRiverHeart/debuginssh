@@ -8669,10 +8669,48 @@ input[type='range'] {
 }
 
 /* #30/#32 — Markdown answers (headings, tables, code, semantic colours). */
+.unit-analysis-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .unit-analysis-md {
   padding: 9px 12px 11px;
   max-height: 460px;
   overflow: auto;
+  scroll-behavior: smooth;
+}
+
+/* #54: the conclusion stays visible under the scrolling answer. */
+.unit-analysis-last {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 11px 8px;
+  border-top: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border-soft));
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel));
+}
+
+.unit-analysis-last span {
+  flex: none;
+  margin-top: 1px;
+  color: var(--accent-2);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+}
+
+.unit-analysis-last p {
+  margin: 0;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.55;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
 }
 
 .md-body {
@@ -9099,116 +9137,157 @@ input[type='range'] {
   tab-size: 8;
 }
 
-/* ── Command timeline (#41) ───────────────────────────────────────────────── */
+/* ── Command timeline (#41, redesigned #51) ───────────────────────────────
+   A slim vertical rail on the right of the log. Each tick is one command
+   unit: no index and no command text, so a long session stays quiet. Click
+   or focus a tick (arrow keys, Home/End) to show the command and time in a
+   popover; click/Enter jumps to that unit. */
 .unit-timeline {
+  position: relative;
+  flex: none;
+  width: 26px;
   display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 5px 18px 6px;
-  border-bottom: 1px solid var(--border-soft);
-  background: color-mix(in srgb, var(--panel) 30%, transparent);
-  overflow-x: auto;
-  scrollbar-width: thin;
+  align-items: stretch;
+  justify-content: center;
+  padding: 10px 0;
+  border-left: 1px solid var(--border-soft);
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    color-mix(in srgb, var(--panel) 45%, transparent) 14%,
+    color-mix(in srgb, var(--panel) 45%, transparent) 86%,
+    transparent
+  );
+  outline: none;
 }
 
-.unit-timeline-caption {
-  flex: none;
-  color: var(--text-4);
-  font-size: 10px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+.unit-timeline:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--accent-soft);
 }
 
 .unit-timeline-rail {
+  position: relative;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  min-width: max-content;
+  justify-content: space-between;
+  gap: 2px;
+  width: 100%;
+  height: 100%;
 }
 
-.unit-timeline-node {
+/* The rail itself is the thin line the person asked for; ticks sit on it. */
+.unit-timeline-rail::before {
+  content: '';
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: color-mix(in srgb, var(--border-strong) 55%, transparent);
+}
+
+.unit-timeline-tick {
   position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  max-width: 230px;
-  padding: 2px 10px 2px 0;
+  z-index: 1;
+  flex: 1 1 0;
+  min-height: 2px;
+  max-height: 14px;
+  width: 100%;
+  padding: 0;
   border: 0;
   background: transparent;
-  color: var(--text-2);
-  font: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
 }
 
-.unit-timeline-node + .unit-timeline-node::before {
-  content: '';
-  position: absolute;
-  left: -10px;
-  top: 50%;
-  width: 10px;
-  height: 1px;
-  background: var(--border-strong);
+.unit-timeline-tick > span {
+  display: block;
+  width: 3px;
+  height: 100%;
+  min-height: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border-strong) 78%, transparent);
+  transition: width 110ms ease, background 110ms ease, box-shadow 110ms ease;
 }
 
-.unit-timeline-index {
-  display: inline-grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  flex: none;
-  border: 1px solid var(--border-strong);
-  border-radius: 50%;
-  background: var(--panel);
-  color: var(--text-3);
-  font-size: 9px;
-  font-family: var(--font-mono);
-  transition: transform 120ms ease, border-color 120ms ease, color 120ms ease;
+.unit-timeline-tick.done > span {
+  background: color-mix(in srgb, var(--success) 44%, var(--border-strong));
 }
 
-.unit-timeline-node:hover .unit-timeline-index,
-.unit-timeline-node:focus-visible .unit-timeline-index {
-  transform: scale(1.14);
-  border-color: var(--accent);
-  color: var(--accent-2);
+.unit-timeline-tick.failed > span {
+  background: color-mix(in srgb, var(--danger) 62%, var(--border-strong));
 }
 
-.unit-timeline-node.done .unit-timeline-index {
-  border-color: color-mix(in srgb, var(--success) 55%, var(--border));
-  color: var(--success);
+.unit-timeline-tick.running > span {
+  background: var(--accent);
+  animation: timeline-pulse 1.4s ease-in-out infinite;
 }
 
-.unit-timeline-node.failed .unit-timeline-index {
-  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
-  color: var(--danger);
-}
-
-.unit-timeline-node.running .unit-timeline-index {
-  border-color: var(--accent);
-  color: var(--accent-2);
+.unit-timeline-tick:hover > span,
+.unit-timeline-tick.selected > span,
+.unit-timeline-tick:focus-visible > span {
+  width: 5px;
+  background: var(--accent-2);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.unit-timeline-copy {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  text-align: left;
-  line-height: 1.25;
+.unit-timeline-tick.failed.selected > span {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 20%, transparent);
 }
 
-.unit-timeline-copy b {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-2);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 500;
+@keyframes timeline-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
 }
 
-.unit-timeline-copy small {
+.unit-timeline-tip {
+  position: absolute;
+  right: calc(100% + 10px);
+  z-index: 40;
+  width: min(300px, 42vw);
+  padding: 8px 10px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel) 97%, #000);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+  transform: translateY(-50%);
+  pointer-events: none;
+  animation: pop 110ms ease-out;
+}
+
+.unit-timeline-tip-time {
+  display: block;
+  margin-bottom: 3px;
   color: var(--text-4);
-  font-size: 9px;
   font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+}
+
+.unit-timeline-tip b {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.unit-timeline-tip small {
+  display: block;
+  margin-top: 5px;
+  color: var(--text-4);
+  font-size: 9.5px;
 }
 
 /* ── In-place AI beautification (#45) ─────────────────────────────────────── */
@@ -9387,12 +9466,11 @@ input[type='range'] {
 
 @media (max-width: 760px) {
   .unit-timeline {
-    padding-left: 10px;
-    padding-right: 10px;
+    width: 20px;
   }
 
-  .unit-timeline-caption {
-    display: none;
+  .unit-timeline-tip {
+    width: 210px;
   }
 
   .beautified-bar > span {

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 const {
+  AI_BEAUTIFY_TIMEOUT_DEFAULT,
   AI_COMMAND_DEFAULT,
+  AI_TIMEOUT_DEFAULT,
   BACKGROUND_BLUR_DEFAULT,
   BACKGROUND_OPACITY_DEFAULT,
   FILTER_HISTORY_LIMIT,
@@ -23,6 +25,7 @@ const {
   filterStagedEntries,
   friendlyServiceError,
   groupLogLines,
+  lastSentence,
   matchFilterHistory,
   normalizeAiRecords,
   normalizeAiSettings,
@@ -160,13 +163,34 @@ test('staging entries round-trip, filter and cap', () => {
 test('AI settings normalise and the prompt carries the command and output', () => {
   assert.equal(normalizeAiSettings({}).command, AI_COMMAND_DEFAULT)
   assert.equal(normalizeAiSettings({}).enabled, false)
-  assert.equal(normalizeAiSettings({ enabled: true, timeoutSeconds: 5 }).timeoutSeconds, 20)
+  assert.equal(normalizeAiSettings({}).analyzeTimeoutSeconds, AI_TIMEOUT_DEFAULT)
+  assert.equal(normalizeAiSettings({}).beautifyTimeoutSeconds, AI_BEAUTIFY_TIMEOUT_DEFAULT)
+  /* One old shared timeout still migrates into both modes. */
+  const legacy = normalizeAiSettings({ enabled: true, timeoutSeconds: 5 })
+  assert.equal(legacy.analyzeTimeoutSeconds, 20)
+  assert.equal(legacy.beautifyTimeoutSeconds, 20)
+  const split = normalizeAiSettings({
+    analyzeTimeoutSeconds: 90,
+    beautifyTimeoutSeconds: 1200,
+  })
+  assert.equal(split.analyzeTimeoutSeconds, 90)
+  assert.equal(split.beautifyTimeoutSeconds, 900)
   assert.equal(normalizeAiSettings({ command: '  ' }).command, AI_COMMAND_DEFAULT)
   const prompt = buildAiPromptFromText('systemctl status', 'failed: api.service', 'prod-1')
   assert.match(prompt, /prod-1/)
   assert.match(prompt, /systemctl status/)
   assert.match(prompt, /failed: api\.service/)
   assert.match(prompt, /排查/)
+})
+
+test('the AI footer keeps the last real sentence, not a table or fence (#54)', () => {
+  assert.equal(lastSentence('## 结论\n\n服务正常，CPU 偏高。'), '服务正常，CPU 偏高。')
+  assert.equal(
+    lastSentence('第一句。\n\n| 指标 | 值 |\n| --- | --- |\n| CPU | 90% |\n\n建议先扩容，再观察 10 分钟。'),
+    '建议先扩容，再观察 10 分钟。',
+  )
+  assert.equal(lastSentence('```\ncpu 90%\n```'), '')
+  assert.ok(lastSentence('很长的一句话'.repeat(50)).endsWith('…'))
 })
 
 test('overview opens on the recent connections only and keeps custom choices', () => {

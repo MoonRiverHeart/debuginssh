@@ -19,6 +19,8 @@ export interface Tab {
 
 export type ConnectionType = 'SSH/SFTP' | 'Telnet' | 'FTP'
 export type ConnectionStatus = 'online' | 'idle' | 'offline'
+/** configured_device_mode_for_profile (0x1e53390): SSH-only, two values. */
+export type DeviceMode = 'server' | 'network-device'
 
 export interface Connection {
   id: string
@@ -27,8 +29,20 @@ export interface Connection {
   port: number
   username: string
   type: ConnectionType
+  /** profiles.json group; missing values heal to "默认" (0x215e100). */
   group: string
+  /** Parent connection folder id, "" at the root (heal_profiles 0x215e100). */
+  parentId?: string
+  /** Unix epoch milliseconds, written by create_profile (0x21613c0). */
+  order?: number
+  createdAt?: number
+  updatedAt?: number
+  /** touch_profile writes this field when a profile is opened (0x215fab0). */
+  lastUsedAt?: number
+  /** SSH-only device mode; anything else is cleared (0x1e53390). */
+  deviceMode?: DeviceMode
   note: string
+  /** Trimmed profile path, or "" to use the native per-type default (0x1e53200). */
   remotePath: string
   auth: 'password' | 'key'
   keyPath?: string
@@ -94,7 +108,9 @@ export interface BackgroundSettings {
 export interface AiAnalysisSettings {
   enabled: boolean
   command: string
-  timeoutSeconds: number
+  /** Per-mode limits (#53): beautify usually needs longer than analysis. */
+  analyzeTimeoutSeconds: number
+  beautifyTimeoutSeconds: number
 }
 
 export interface CommandFolder {
@@ -158,15 +174,24 @@ export interface TransferTask {
   error?: string
 }
 
+/**
+ * StoredProxyProfile in proxies.json (serializer 0x2907c40): id, name, type,
+ * host, port, username, createdAt, updatedAt. The type is "socks5" or "http";
+ * the password is never in this record — it lives encrypted in
+ * proxy-secrets.json keyed by the profile id.
+ */
+export type ProxyKind = 'socks5' | 'http'
+
 export interface ProxyRule {
   id: string
   name: string
+  kind: ProxyKind
   host: string
   port: number
-  kind: 'SOCKS5' | 'HTTP CONNECT' | 'SSH 隧道'
-  auth: string
-  connections: number
-  status: 'active' | 'idle'
+  username?: string
+  /** Unix epoch milliseconds written by now_millis (0x2963e30). */
+  createdAt: number
+  updatedAt: number
 }
 
 export interface SshKey {

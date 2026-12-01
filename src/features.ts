@@ -367,21 +367,73 @@ export function filterStagedEntries(entries: readonly StagedEntry[], query: stri
 
 export const AI_COMMAND_DEFAULT = 'dsh headless'
 export const AI_TIMEOUT_DEFAULT = 180
+export const AI_BEAUTIFY_TIMEOUT_DEFAULT = 300
 export const AI_TIMEOUT_MIN = 20
 export const AI_TIMEOUT_MAX = 900
 export const AI_PROMPT_MAX_CHARS = 60_000
 
+/** One 20–900 s AI timeout, or the fallback when the stored value is unusable. */
+export function clampAiTimeout(value: unknown, fallback: number): number {
+  const seconds = Number(value)
+  if (!Number.isFinite(seconds)) return fallback
+  return Math.round(Math.min(AI_TIMEOUT_MAX, Math.max(AI_TIMEOUT_MIN, seconds)))
+}
+
 export function normalizeAiSettings(input: unknown): AiAnalysisSettings {
-  const raw = input && typeof input === 'object' ? (input as Partial<AiAnalysisSettings>) : {}
-  const timeout = Number(raw.timeoutSeconds)
+  const raw =
+    input && typeof input === 'object'
+      ? (input as Partial<AiAnalysisSettings> & { timeoutSeconds?: unknown })
+      : {}
+  /* Older configs had one shared timeout; both modes inherit it until the
+     person sets a separate value (#53). */
+  const legacy = raw.timeoutSeconds
   return {
     enabled: raw.enabled === true,
     command:
       typeof raw.command === 'string' && raw.command.trim() ? raw.command.trim().slice(0, 300) : AI_COMMAND_DEFAULT,
-    timeoutSeconds: Number.isFinite(timeout)
-      ? Math.round(Math.min(AI_TIMEOUT_MAX, Math.max(AI_TIMEOUT_MIN, timeout)))
-      : AI_TIMEOUT_DEFAULT,
+    analyzeTimeoutSeconds: clampAiTimeout(
+      raw.analyzeTimeoutSeconds ?? legacy,
+      AI_TIMEOUT_DEFAULT,
+    ),
+    beautifyTimeoutSeconds: clampAiTimeout(
+      raw.beautifyTimeoutSeconds ?? legacy,
+      AI_BEAUTIFY_TIMEOUT_DEFAULT,
+    ),
   }
+}
+
+/**
+ * The last useful sentence of a Markdown answer (#54). The analysis panel
+ * pins this line under the scrolling result so a long answer still shows its
+ * conclusion without scrolling. Fenced code, table rows and headings are
+ * skipped: they are not a conclusion.
+ */
+export function lastSentence(text: string, max = 220): string {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
+  let fenced = false
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const raw = lines[index].trim()
+    if (raw.startsWith('```')) {
+      fenced = !fenced
+      continue
+    }
+    if (fenced || !raw) continue
+    if (/^\|/.test(raw) || /^[-*_]{3,}$/.test(raw) || /^#{1,6}\s/.test(raw)) continue
+    const cleaned = raw
+      .replace(/^>\s*/, '')
+      .replace(/^[-*+]\s+/, '')
+      .replace(/^\d+\.\s+/, '')
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/[*_`~]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (!cleaned) continue
+    const sentences = cleaned.match(/[^。！？.!?]+[。！？.!?]?/g) ?? [cleaned]
+    const tail = (sentences[sentences.length - 1] || cleaned).trim()
+    return tail.length > max ? `${tail.slice(0, max - 1)}…` : tail
+  }
+  return ''
 }
 
 export function buildAiPromptFromText(command: string, content: string, host: string): string {

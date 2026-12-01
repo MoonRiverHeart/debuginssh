@@ -6,6 +6,7 @@ import {
   appendCommandHistory,
   clampTerminalFont,
   clampTerminalFontWeight,
+  CONNECTION_DEFAULT_GROUP,
   defaultMonitoringSettings,
   defaultOverviewPreferences,
   DEFAULT_TERMINAL_RENDERER,
@@ -19,7 +20,11 @@ import {
   normalizeTerminalRenderer,
   normalizeUpdateChannel,
   commandTemplateParameterCount,
+  hydrateConnectionProfiles,
+  hydrateProxyRules,
   migrateOverviewPreferences,
+  stampConnectionProfile,
+  touchConnectionProfile,
   OVERVIEW_DEFAULTS_VERSION,
   TERMINAL_FONT_DEFAULT,
   TERMINAL_FONT_WEIGHT_DEFAULT,
@@ -41,6 +46,7 @@ import {
   normalizeBackground,
   normalizeStagedEntries,
   TERMINAL_LINE_HEIGHT_DEFAULT,
+  AI_BEAUTIFY_TIMEOUT_DEFAULT,
   AI_COMMAND_DEFAULT,
   AI_TIMEOUT_DEFAULT,
 } from './features'
@@ -55,7 +61,8 @@ import { TerminalView } from './components/Terminal'
 import { TransferView } from './components/Transfer'
 import { Commands, CommandDialog } from './components/Commands'
 import { Settings } from './components/Settings'
-import { Keys, Proxies, Sessions } from './components/Misc'
+import { Keys, Sessions } from './components/Misc'
+import { Proxies } from './components/Proxies'
 import { Toast } from './components/ui'
 import { BridgeDialog, type BridgeState } from './components/BridgeDialog'
 import {
@@ -75,8 +82,13 @@ const LOCAL_CONNECTION: Connection = {
   username: 'local',
   type: 'SSH/SFTP',
   group: '本地',
+  parentId: '',
+  order: 0,
+  createdAt: 0,
+  updatedAt: 0,
+  lastUsedAt: 0,
   note: '本机 Shell',
-  remotePath: '~',
+  remotePath: '.',
   auth: 'key',
   status: 'online',
   latency: 1,
@@ -98,7 +110,9 @@ export default function App() {
   const [closePrompt, setClosePrompt] = useState(false)
   const [tabs, setTabs] = useState<Tab[]>([{ id: 'home-1', kind: 'home', title: '新建标签' }])
   const [activeId, setActiveId] = useState('home-1')
-  const [connections, setConnections] = useState<Connection[]>(() => loadState('connections', []))
+  const [connections, setConnections] = useState<Connection[]>(() =>
+    hydrateConnectionProfiles(loadState('connections', [])),
+  )
   const [history, setHistory] = useState<HistoryEntry[]>(() =>
     normalizeCommandHistory(loadState('history', [])),
   )
@@ -108,7 +122,9 @@ export default function App() {
   const [commandFolders, setCommandFolders] = useState<CommandFolder[]>(() =>
     hydrateCommandFolders(loadState('commandFolders', COMMAND_FOLDER_RECORDS)),
   )
-  const [proxies, setProxies] = useState<ProxyRule[]>(() => loadState('proxies', []))
+  const [proxies, setProxies] = useState<ProxyRule[]>(() =>
+    hydrateProxyRules(loadState('proxies', [])),
+  )
   const [editingConnection, setEditingConnection] = useState<Connection | null | undefined>(undefined)
   const [editingCommand, setEditingCommand] = useState<CommandTemplate | null | undefined>(undefined)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -154,7 +170,8 @@ export default function App() {
       loadState('aiAnalysis', {
         enabled: false,
         command: AI_COMMAND_DEFAULT,
-        timeoutSeconds: AI_TIMEOUT_DEFAULT,
+        analyzeTimeoutSeconds: AI_TIMEOUT_DEFAULT,
+        beautifyTimeoutSeconds: AI_BEAUTIFY_TIMEOUT_DEFAULT,
       }),
     ),
   )
@@ -197,7 +214,7 @@ export default function App() {
   const groups = useMemo(() => {
     const counts = new Map<string, number>()
     for (const connection of connections) {
-      const name = connection.group || '默认分组'
+      const name = connection.group || CONNECTION_DEFAULT_GROUP
       counts.set(name, (counts.get(name) ?? 0) + 1)
     }
     return Array.from(counts.entries()).map(([name, count]) => ({ id: name, name, count }))
@@ -416,6 +433,11 @@ export default function App() {
       }
       setTabs((t) => [...t, tab])
       setActiveId(id)
+      /* touch_profile (0x215fab0): opening a profile stamps lastUsedAt with the
+         current Unix epoch in whole milliseconds. */
+      setConnections((prev) =>
+        prev.map((item) => (item.id === conn.id ? touchConnectionProfile(item) : item)),
+      )
       return id
     },
     [requestAuth, tabs],
@@ -614,8 +636,11 @@ export default function App() {
   const saveConnection = useCallback(
     (conn: Connection) => {
       setConnections((prev) => {
-        const exists = prev.some((c) => c.id === conn.id)
-        return exists ? prev.map((c) => (c.id === conn.id ? conn : c)) : [conn, ...prev]
+        const existing = prev.find((c) => c.id === conn.id) ?? null
+        const next = stampConnectionProfile(conn, existing)
+        return existing
+          ? prev.map((c) => (c.id === conn.id ? next : c))
+          : [next, ...prev]
       })
       setEditingConnection(undefined)
       showToast(editingConnection ? '连接已更新' : '连接已保存')
@@ -631,6 +656,24 @@ export default function App() {
     },
     [showToast],
   )
+
+  /* services::proxies::save (0x29660e0) keeps the profile in proxies.json and
+     the password separately in proxy-secrets.json. The web build seals the
+     password with the same local AES-GCM vault as connection passwords; an
+     empty password clears the stored secret, as the native save does. */
+  const saveProxy = useCallback((rule: ProxyRule, password?: string) => {
+    setProxies((prev) => {
+      const exists = prev.some((proxy) => proxy.id === rule.id)
+      return exists ? prev.map((proxy) => (proxy.id === rule.id ? rule : proxy)) : [...prev, rule]
+    })
+    if (password) void savePassword(rule.id, password)
+    else forgetPassword(rule.id)
+  }, [])
+
+  const deleteProxy = useCallback((id: string) => {
+    setProxies((prev) => prev.filter((proxy) => proxy.id !== id))
+    forgetPassword(id)
+  }, [])
 
   const saveCommand = useCallback(
     (cmd: CommandTemplate) => {
@@ -783,7 +826,8 @@ export default function App() {
           <Proxies
             proxies={proxies}
             connections={connections}
-            onDelete={(id) => setProxies((prev) => prev.filter((proxy) => proxy.id !== id))}
+            onSave={saveProxy}
+            onDelete={deleteProxy}
             onToast={showToast}
           />
         )
@@ -809,7 +853,7 @@ export default function App() {
           />
         )
     }
-  }, [bridge, commandFolders, commands, connections, createCommandFolder, deleteCommandFolder, deleteConnection, groups, history.length, monitoring, navigate, openLocalTerminal, openTerminal, openTransfer, overview, page, proxies, sendCommand, showToast])
+  }, [bridge, commandFolders, commands, connections, createCommandFolder, deleteCommandFolder, deleteConnection, groups, history.length, monitoring, navigate, openLocalTerminal, openTerminal, openTransfer, overview, page, proxies, saveProxy, deleteProxy, sendCommand, showToast])
 
   function renderTerminal(tab: Tab) {
     const local = tab.connectionId === LOCAL_CONNECTION.id
@@ -842,7 +886,7 @@ export default function App() {
                   ? {
                       ...c,
                       status: status === 'online' ? 'online' : status === 'closed' ? 'offline' : c.status,
-                      lastUsed: status === 'online' ? '刚刚' : c.lastUsed,
+                      lastUsedAt: status === 'online' ? Date.now() : c.lastUsedAt,
                     }
                   : c,
               ),
@@ -998,7 +1042,7 @@ export default function App() {
       {editingConnection !== undefined ? (
         <ConnectionDialog
           initial={editingConnection}
-          groups={groups.length ? groups : [{ id: 'default', name: '默认分组', count: 0 }]}
+          groups={groups.length ? groups : [{ id: 'default', name: CONNECTION_DEFAULT_GROUP, count: 0 }]}
           proxies={proxies}
           onSave={saveConnection}
           onClose={() => setEditingConnection(undefined)}

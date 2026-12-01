@@ -14,8 +14,10 @@ import {
 } from 'lucide-react'
 import type { Connection } from '../types'
 import {
+  formatLastUsedAt,
   MONITORING_METRIC_LABELS,
   MONITORING_METRIC_ORDER,
+  sortConnectionsByRecent,
   type MonitoringSettings,
   type OverviewPreferences,
   type OverviewSection,
@@ -52,7 +54,9 @@ export function Home({
   bridge: BridgeState | null
   onToast: (text: string) => void
 }) {
-  const recent = connections.slice(0, 4)
+  /* touch_profile (0x215fab0) orders the native 最近连接 by lastUsedAt; the
+     native profile list itself is kept in `order` (epoch ms). */
+  const recent = sortConnectionsByRecent(connections).slice(0, 4)
   const online = connections.filter((c) => c.status === 'online').length
   const groupCount = new Set(connections.map((c) => c.group)).size
 
@@ -151,7 +155,9 @@ export function Home({
                 <span className="recent-host mono">{c.username}@{c.host}:{connectionPortLabel(c.type, c.port)}</span>
                 <span className="recent-card-foot">
                   <TypeBadge type={c.type} />
-                  <span className="recent-time">{c.lastUsed ?? '从未连接'}</span>
+                  <span className="recent-time">
+                    {c.lastUsedAt ? formatLastUsedAt(c.lastUsedAt) : c.lastUsed ?? '从未连接'}
+                  </span>
                 </span>
               </button>
             ))}

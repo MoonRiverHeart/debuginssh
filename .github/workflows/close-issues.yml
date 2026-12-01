@@ -9,7 +9,7 @@ on:
       issues:
         description: Comma-separated issue numbers to comment on and close
         required: true
-        default: '36,37,38,39,40,41,42,43,44,45'
+        default: '50,51,52,53,54'
 
 permissions:
   contents: read

@@ -2,12 +2,14 @@ import { APP_VERSION } from './version'
 import {
   defaultLogCategories,
   defaultOverviewPreferences,
+  hydrateProxyRules,
   normalizeLogCategories,
   normalizeTerminalRenderer,
   normalizeUpdateChannel,
   type OverviewPreferences,
 } from './mechanics'
 import {
+  AI_BEAUTIFY_TIMEOUT_DEFAULT,
   AI_COMMAND_DEFAULT,
   AI_TIMEOUT_DEFAULT,
   BACKGROUND_BLUR_DEFAULT,
@@ -91,7 +93,8 @@ const DEFAULT_BACKGROUND: BackgroundSettings = {
 const DEFAULT_AI = {
   enabled: false,
   command: AI_COMMAND_DEFAULT,
-  timeoutSeconds: AI_TIMEOUT_DEFAULT,
+  analyzeTimeoutSeconds: AI_TIMEOUT_DEFAULT,
+  beautifyTimeoutSeconds: AI_BEAUTIFY_TIMEOUT_DEFAULT,
 }
 
 function overview(): OverviewPreferences {
@@ -130,7 +133,8 @@ export function personalConfigDefaults(): Record<PersonalConfigKey, unknown> {
     reconnectInitialDelayMs: 2000,
     reconnectMaxDelayMs: 30000,
     defaultPort: 22,
-    defaultRemotePath: '~',
+    /* "" means the native per-type default (initial_remote_path_for_profile). */
+    defaultRemotePath: '',
     background: DEFAULT_BACKGROUND,
     errorSoundEnabled: false,
     aiAnalysis: DEFAULT_AI,
@@ -162,9 +166,11 @@ function normalizeValue(key: PersonalConfigKey, value: unknown): unknown | undef
       if (!Array.isArray(value)) return undefined
       return value.filter(looksLikeConnection)
     }
+    case 'proxies':
+      /* StoredProxyProfile: keep only native kinds/ports/fields (save's rules). */
+      return Array.isArray(value) ? hydrateProxyRules(value) : undefined
     case 'commands':
     case 'commandFolders':
-    case 'proxies':
     case 'history':
     case 'staging':
       return Array.isArray(value) ? value : undefined

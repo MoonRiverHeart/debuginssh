@@ -31,6 +31,21 @@ const APP_VERSION = '1.0.3'
 const MAX_BODY = 1024 * 1024
 const MAX_OUTPUT = 8 * 1024 * 1024
 const EXEC_TIMEOUT_MS = 120_000
+/* validate_remote_exec_command (0x2856310): trim, refuse empty input, accept
+   at most 0x10000 bytes. The original returns the trimmed command. */
+const REMOTE_COMMAND_MAX_BYTES = 65_536
+const REMOTE_COMMAND_EMPTY_ERROR = 'Remote command must not be empty'
+const REMOTE_COMMAND_TOO_LONG_ERROR = 'Remote command exceeds the 64 KiB limit'
+
+function validateRemoteCommand(raw) {
+  const value = String(raw ?? '').trim()
+  const bytes = Buffer.byteLength(value, 'utf8')
+  if (bytes === 0) return { ok: false, value, bytes, error: REMOTE_COMMAND_EMPTY_ERROR }
+  if (bytes > REMOTE_COMMAND_MAX_BYTES) {
+    return { ok: false, value, bytes, error: REMOTE_COMMAND_TOO_LONG_ERROR }
+  }
+  return { ok: true, value, bytes }
+}
 
 const sessions = new Map()
 const shells = new Map()
@@ -1379,7 +1394,12 @@ async function handleApi(req, res, url) {
     }
     case 'exec': {
       const session = sessionFor(body.id)
-      json(res, 200, await runRemoteCommand(session.client, String(body.command ?? '')))
+      const checked = validateRemoteCommand(body.command)
+      if (!checked.ok) {
+        json(res, 400, { error: checked.error })
+        return
+      }
+      json(res, 200, await runRemoteCommand(session.client, checked.value))
       return
     }
     case 'shell/open': {

@@ -293,10 +293,20 @@ fn window_minimize(window: tauri::WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 fn window_toggle_maximize(window: tauri::WebviewWindow) -> Result<(), String> {
     if window.is_maximized().unwrap_or(false) {
-        window.unmaximize().map_err(|error| error.to_string())
+        window.unmaximize().map_err(|error| error.to_string())?;
     } else {
-        window.maximize().map_err(|error| error.to_string())
+        window.maximize().map_err(|error| error.to_string())?;
     }
+    /* #52: on Windows the WebView2 client area can keep the pre-toggle size
+       until the window receives focus again (clicking the taskbar used to
+       fix it). Re-focus once the animation has settled so the webview gets
+       the new client size and the custom title bar repaints. */
+    let focused = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let _ = focused.set_focus();
+    });
+    Ok(())
 }
 
 #[tauri::command]
