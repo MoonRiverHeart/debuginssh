@@ -27,7 +27,10 @@ import type { Connection, FileEntry, TransferTask } from '../types'
 import { resolveConnectionPort } from '../features'
 import { gitStatusCommand, parseGitStatus, type GitStatus } from '../git'
 import {
+  formatFileSize,
   isTransientTransferError,
+  joinRemotePath,
+  parentRemotePath,
   retainTransferHistory,
   TRANSFER_HISTORY_LIMIT,
   TRANSFER_RETRY_LIMIT,
@@ -56,10 +59,7 @@ function matchName(name: string, query: string, mode: 'text' | 'glob' | 'regex')
 
 function formatSize(bytes: number, kind: FileEntry['kind']): string {
   if (kind === 'dir') return '—'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`
+  return formatFileSize(bytes)
 }
 
 function formatTime(ms: number): string {
@@ -297,7 +297,7 @@ export function TransferView({
     if (entry.kind !== 'dir') return
     const current = side === 'left' ? leftPath : rightPath
     if (entry.name === '..') {
-      const next = parentPath(current)
+      const next = side === 'left' ? parentPath(current) : parentRemotePath(current)
       if (side === 'left') {
         setLeftPath(next)
         void loadLocal(next)
@@ -307,7 +307,9 @@ export function TransferView({
       }
       return
     }
-    const next = entry.path || joinPath(current, entry.name)
+    const next =
+      entry.path ||
+      (side === 'left' ? joinPath(current, entry.name) : joinRemotePath(current, entry.name))
     if (side === 'left') {
       setLeftPath(next)
       void loadLocal(next)
@@ -327,7 +329,7 @@ export function TransferView({
       } else if (connectedTo) {
         const sessionId = await ensureRemote(connectedTo)
         if (!sessionId) return
-        await backend.mkdirRemote(sessionId, joinPath(rightPath, name.trim()))
+        await backend.mkdirRemote(sessionId, joinRemotePath(rightPath, name.trim()))
         await loadRemote(connectedTo, rightPath)
       }
       onToast('文件夹已创建')
@@ -369,10 +371,14 @@ export function TransferView({
           onToast(`已跳过同名项：${entry.name}`)
           continue
         }
+        const joinTarget = fromLeft ? joinRemotePath : joinPath
         const targetPath =
           conflict === 'rename'
-            ? uniqueName(joinPath(targetDir, entry.name), targetEntries)
-            : joinPath(targetDir, entry.name)
+            ? uniqueName(joinTarget(targetDir, entry.name), targetEntries)
+            : joinTarget(targetDir, entry.name)
+        const sourcePath = fromLeft
+          ? entry.path ?? joinPath(leftPath, entry.name)
+          : entry.path ?? joinRemotePath(rightPath, entry.name)
         const task: TransferTask = {
           id: `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           name: entry.name,
@@ -390,8 +396,8 @@ export function TransferView({
           try {
             transferred =
               fromLeft && sessionId
-                ? await backend.upload(sessionId, entry.path ?? joinPath(leftPath, entry.name), targetPath)
-                : await backend.download(sessionId!, entry.path ?? joinPath(rightPath, entry.name), targetPath)
+                ? await backend.upload(sessionId, sourcePath, targetPath)
+                : await backend.download(sessionId!, sourcePath, targetPath)
             failure = null
             break
           } catch (err) {

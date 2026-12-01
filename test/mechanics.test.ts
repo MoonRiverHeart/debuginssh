@@ -46,6 +46,11 @@ const {
   PRIVILEGED_PASSWORD_MAX_BYTES,
   PRIVILEGED_PASSWORD_ERROR,
   validatePrivilegedPassword,
+  FILE_SIZE_STEP,
+  FILE_SIZE_UNITS,
+  formatFileSize,
+  joinRemotePath,
+  parentRemotePath,
 } = await import('../src/mechanics.ts')
 
 test('the placeholder grammar is the native 1-based [p#N]', () => {
@@ -515,4 +520,42 @@ test('privileged command password is 1..4096 bytes with no control characters', 
   assert.equal(validatePrivilegedPassword('abc\u0000def').ok, false)
   assert.equal(validatePrivilegedPassword('abc\u007f').ok, false)
   assert.equal(validatePrivilegedPassword('abc\u0085').ok, false)
+})
+
+test('file sizes use the native 1000-based B/KB/MB/GB/TB table', () => {
+  /* format_bytes 0x27c5810: units at 0x1440a82, divisor 1000.0 at 0x3f9dc0,
+     zero special case at 0x27c5905, precision threshold 10.0 at 0x3f93e8. */
+  assert.deepEqual([...FILE_SIZE_UNITS], ['B', 'KB', 'MB', 'GB', 'TB'])
+  assert.equal(FILE_SIZE_STEP, 1000)
+  assert.equal(formatFileSize(0), '0 B')
+  assert.equal(formatFileSize(-1), '0 B')
+  assert.equal(formatFileSize(1), '1 B')
+  assert.equal(formatFileSize(999), '999 B')
+  assert.equal(formatFileSize(1000), '1.0 KB')
+  assert.equal(formatFileSize(1500), '1.5 KB')
+  assert.equal(formatFileSize(9500), '9.5 KB')
+  assert.equal(formatFileSize(10_000), '10 KB')
+  assert.equal(formatFileSize(999_999), '1000 KB')
+  assert.equal(formatFileSize(1_000_000), '1.0 MB')
+  assert.equal(formatFileSize(2_500_000), '2.5 MB')
+  assert.equal(formatFileSize(1_000_000_000), '1.0 GB')
+  assert.equal(formatFileSize(1_000_000_000_000), '1.0 TB')
+  assert.equal(formatFileSize(1_000_000_000_000_000), '1000 TB')
+})
+
+test('remote POSIX paths follow join_remote_path and parent_remote_path', () => {
+  /* join_remote_path 0x1a03ce0 (trailing-slash trim + one separator);
+     parent_remote_path 0x1a03f40 (root fallback is "/"). */
+  assert.equal(joinRemotePath('/home/user', 'file.txt'), '/home/user/file.txt')
+  assert.equal(joinRemotePath('/home/user/', 'file.txt'), '/home/user/file.txt')
+  assert.equal(joinRemotePath('/home/user///', 'file.txt'), '/home/user/file.txt')
+  assert.equal(joinRemotePath('/', 'etc'), '/etc')
+  assert.equal(joinRemotePath('', 'etc'), 'etc')
+  assert.equal(joinRemotePath('/a', '/b'), '/a//b')
+  assert.equal(parentRemotePath('/home/user/file.txt'), '/home/user')
+  assert.equal(parentRemotePath('/home/user/'), '/home')
+  assert.equal(parentRemotePath('/home'), '/')
+  assert.equal(parentRemotePath('/'), '/')
+  assert.equal(parentRemotePath('file.txt'), '/')
+  assert.equal(parentRemotePath('a/b'), 'a')
 })

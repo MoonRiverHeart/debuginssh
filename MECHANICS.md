@@ -2671,3 +2671,112 @@ checks. The result uses the same saved-result map and Markdown panel.
   当前目录；右侧时间线出现 3 个细刻度，点击第二个弹出 `pwd` 和时间。
 - 设置面板实测出现“分析超时（默认 180）”和“美化超时（默认 300）”两个数字框。
 - Windows 双击最大化、真实 Tauri 窗口布局无法在 Linux 沙箱里真机验证。
+
+## 30. 文件大小与远程路径（`0x27c5810` / `0x1a03ce0` / `0x1a03f40`）
+
+这一节是本次反编译新增的内容：文件管理器的“大小”列和右侧远程路径的
+拼接/上一级在重建版里原本是本地近似实现（1024 进制、两位小数、通用路径
+函数），原程序有专门的三个函数。函数由 `native_functions_search` 按符号
+定位，再用 `native_function_pseudocode` + `native_function_disassemble`
+逐条读取，常量用 `native_bytes_show` 核对。
+
+### 30.1 `format_bytes`（`0x27c5810`，459 字节，91 条指令）
+
+单位表在 `0x1440a82`，是 5 个以 NUL 分隔的字符串：
+
+```
+0x1440a82  42 4b 42 4d 42 47 42 54 42   "B\0KB\0MB\0GB\0TB"
+```
+
+- 除数是 **1000.0**，不是 1024：`0x3f9dc0` 的 8 字节为
+  `00 00 00 00 00 40 8f 40`（double 1000.0）。
+- 0 是特例：`test rsi,rsi / je 0x27c5905` 直接分配 3 个字节并写入
+  `word 0x2030` + `byte 0x42`，即字符串 **`0 B`**（`0x27c5924..0x27c592d`）。
+- 选择单位：`cmp rsi,0x3e7`（999）；≤999 用 B。否则循环除以 1000：
+  `0x27c58c1 divsd` → KB，`ucomisd xmm0,xmm1` 后仍 ≥1000 再除 → MB、
+  GB，最后 `0x27c58f6` 无条件再除一次 → TB。因此最多到 TB，
+  1e15 显示为 `1000 TB`，不会出现 PB。
+- 小数位：`0x27c5954 ucomisd xmm0,[0x3f93e8]`，该常量为 10.0；
+  随后 `setb cl`（value < 10）、`test rax,rax`（单位索引非 0）、
+  `setne dl`、`and dl,cl`。所以**只有 KB 及以上且数值 <10 时保留 1 位
+  小数**；B 永远是整数，≥10 的 KB/MB/GB/TB 也没有小数。
+- 单位在格式化之前就已选好，所以 999 999 字节是 `1000 KB`（`{:.0}`
+  把 999.999 四舍五入成 1000），不会进位成 `1.0 MB`。
+
+| 输入（字节） | 原生输出 |
+|---|---|
+| 0 | `0 B` |
+| 1 | `1 B` |
+| 999 | `999 B` |
+| 1000 | `1.0 KB` |
+| 1500 | `1.5 KB` |
+| 9500 | `9.5 KB` |
+| 10000 | `10 KB` |
+| 999999 | `1000 KB` |
+| 1000000 | `1.0 MB` |
+| 2500000 | `2.5 MB` |
+| 1000000000 | `1.0 GB` |
+| 1000000000000 | `1.0 TB` |
+| 1000000000000000 | `1000 TB` |
+
+### 30.2 `join_remote_path`（`0x1a03ce0`，254 字节，71 条指令）
+
+用于把远程目录和文件名拼成 POSIX 路径：
+
+1. 从 `0x1a03d0b` 开始从末尾逐个去掉 base 的 `/`（循环到
+   `0x1a03d76`），child 完全不处理。
+2. 如果去掉后 base 为空（base 本身就是空串或全 `/`），走
+   `0x1a03d8d` 的模板，结果是 **`{base}{child}`**（不再补分隔符）；
+   注意 base 为 `/` 时结果是 `/` + child。
+3. 否则走 `0x1a03daa` 的模板，结果是 **`{trimmed_base}/{child}`**。
+4. child 以 `/` 开头时不会被去掉，所以 `"/a" + "/b"` 得到 `"/a//b"`。
+   重建版保留这个行为，不擅自规范化。
+
+### 30.3 `parent_remote_path`（`0x1a03f40`，289 字节，88 条指令）
+
+1. 同样先从末尾去掉 `/`（`0x1a03f50..0x1a03fbd`）。
+2. 在剩下的串里找最后一个 `/`（`0x1a03fd0` 的 `memchr` 调用）。
+3. 没有 `/`，或 `/` 在索引 0（`0x1a03ff2 test rdx,rdx / je`），返回
+   **`/`**：`0x1a04014` 分配 1 字节并在 `0x1a04035` 写入 `0x2f`。
+4. 否则返回到该 `/` 之前的部分（不含 `/`）。
+
+| 输入 | 输出 |
+|---|---|
+| `/home/user/file.txt` | `/home/user` |
+| `/home/user/` | `/home` |
+| `/home` | `/` |
+| `/` | `/` |
+| `file.txt` | `/` |
+| `a/b` | `a` |
+
+### 30.4 `initial_remote_path_for_profile`（`0x1e53200`，已在使用）
+
+本次重读确认了既有实现：先看 10 字节的 `remotePath` 字段，`trim_matches`
+去掉首尾空白后非空就原样使用；否则看 `type`，`ssh` 返回 **`.`**、
+`ftp` 返回 **`/`**、其它类型返回空串。重建版的
+`initialRemotePath()`（`src/mechanics.ts`）和设置页说明已经按此实现，
+本次不需要改动。
+
+### 30.5 `relative_remote_path`（`0x1a045b0`，663 字节）
+
+目录传输时计算目标相对路径：`normalized_segments` 把两边的路径拆成
+规范化片段，base 必须是 target 的前缀，然后把 target 剩余的片段用 `/`
+连接（`join_generic_copy`，分隔符 `/`）；base 不比 target 短、或不是前缀
+时返回错误变体，而不是用 `..` 回退。重建版当前一个任务对应一个文件，
+桥接层直接传完整源/目标路径，所以这个函数只记录、未接入。
+
+### 30.6 重建版怎么用
+
+| 位置 | 改动 |
+|---|---|
+| `src/mechanics.ts` | 新增 `FILE_SIZE_UNITS`、`FILE_SIZE_STEP = 1000`、`FILE_SIZE_DECIMAL_BELOW = 10`、`formatFileSize()`、`joinRemotePath()`、`parentRemotePath()` |
+| `src/components/Transfer.tsx` | 大小列和传输完成后的 `size` 改用 `formatFileSize()`（目录仍显示 `—`）；右侧远程面板的“上一级”、进入目录、新建文件夹、上传目标路径改用 `parentRemotePath()` / `joinRemotePath()`；本地面板继续用能识别 Windows 盘符的 `joinPath()` / `parentPath()` |
+| `test/mechanics.test.ts` | 新增约 30 条断言，覆盖 0/整数/小数/进位边界、单位上限、根目录、尾斜杠和 child 前导斜杠 |
+
+### 30.7 验证
+
+- `npm test`：通过（新增文件大小与远程路径用例）。
+- `npm run build`：通过。
+- 原生证据：`format_bytes` 的 91 条反汇编和 3 个数据常量；
+  `join_remote_path` 的 71 条、`parent_remote_path` 的 88 条反汇编。
+- 没有运行原程序；函数行为全部来自静态读取。

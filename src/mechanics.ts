@@ -1677,3 +1677,60 @@ export function capTerminalOutput<T>(
   }
   return { lines: lines.slice(start), droppedLines: dropped.length, droppedBytes, alternateScreen }
 }
+
+/* ── File sizes and remote POSIX paths ───────────────────────────────────── */
+
+/**
+ * `format_bytes` (0x27c5810) in `sessions::ssh::session`. The units table at
+ * 0x1440a82 is "B\0KB\0MB\0GB\0TB"; the divisor at 0x3f9dc0 is the double
+ * 1000.0 (not 1024) and the loop stops after TB. A size of 0 is special-cased
+ * to the three bytes "0 B" (0x27c5905..0x27c592d).
+ *
+ * Precision comes from 0x27c5954: `ucomisd xmm0, [0x3f93e8]` (10.0) followed
+ * by `setb cl; test rax,rax; setne dl; and dl,cl`. `rax` is the unit index, so
+ * a fractional digit is printed only for KB/MB/GB/TB values below 10. Bytes
+ * are always integers; 999.9 KB prints as "1000 KB" (Rust {:.0} rounds it)
+ * instead of changing to MB, because the unit was chosen before formatting.
+ */
+export const FILE_SIZE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'] as const
+export const FILE_SIZE_STEP = 1000
+export const FILE_SIZE_DECIMAL_BELOW = 10
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  let value = Math.trunc(bytes)
+  if (value <= 999) return `${value} B`
+  let unit = 0
+  while (value >= FILE_SIZE_STEP && unit < FILE_SIZE_UNITS.length - 1) {
+    value /= FILE_SIZE_STEP
+    unit += 1
+  }
+  const decimals = value < FILE_SIZE_DECIMAL_BELOW ? 1 : 0
+  return `${value.toFixed(decimals)} ${FILE_SIZE_UNITS[unit]}`
+}
+
+/**
+ * `join_remote_path` (0x1a03ce0) in `services::transfers`. It trims every
+ * trailing `/` from the base, then formats either `"{base}{child}"` when the
+ * trimmed base is empty or exactly `/` (0x1a03d82..0x1a03d8d), or
+ * `"{base}/{child}"` otherwise. The child is never trimmed, so a child that
+ * starts with `/` produces a double slash — the rebuild keeps that native
+ * behaviour instead of silently normalising it.
+ */
+export function joinRemotePath(base: string, child: string): string {
+  const trimmed = base.replace(/\/+$/, '')
+  if (trimmed === '') return `${base}${child}`
+  return `${trimmed}/${child}`
+}
+
+/**
+ * `parent_remote_path` (0x1a03f40) in `services::transfers`: trim trailing
+ * `/`, take the text before the last `/`; the root and a path with no slash
+ * both return `/` (0x1a04014 allocates the one-byte "/" string).
+ */
+export function parentRemotePath(path: string): string {
+  const trimmed = path.replace(/\/+$/, '')
+  const slash = trimmed.lastIndexOf('/')
+  if (slash <= 0) return '/'
+  return trimmed.slice(0, slash)
+}

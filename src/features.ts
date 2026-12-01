@@ -1,4 +1,4 @@
-import { hasScreenAddressing, TerminalScreen } from './term.ts'
+import { decodeShellEscapes, hasScreenAddressing, renderTerminalLine, TerminalScreen } from './term.ts'
 import type {
   AiAnalysisSettings,
   BackgroundSettings,
@@ -260,6 +260,185 @@ export function unitDurationLabel(unit: LogUnit): string {
   return `${unit.lines.length} 行`
 }
 
+/* ── Local shell startup (issue #56) ─────────────────────────────────────── */
+
+/**
+ * Windows ConPTY can lose input written before the shell has started, and a
+ * PowerShell profile can take several seconds to paint its first prompt. The
+ * old probe wrote `echo PTY_OK` immediately and gave up after 4 s, so a slow
+ * but perfectly usable shell was reported as silent and downgraded to
+ * one-command-at-a-time exec. The probe now:
+ *   1. waits for the shell's first byte (its banner or prompt),
+ *   2. only then sends the marker, twice if needed,
+ *   3. keeps the shell only when the real marker comes back.
+ */
+export const LOCAL_SHELL_OUTPUT_TIMEOUT_MS = 10_000
+export const LOCAL_SHELL_ANSWER_TIMEOUT_MS = 6_000
+export const LOCAL_SHELL_PROBE_ATTEMPTS = 2
+export const LOCAL_SHELL_PROBE_MARKER = 'PTY_OK'
+
+export interface LocalShellProbeChunk {
+  seq: number
+  rev: number
+  lines: string[]
+  tail: string
+  closed: boolean
+}
+
+export interface LocalShellProbeBackend {
+  open: () => Promise<{ shell?: string }>
+  read: (seq: number, rev: number, timeoutMs: number) => Promise<LocalShellProbeChunk>
+  write: (data: string) => Promise<unknown>
+  close: () => Promise<unknown>
+}
+
+export type LocalShellProbeReason = 'ready' | 'silent' | 'unresponsive' | 'cancelled' | 'open-failed'
+
+export interface LocalShellProbeResult {
+  ready: boolean
+  reason: LocalShellProbeReason
+  shell: string
+  lines: string[]
+  tail: string
+  seq: number
+  rev: number
+  attempts: number
+  error?: string
+}
+
+export interface LocalShellProbeOptions {
+  outputTimeoutMs?: number
+  answerTimeoutMs?: number
+  attempts?: number
+  isCancelled?: () => boolean
+  clean?: (text: string) => string
+  now?: () => number
+  pause?: (ms: number) => Promise<void>
+}
+
+/** True only for the shell's own answer, never for the echoed command line. */
+export function isLocalShellProbeAnswer(line: string): boolean {
+  return line.trim() === LOCAL_SHELL_PROBE_MARKER
+}
+
+/**
+ * Open one local shell and prove that it is a working two-way terminal.
+ * A shell that never paints anything falls back immediately; one that paints
+ * a prompt but cannot answer is retried once with a fresh process.
+ */
+export async function probeLocalShell(
+  backend: LocalShellProbeBackend,
+  options: LocalShellProbeOptions = {},
+): Promise<LocalShellProbeResult> {
+  const outputTimeout = options.outputTimeoutMs ?? LOCAL_SHELL_OUTPUT_TIMEOUT_MS
+  const answerTimeout = options.answerTimeoutMs ?? LOCAL_SHELL_ANSWER_TIMEOUT_MS
+  const attempts = Math.max(1, options.attempts ?? LOCAL_SHELL_PROBE_ATTEMPTS)
+  const cancelled = options.isCancelled ?? (() => false)
+  const clean = options.clean ?? ((text: string) => decodeShellEscapes(renderTerminalLine(text)))
+  const now = options.now ?? (() => Date.now())
+  const pause = options.pause ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  const result: LocalShellProbeResult = {
+    ready: false,
+    reason: 'silent',
+    shell: '',
+    lines: [],
+    tail: '',
+    seq: 0,
+    rev: 0,
+    attempts: 0,
+  }
+  let lastReason: LocalShellProbeReason = 'silent'
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if (cancelled()) return { ...result, reason: 'cancelled', attempts: attempt - 1 }
+    result.attempts = attempt
+    let shell = ''
+    try {
+      shell = (await backend.open()).shell ?? ''
+    } catch (error) {
+      result.error = error instanceof Error ? error.message : String(error)
+      lastReason = 'open-failed'
+      continue
+    }
+    lastReason = 'silent'
+    result.shell = shell
+    let seq = 0
+    let rev = 0
+    let lines: string[] = []
+    let tail = ''
+    let closed = false
+
+    /* Phase 1: wait for the first output. Nothing is written yet, so ConPTY
+       cannot swallow the marker while the shell is still booting. */
+    const outputDeadline = now() + outputTimeout
+    while (!cancelled() && now() < outputDeadline && !lines.length && !tail) {
+      const remaining = outputDeadline - now()
+      try {
+        const chunk = await backend.read(seq, rev, Math.min(500, Math.max(50, remaining)))
+        seq = chunk.seq
+        rev = chunk.rev
+        if (chunk.lines.length) lines = lines.concat(chunk.lines)
+        if (chunk.tail) tail = chunk.tail
+        closed = chunk.closed
+      } catch (error) {
+        result.error = error instanceof Error ? error.message : String(error)
+        closed = true
+      }
+      if (closed) break
+    }
+    const sawOutput = lines.length > 0 || tail.length > 0
+    if (!sawOutput || closed || cancelled()) {
+      await backend.close().catch(() => undefined)
+      if (cancelled()) return { ...result, reason: 'cancelled' }
+      continue
+    }
+
+    /* Phase 2: the prompt is on screen, so the input path should be ready.
+       One marker per shell; the outer loop opens a fresh process if this one
+       stays mute. */
+    lastReason = 'unresponsive'
+    if (cancelled()) return { ...result, reason: 'cancelled' }
+    await pause(80)
+    try {
+      await backend.write(`echo ${LOCAL_SHELL_PROBE_MARKER}\r`)
+    } catch (error) {
+      result.error = error instanceof Error ? error.message : String(error)
+      await backend.close().catch(() => undefined)
+      continue
+    }
+    const answerDeadline = now() + answerTimeout
+    let answered = false
+    while (!cancelled() && now() < answerDeadline) {
+      const remaining = answerDeadline - now()
+      try {
+        const chunk = await backend.read(seq, rev, Math.min(500, Math.max(50, remaining)))
+        seq = chunk.seq
+        rev = chunk.rev
+        if (chunk.lines.length) lines = lines.concat(chunk.lines)
+        if (chunk.tail) tail = chunk.tail
+        closed = chunk.closed
+      } catch (error) {
+        result.error = error instanceof Error ? error.message : String(error)
+        closed = true
+      }
+      if (
+        lines.some((line) => isLocalShellProbeAnswer(clean(line))) ||
+        isLocalShellProbeAnswer(clean(tail))
+      ) {
+        answered = true
+        break
+      }
+      if (closed) break
+    }
+    if (answered) {
+      return { ...result, ready: true, reason: 'ready', lines, tail, seq, rev }
+    }
+    await backend.close().catch(() => undefined)
+    if (cancelled()) return { ...result, reason: 'cancelled' }
+  }
+  return { ...result, reason: lastReason }
+}
+
 /* ── Staging area (issue #12) ────────────────────────────────────────────── */
 
 export const STAGING_LIMIT = 80
@@ -500,10 +679,12 @@ export const AI_BEAUTIFY_PROMPT = [
   '你是终端排版师。请只改变下面终端输出的呈现方式，不要改变内容。',
   '硬性要求：',
   '1. 逐行保留原文：不新增总结、分析、建议、标题或原文没有的文字；不删行、不改字、不合并事实。',
-  '2. 只输出一段安全的 HTML 片段，不要 ``` 代码围栏，不要 <script>、<style>、<iframe>、事件属性或链接。',
+  '2. 只输出一段安全的 HTML 片段，不要 ``` 代码围栏，不要 <script>、<iframe>、事件属性或外部链接。',
   '3. 可以用 div/span/table/code/mark 和内联 style 的颜色、字体、背景、边框、圆角、悬停过渡做出美观效果。',
-  '4. 推荐 class：bh-card、bh-line、bh-error、bh-warn、bh-ok、bh-key、bh-value、bh-command；每一行原文都必须出现。',
-  '5. 不要输出任何解释。',
+  '4. 支持内联 <svg>：可用 viewBox、rect、circle、path、line、polyline、text、linearGradient；图表里的文字也必须是原文的一部分；不要 foreignObject、image、use 或外部 href。',
+  '5. 需要成组样式时可以用一个 <style> 块写局部 class（不能有 @import、@media、url(...)、position 或脚本）；它会自动限定在这段输出内。',
+  '6. 推荐 class：bh-card、bh-line、bh-error、bh-warn、bh-ok、bh-key、bh-value、bh-command；每一行原文都必须出现。',
+  '7. 不要输出任何解释。',
   '',
   '用户额外要求：',
 ]

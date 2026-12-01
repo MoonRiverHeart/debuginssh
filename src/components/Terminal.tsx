@@ -67,6 +67,7 @@ import {
   matchFilterHistory,
   normalizeAiRecords,
   normalizeFilterHistory,
+  probeLocalShell,
   pushFilterHistory,
   resolveConnectionPort,
   retainAiRecords,
@@ -387,6 +388,19 @@ export function TerminalView({
   const scrollRef = useRef<HTMLDivElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+
+  /* Issue #57: sending must leave the caret in the command box so the person
+     can keep typing (answering a prompt, sending the next command). A tab that
+     is mounted but hidden (display:none) must never take focus from the tab
+     the person is actually looking at. */
+  function focusInputSoon() {
+    window.requestAnimationFrame(() => {
+      const input = inputRef.current
+      if (!input || input.disabled || input.offsetParent === null) return
+      input.focus({ preventScroll: true })
+    })
+  }
+
   const levelButtonRef = useRef<HTMLButtonElement>(null)
   const levelPopRef = useRef<HTMLDivElement>(null)
   const templateButtonRef = useRef<HTMLButtonElement>(null)
@@ -809,77 +823,57 @@ export function TerminalView({
           let shellSeqStart = 0
           let shellRevStart = 0
           if (localShellSupported()) {
-            try {
-              const opened = await backend.openLocalShell(sessionId, size.cols, size.rows)
-              shellName = opened.shell || ''
-              /* A PTY can open and still be one-way (issue #50): Windows
-                 PowerShell under ConPTY, or an older companion, may accept
-                 input but never return output, leaving every unit at “0 行”.
-                 Probe it with `echo PTY_OK`. The echoed command line is
-                 `echo PTY_OK`, so only the shell's real answer is exactly
-                 `PTY_OK`; silence means we fall back to one-shot execution. */
-              await backend.writeLocalShell(sessionId, 'echo PTY_OK\r')
-              let seq = 0
-              let rev = 0
-              let answered = false
-              const probeLines: string[] = []
-              let probeTail = ''
-              const deadline = Date.now() + 4000
-              while (!cancelled && Date.now() < deadline) {
-                const chunk = await backend.readLocalShell(
-                  sessionId,
-                  seq,
-                  rev,
-                  Math.max(250, deadline - Date.now()),
+            /* Issue #56: wait for the shell's own prompt before writing the
+               probe. Writing immediately lost the marker on Windows ConPTY and
+               a 4 s deadline turned a slow PowerShell into one-shot exec. */
+            const probe = await probeLocalShell(
+              {
+                open: () => backend.openLocalShell(sessionId, size.cols, size.rows),
+                read: (seq, rev, timeout) => backend.readLocalShell(sessionId, seq, rev, timeout),
+                write: (data) => backend.writeLocalShell(sessionId, data),
+                close: () => backend.closeLocalShell(sessionId),
+              },
+              { isCancelled: () => cancelled, clean: cleanShellText },
+            )
+            if (cancelled) return
+            shellName = probe.shell
+            if (probe.ready) {
+              shellReady = true
+              shellSeqStart = probe.seq
+              shellRevStart = probe.rev
+              /* Show the shell's own banner/prompt, but not the probe. */
+              const visible = probe.lines.filter((line) => {
+                const text = cleanShellText(line).trim()
+                /* The prompt may be on the same line as the echoed probe
+                   (`➜ ~ echo PTY_OK`), so drop that whole line too. */
+                return (
+                  text !== '' &&
+                  text !== 'PTY_OK' &&
+                  !(text.length <= 140 && text.endsWith('echo PTY_OK'))
                 )
-                seq = chunk.seq
-                rev = chunk.rev
-                probeLines.push(...chunk.lines)
-                probeTail = chunk.tail
-                /* A PTY may prefix the output with OSC title sequences
-                   (`ESC ] 2 ; … BEL`), so compare after the same cleaning the
-                   log uses; the echoed command line still reads
-                   `echo PTY_OK`, never exactly `PTY_OK`. */
-                if (
-                  chunk.lines.some((line) => cleanShellText(line).trim() === 'PTY_OK') ||
-                  cleanShellText(chunk.tail).trim() === 'PTY_OK'
-                ) {
-                  answered = true
-                  break
-                }
-                if (chunk.closed) break
-              }
-              if (cancelled) return
-              if (answered) {
-                shellReady = true
-                shellSeqStart = seq
-                shellRevStart = rev
-                /* Show the shell's own banner/prompt, but not the probe. */
-                const visible = probeLines.filter((line) => {
-                  const text = cleanShellText(line).trim()
-                  /* The prompt may be on the same line as the echoed probe
-                     (`➜ ~ echo PTY_OK`), so drop that whole line too. */
-                  return (
-                    text !== '' &&
-                    text !== 'PTY_OK' &&
-                    !(text.length <= 140 && text.endsWith('echo PTY_OK'))
-                  )
-                })
-                if (visible.length) {
-                  appendShellChunk(
-                    visible,
-                    cleanShellText(probeTail).trim() === 'PTY_OK' ? '' : probeTail,
-                  )
-                }
-              } else {
-                backend.closeLocalShell(sessionId).catch(() => undefined)
-                appendSystem(
-                  '本机 Shell 没有返回测试输出，已改为逐条执行命令；输出仍会显示在这里。',
-                  'WARN',
+              })
+              if (visible.length) {
+                appendShellChunk(
+                  visible,
+                  cleanShellText(probe.tail).trim() === 'PTY_OK' ? '' : probe.tail,
                 )
               }
-            } catch (error) {
-              appendSystem(`本机 Shell 启动失败，已改为逐条执行：${errorText(error)}`, 'WARN')
+            } else if (probe.reason === 'open-failed') {
+              appendSystem(
+                `本机 Shell 启动失败，已改为逐条执行：${probe.error || '未知错误'}`,
+                'WARN',
+              )
+            } else if (probe.reason === 'silent') {
+              backend.closeLocalShell(sessionId).catch(() => undefined)
+              appendSystem(
+                '本机 Shell 没有返回任何输出（可能仍在加载配置），已改为逐条执行命令；输出仍会显示在这里。',
+                'WARN',
+              )
+            } else {
+              appendSystem(
+                '本机 Shell 显示了提示符，但没有响应测试命令，已改为逐条执行；可在设置里换一个本机 Shell 后重试。',
+                'WARN',
+              )
             }
           }
           if (cancelled) return
@@ -1070,6 +1064,25 @@ export function TerminalView({
     inputRef.current?.focus()
   }, [])
 
+  /* #57: once the session is ready, the command box is where typing belongs. */
+  useEffect(() => {
+    if (booted) focusInputSoon()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [booted])
+
+  /* Issue #57: when the window comes back (task switch, alt-tab) and nothing
+     inside the app holds focus, put the caret back in the command box so the
+     next keystroke is a command instead of a dead key. */
+  useEffect(() => {
+    function onWindowFocus() {
+      if (document.activeElement === null || document.activeElement === document.body) {
+        focusInputSoon()
+      }
+    }
+    window.addEventListener('focus', onWindowFocus)
+    return () => window.removeEventListener('focus', onWindowFocus)
+  }, [])
+
   useEffect(() => {
     if (!seedCommand) return
     setInput(seedCommand)
@@ -1177,7 +1190,7 @@ export function TerminalView({
       } catch (error) {
         appendSystem(errorText(error), 'ERROR')
       }
-      inputRef.current?.focus()
+      focusInputSoon()
       return
     }
     if (running) return
@@ -1226,12 +1239,16 @@ export function TerminalView({
       })
     } finally {
       setRunning(false)
+      /* The one-shot path disables the box while the command runs, which
+         drops its focus; give it back once the output is in (#57). */
+      focusInputSoon()
     }
   }
 
   function submit() {
     setHistoryIndex(-1)
     void runCommand(input)
+    focusInputSoon()
   }
 
   async function interrupt() {
@@ -1514,8 +1531,10 @@ export function TerminalView({
     )
   }
 
-  /** Timeline node: expand its unit and bring it into view (#41). */
-  function focusUnit(id: string) {
+  /* Issue #58: selecting a tick only previews it. Jumping is reserved for
+     Enter/Space, and it scrolls the log box itself — never scrollIntoView,
+     which can also move an ancestor and make the whole page appear to jump. */
+  function jumpToUnit(id: string) {
     setAiMenuUnit(null)
     setCollapsedUnits((prev) => {
       const next = new Set(prev)
@@ -1523,11 +1542,17 @@ export function TerminalView({
       return next
     })
     window.setTimeout(() => {
-      const node = Array.from(document.querySelectorAll<HTMLElement>('[data-unit-id]')).find(
+      const container = scrollRef.current
+      if (!container) return
+      const node = Array.from(container.querySelectorAll<HTMLElement>('[data-unit-id]')).find(
         (element) => element.dataset.unitId === id,
       )
-      node?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    }, 40)
+      if (!node) return
+      const offset =
+        node.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop
+      stickToBottom.current = false
+      container.scrollTo({ top: Math.max(0, offset - 6), behavior: 'smooth' })
+    }, 60)
   }
 
   function commitFilter(value = query) {
@@ -2497,13 +2522,14 @@ export function TerminalView({
               else if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault()
                 if (timelineIndex !== null && visibleUnits[timelineIndex]) {
-                  focusUnit(visibleUnits[timelineIndex].id)
+                  jumpToUnit(visibleUnits[timelineIndex].id)
                 }
                 return
               } else return
               event.preventDefault()
+              /* #58: arrows move the preview only; they must not scroll the
+                 log out from under the person. */
               setTimelineIndex(next)
-              focusUnit(visibleUnits[next].id)
             }}
           >
             <div className="unit-timeline-rail" onMouseLeave={() => setTimelineHover(null)}>
@@ -2520,9 +2546,12 @@ export function TerminalView({
                     onFocus={() => setTimelineHover(index)}
                     onBlur={() => setTimelineHover(null)}
                     onClick={() => {
+                      /* #58: click = select and show the command/time popover.
+                         It used to jump to the unit as well, which scrolled the
+                         log and looked like the whole interface moved up. */
                       setTimelineIndex(index)
-                      focusUnit(unit.id)
                     }}
+                    onDoubleClick={() => jumpToUnit(unit.id)}
                   >
                     <span />
                   </button>
@@ -3022,7 +3051,7 @@ export function TerminalView({
                 </button>
               </div>
               <p className="beautify-note">
-                AI 会把输出整理成带标题、表格、代码块和状态色的 Markdown，尽量保留原文信息。
+                AI 会把输出整理成带标题、表格、状态色和局部样式的 HTML，也可以画成内联 SVG 图表；原文会逐行保留。
               </p>
               <label className="beautify-field">
                 <span>美化要求</span>
@@ -3041,6 +3070,7 @@ export function TerminalView({
                   '用表格汇总关键数据，保留每一条日志',
                   '突出重点错误与警告，给出修复建议',
                   '按时间线整理，命令放进代码块',
+                  '画一张 SVG 图表汇总关键指标，保留每一条日志',
                 ].map((preset) => (
                   <button
                     type="button"

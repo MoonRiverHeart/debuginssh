@@ -395,3 +395,132 @@ test('text search can keep a whole matching unit or only its matching rows (#46)
   const commandHit = filterTerminalLines(rows, { query: 'uptime', regex: /uptime/i, levels, onlyMatching: false })
   assert.deepEqual(body(commandHit), ['b2'])
 })
+
+test('beautify parses full HTML documents and inline SVG safely (#55)', () => {
+  const source =
+    '<html><head><style>body{display:none}.card{color:#f66;position:fixed;background:url(x)}</style></head>' +
+    '<body><div class="card" onclick="x()">df -h</div>' +
+    '<svg viewBox="0 0 20 10" onload="x()"><defs><linearGradient id="g" gradientUnits="userSpaceOnUse">' +
+    '<stop offset="0" stop-color="#fff"/></linearGradient></defs>' +
+    '<rect x="0" y="0" width="20" height="10" fill="url(#g)"/>' +
+    '<text x="2" y="8">df -h</text><script>alert(1)</script></svg></body></html>'
+  const safe = sanitizeBeautifiedHtml(source)
+  assert.doesNotMatch(safe.html, /<html|<body|<head|onload|onclick|<script|position:|url\(x\)/i)
+  assert.match(safe.html, /<svg viewBox="0 0 20 10">/)
+  assert.match(safe.html, /<rect x="0" y="0" width="20" height="10" fill="url\(#bh-g\)"><\/rect>/)
+  assert.match(safe.html, /id="bh-g"/)
+  assert.match(safe.html, /<text x="2" y="8">df -h<\/text>/)
+  assert.match(safe.html, /<style>\.beautified-html \.card \{ color: #f66; \}<\/style>/)
+  assert.match(safe.text, /df -h/)
+  assert.doesNotMatch(safe.text, /alert|display:none/)
+  const kept = validateBeautifiedHtml(source, 'df -h')
+  assert.equal(kept.ok, true)
+})
+
+test('beautify keeps SVG ids local and drops dangerous SVG attributes (#55)', () => {
+  const safe = sanitizeBeautifiedHtml(
+    '<svg viewBox="0 0 4 4"><path d="M0 0 L4 4" stroke="#0f0" stroke-width="1" ' +
+      'clip-path="url(https://evil.example/x)" style="position:fixed"/>' +
+      '<use href="https://evil.example/x"/><foreignObject><div>bad</div></foreignObject></svg>',
+  )
+  assert.match(safe.html, /<path d="M0 0 L4 4" stroke="#0f0" stroke-width="1"><\/path>/)
+  assert.doesNotMatch(safe.html, /evil|use|foreignObject|position/i)
+})
+
+test('local shell probe waits for the prompt before writing the marker (#56)', async () => {
+  const { probeLocalShell } = await import('../src/features.ts')
+  let clock = 0
+  let reads = 0
+  let wroteBeforePrompt = false
+  const writes = []
+  const closes = []
+  const backend = {
+    open: async () => ({ shell: 'pwsh.exe' }),
+    read: async () => {
+      clock += 5
+      reads += 1
+      if (reads <= 3) return { seq: 0, rev: 0, lines: [], tail: '', closed: false }
+      if (writes.length === 0) return { seq: 0, rev: 1, lines: [], tail: 'PS C:\\> ', closed: false }
+      return { seq: 1, rev: 2, lines: ['echo PTY_OK', 'PTY_OK'], tail: 'PS C:\\> ', closed: false }
+    },
+    write: async (data) => {
+      if (!reads || reads <= 3) wroteBeforePrompt = true
+      writes.push(data)
+    },
+    close: async () => closes.push(1),
+  }
+  const result = await probeLocalShell(backend, {
+    outputTimeoutMs: 100,
+    answerTimeoutMs: 100,
+    now: () => clock,
+    pause: async () => undefined,
+    clean: (text) => text.trim(),
+  })
+  assert.equal(result.ready, true)
+  assert.equal(result.reason, 'ready')
+  assert.equal(result.shell, 'pwsh.exe')
+  assert.equal(wroteBeforePrompt, false)
+  assert.deepEqual(writes, ['echo PTY_OK\r'])
+  assert.equal(closes.length, 0)
+})
+
+test('local shell probe falls back for a silent shell and retries a mute one (#56)', async () => {
+  const { probeLocalShell } = await import('../src/features.ts')
+  let clock = 0
+  const silent = {
+    open: async () => ({ shell: 'broken' }),
+    read: async () => {
+      clock += 5
+      return { seq: 0, rev: 0, lines: [], tail: '', closed: false }
+    },
+    write: async () => undefined,
+    close: async () => undefined,
+  }
+  const silentResult = await probeLocalShell(silent, {
+    outputTimeoutMs: 30,
+    answerTimeoutMs: 30,
+    attempts: 2,
+    now: () => clock,
+    pause: async () => undefined,
+    clean: (text) => text.trim(),
+  })
+  assert.equal(silentResult.ready, false)
+  assert.equal(silentResult.reason, 'silent')
+  assert.equal(silentResult.attempts, 2)
+
+  clock = 0
+  let opened = 0
+  let closed = 0
+  const mute = {
+    open: async () => {
+      opened += 1
+      return { shell: 'mute' }
+    },
+    read: async () => {
+      clock += 5
+      return { seq: 1, rev: 1, lines: ['PS> '], tail: 'PS> ', closed: false }
+    },
+    write: async () => undefined,
+    close: async () => {
+      closed += 1
+    },
+  }
+  const muteResult = await probeLocalShell(mute, {
+    outputTimeoutMs: 30,
+    answerTimeoutMs: 30,
+    attempts: 2,
+    now: () => clock,
+    pause: async () => undefined,
+    clean: (text) => text.trim(),
+  })
+  assert.equal(muteResult.ready, false)
+  assert.equal(muteResult.reason, 'unresponsive')
+  assert.equal(opened, 2)
+  assert.equal(closed, 2)
+})
+
+test('beautify decodes model entities once instead of showing them (#55)', () => {
+  const safe = sanitizeBeautifiedHtml('<div>printf &#x27;alpha&#x27; &amp; &#x3c;tag&#x3e;</div>')
+  assert.match(safe.html, /printf &#39;alpha&#39; &amp; &lt;tag&gt;/)
+  assert.equal(safe.text, "printf 'alpha' & <tag>")
+})

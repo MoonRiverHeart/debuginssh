@@ -9426,6 +9426,20 @@ input[type='range'] {
   font-family: var(--font-mono);
 }
 
+/* Issue #55: inline SVG charts keep their own aspect ratio and never make the
+   log wider than the terminal column. */
+.beautified-html svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 6px 0;
+  overflow: visible;
+}
+
+.beautified-html svg text {
+  font-family: var(--font-mono);
+}
+
 .beautified-html pre {
   margin: 6px 0;
   padding: 8px 9px;
