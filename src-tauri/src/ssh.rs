@@ -14,6 +14,20 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 const SHELL_LINES: usize = 5000;
 const SHELL_PARTIAL: usize = 262_144;
 
+/* Native terminal flow control (app/MECHANICS.md §25), from
+   OutputQueue::enqueue 0x28374d0 and TerminalOutputSubscription::should_warn
+   0x212fa50: one batch grows while it stays below 0x4001 bytes, a tab may hold
+   eight batches and the saturated-queue warning is throttled to 30 s. */
+const SHELL_OUTPUT_BATCH_BYTES: usize = 16 * 1024;
+const SHELL_OUTPUT_MAX_BATCHES_PER_TAB: usize = 8;
+const SHELL_MAX_OUTPUT_BYTES: usize =
+    SHELL_OUTPUT_BATCH_BYTES * SHELL_OUTPUT_MAX_BATCHES_PER_TAB;
+const SHELL_DROP_WARN_INTERVAL: Duration = Duration::from_secs(30);
+const SHELL_DROP_NOTICE: &str =
+    "[FileTerm: local terminal output dropped ";
+const SHELL_RESYNC_NOTICE: &str =
+    "[FileTerm: dropped output may include alternate screen transitions; terminal state may be inconsistent \u{2014} run `reset` or Ctrl+L to resync]";
+
 pub enum ShellCommand {
     Write(Vec<u8>),
     Resize(u32, u32),
@@ -30,6 +44,10 @@ pub struct ShellBuffer {
     pub closed: bool,
     pub error: Option<String>,
     pub exit: Option<i32>,
+    pub dropped_bytes: usize,
+    pub alternate_dropped: bool,
+    pub last_drop_warn: Option<Instant>,
+    pub pending_notices: Vec<String>,
 }
 
 pub struct ShellHandle {
@@ -353,11 +371,93 @@ fn feed_shell(buffer: &mut ShellBuffer, chunk: &[u8]) {
         data.drain(..drop);
     }
     buffer.partial = data;
-    if buffer.lines.len() > SHELL_LINES {
-        let drop = buffer.lines.len() - SHELL_LINES;
-        buffer.lines.drain(..drop);
-        buffer.base += drop as u64;
+    cap_shell_output(buffer);
+}
+
+/// ESC [?1049h/l, ?1047h/l or ?47h/l switches the alternate screen.
+fn has_alt_screen_transition(line: &[u8]) -> bool {
+    let mut index = 0;
+    while index + 4 < line.len() {
+        if line[index] == 0x1b && line[index + 1] == b'[' && line[index + 2] == b'?' {
+            let rest = &line[index + 3..];
+            for digits in [b"1049".as_slice(), b"1047".as_slice(), b"47".as_slice()] {
+                if rest.starts_with(digits) {
+                    if let Some(&next) = rest.get(digits.len()) {
+                        if next == b'h' || next == b'l' {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        index += 1;
     }
+    false
+}
+
+/// Mirrors the per-tab budget of `OutputQueue::enqueue` (0x28374d0): keep the
+/// newest 8 × 16 KiB, count the discarded bytes, and append the original's
+/// drop notice (plus the alt-screen resync hint). The notice is throttled the
+/// way `should_warn` (0x212fa50) throttles the warning: once every 30 s.
+fn cap_shell_output(buffer: &mut ShellBuffer) {
+    let mut bytes = 0usize;
+    let mut start = buffer.lines.len();
+    for index in (0..buffer.lines.len()).rev() {
+        let size = buffer.lines[index].len() + 1;
+        if bytes + size > SHELL_MAX_OUTPUT_BYTES {
+            break;
+        }
+        bytes += size;
+        start = index;
+    }
+    start = start.max(buffer.lines.len().saturating_sub(SHELL_LINES));
+    if start >= buffer.lines.len() && !buffer.lines.is_empty() {
+        start = buffer.lines.len() - 1;
+    }
+    if start == 0 {
+        return;
+    }
+    let dropped: Vec<Vec<u8>> = buffer.lines.drain(..start).collect();
+    buffer.base += start as u64;
+    let mut dropped_bytes = 0usize;
+    let mut alternate = false;
+    for line in &dropped {
+        dropped_bytes += line.len() + 1;
+        if !alternate && has_alt_screen_transition(line) {
+            alternate = true;
+        }
+    }
+    buffer.dropped_bytes += dropped_bytes;
+    if alternate {
+        buffer.alternate_dropped = true;
+    }
+    let now = Instant::now();
+    let due = buffer
+        .last_drop_warn
+        .map_or(true, |last| now.duration_since(last) >= SHELL_DROP_WARN_INTERVAL);
+    let notice = format!(
+        "{}{} bytes while the renderer was busy]",
+        SHELL_DROP_NOTICE, buffer.dropped_bytes
+    );
+    if !due && !alternate {
+        if let Some(first) = buffer.pending_notices.first_mut() {
+            *first = notice;
+        }
+        return;
+    }
+    buffer.pending_notices = vec![notice];
+    if alternate || buffer.alternate_dropped {
+        buffer.pending_notices.push(SHELL_RESYNC_NOTICE.to_string());
+    }
+    if due {
+        eprintln!(
+            "terminal output queue saturated dropped={} bytes",
+            buffer.dropped_bytes
+        );
+    }
+    buffer.dropped_bytes = 0;
+    buffer.alternate_dropped = false;
+    buffer.last_drop_warn = Some(now);
 }
 
 fn shell_tail(buffer: &ShellBuffer) -> String {
@@ -387,35 +487,27 @@ fn shell_tail(buffer: &ShellBuffer) -> String {
     tail
 }
 
-fn shell_snapshot(buffer: &ShellBuffer, seq: u64) -> ShellRead {
-    if seq < buffer.base {
-        return ShellRead {
-            seq: buffer.seq,
-            rev: buffer.rev,
-            lines: buffer
-                .lines
-                .iter()
-                .map(|line| decode_output(line))
-                .collect(),
-            tail: shell_tail(buffer),
-            closed: buffer.closed,
-            reset: true,
-        };
-    }
-    let start = (seq - buffer.base) as usize;
+fn shell_snapshot(buffer: &mut ShellBuffer, seq: u64) -> ShellRead {
+    let reset = seq < buffer.base;
+    let start = if reset { 0 } else { (seq - buffer.base) as usize };
+    let mut lines: Vec<String> = buffer
+        .lines
+        .get(start..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|line| decode_output(line))
+        .collect();
+    /* Notices ride with the next snapshot; storing them in `lines` would let
+       a fast burst push them past the 128 KiB window before the renderer
+       polls. */
+    lines.extend(buffer.pending_notices.drain(..));
     ShellRead {
         seq: buffer.seq,
         rev: buffer.rev,
-        lines: buffer
-            .lines
-            .get(start..)
-            .unwrap_or(&[])
-            .iter()
-            .map(|line| decode_output(line))
-            .collect(),
+        lines,
         tail: shell_tail(buffer),
         closed: buffer.closed,
-        reset: false,
+        reset,
     }
 }
 
@@ -578,7 +670,7 @@ fn wait_snapshot(
             .map_err(|_| "终端状态已损坏")?;
         guard = next;
     }
-    Ok(shell_snapshot(&guard, seq))
+    Ok(shell_snapshot(&mut guard, seq))
 }
 
 pub fn read_shell(

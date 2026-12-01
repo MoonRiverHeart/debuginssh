@@ -10,6 +10,16 @@ const {
   commandTemplateParameterCount,
   renderCommandTemplate,
   removeCommandFolder,
+  capTerminalOutput,
+  hasAlternateScreenTransition,
+  terminalOutputDropNotice,
+  utf8ByteLength,
+  TERMINAL_OUTPUT_BATCH_BYTES,
+  TERMINAL_OUTPUT_BUDGET_BYTES,
+  TERMINAL_OUTPUT_MAX_BATCHES,
+  TERMINAL_OUTPUT_MAX_BATCHES_PER_TAB,
+  TERMINAL_OUTPUT_RESYNC_NOTICE,
+  TERMINAL_OUTPUT_WARN_INTERVAL_MS,
 } = await import('../src/mechanics.ts')
 
 test('the placeholder grammar is the native 1-based [p#N]', () => {
@@ -91,4 +101,61 @@ test('the legacy 0x3feb map migrates to all off only below version 2', () => {
   assert.equal(logCategoryMask(migrateLogCategories(legacy, 1)), 0)
   assert.equal(migrateLogCategories(legacy, 2).connection, false)
   assert.equal(migrateLogCategories(legacy, 2).app, true)
+})
+
+
+test('terminal output budget is the native eight 16 KiB batches per tab', () => {
+  assert.equal(TERMINAL_OUTPUT_BATCH_BYTES, 16384)
+  assert.equal(TERMINAL_OUTPUT_MAX_BATCHES_PER_TAB, 8)
+  assert.equal(TERMINAL_OUTPUT_BUDGET_BYTES, 131072)
+  assert.equal(TERMINAL_OUTPUT_MAX_BATCHES, 127)
+  assert.equal(TERMINAL_OUTPUT_WARN_INTERVAL_MS, 30000)
+})
+
+test('utf8ByteLength counts the bytes the native queue counts', () => {
+  assert.equal(utf8ByteLength('abc'), 3)
+  assert.equal(utf8ByteLength('终端'), 6)
+  assert.equal(utf8ByteLength('😀'), 4)
+})
+
+test('terminal output cap keeps the newest lines and reports dropped bytes', () => {
+  const line = 'x'.repeat(999)
+  const lines = Array.from({ length: 200 }, (_, index) => `line ${index} ${line}`)
+  const capped = capTerminalOutput(lines, (value) => value)
+  assert.ok(capped.lines.length < lines.length)
+  assert.equal(capped.lines.at(-1), lines.at(-1))
+  assert.ok(capped.droppedBytes > 0)
+  assert.equal(capped.alternateScreen, false)
+  assert.equal(capped.droppedLines + capped.lines.length, lines.length)
+})
+
+test('dropping an alternate-screen switch asks the user to resync', () => {
+  assert.equal(hasAlternateScreenTransition('\u001b[?1049h'), true)
+  assert.equal(hasAlternateScreenTransition('\u001b[?47l'), true)
+  assert.equal(hasAlternateScreenTransition('\u001b[?25h'), false)
+  const lines = [
+    `start \u001b[?1049h ${'y'.repeat(1000)}`,
+    ...Array.from({ length: 200 }, (_, index) => `line ${index} ${'x'.repeat(999)}`),
+  ]
+  const capped = capTerminalOutput(lines, (value) => value)
+  assert.equal(capped.alternateScreen, true)
+})
+
+test('drop notices use the exact native wording', () => {
+  assert.equal(
+    terminalOutputDropNotice(1234),
+    '[FileTerm: local terminal output dropped 1234 bytes while the renderer was busy]',
+  )
+  assert.equal(
+    TERMINAL_OUTPUT_RESYNC_NOTICE,
+    '[FileTerm: dropped output may include alternate screen transitions; terminal state may be inconsistent \u2014 run `reset` or Ctrl+L to resync]',
+  )
+})
+
+
+test('one oversized line is kept instead of emptying the terminal', () => {
+  const huge = 'x'.repeat(200_000)
+  const capped = capTerminalOutput([huge], (value) => value)
+  assert.deepEqual(capped.lines, [huge])
+  assert.equal(capped.droppedBytes, 0)
 })

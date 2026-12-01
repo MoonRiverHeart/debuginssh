@@ -30,7 +30,16 @@ import {
 import type { AiAnalysisSettings, CommandTemplate, Connection, HistoryEntry, LogLevel, LogLine, StagedEntry } from '../types'
 import type { LogUnit } from '../features'
 import { LOG_LEVEL_COLORS } from '../data'
-import { COMMAND_HISTORY_LIMIT, COMMAND_HISTORY_UI_LIMIT, LOG_LEVELS } from '../mechanics'
+import {
+  COMMAND_HISTORY_LIMIT,
+  COMMAND_HISTORY_UI_LIMIT,
+  LOG_LEVELS,
+  TERMINAL_OUTPUT_DROP_PREFIX,
+  TERMINAL_OUTPUT_RESYNC_NOTICE,
+  TERMINAL_OUTPUT_WARN_INTERVAL_MS,
+  capTerminalOutput,
+  terminalOutputDropNotice,
+} from '../mechanics'
 import { CommandText, RichText } from '../format'
 import { aiSupported, backend, errorText, localShellSupported, shellSupported, telnetSupported, type AuthInput, type ConnectInfo } from '../api'
 import { renderTerminalLine } from '../term'
@@ -64,7 +73,6 @@ import {
 import { MarkdownView } from '../markdown'
 
 const ALL_LEVELS: LogLevel[] = [...LOG_LEVELS]
-const MAX_TERMINAL_LINES = 4000
 
 /* cmd.exe and PowerShell both say "not recognized" when a Linux command is
    typed on a Windows host; a short hint is friendlier than the raw error. */
@@ -334,6 +342,11 @@ export function TerminalView({
   const templatePopRef = useRef<HTMLDivElement>(null)
   const stickToBottom = useRef(true)
   const lineId = useRef(0)
+  /* Native terminal flow control (0x28374d0 / 0x212fa50): one tab keeps at
+     most 8 × 16 KiB of display output and a saturated queue is announced at
+     most once every 30 s. Counts accumulate between notices. */
+  const droppedBytes = useRef(0)
+  const dropNoticeAt = useRef(0)
   const windowsHintShown = useRef(false)
   const announcedClosed = useRef(false)
 
@@ -473,6 +486,49 @@ export function TerminalView({
     [staging, stagingQuery],
   )
 
+  function capLines(next: LogLine[]): LogLine[] {
+    const capped = capTerminalOutput(next, (line) => line.message)
+    if (!capped.droppedBytes && !capped.alternateScreen) return capped.lines
+    /* The bridge already caps at the native 128 KiB and delivers its own
+       notice with this snapshot; don't add a second one for the renderer's
+       4000-row safety trim. */
+    if (capped.lines.some((line) => line.message.startsWith(TERMINAL_OUTPUT_DROP_PREFIX))) {
+      droppedBytes.current = 0
+      return capped.lines
+    }
+    droppedBytes.current += capped.droppedBytes
+    const now = Date.now()
+    const due = now - dropNoticeAt.current >= TERMINAL_OUTPUT_WARN_INTERVAL_MS
+    if (!due && !capped.alternateScreen) return capped.lines
+    const stamp = clock()
+    lineId.current += 1
+    const notice: LogLine = {
+      id: `drop-${Date.now()}-${lineId.current}`,
+      time: stamp,
+      level: 'WARN',
+      source: 'system',
+      message: terminalOutputDropNotice(droppedBytes.current),
+      raw: '',
+      unitId: currentUnitId.current,
+    }
+    const extra: LogLine[] = []
+    if (capped.alternateScreen) {
+      lineId.current += 1
+      extra.push({
+        id: `resync-${Date.now()}-${lineId.current}`,
+        time: stamp,
+        level: 'WARN',
+        source: 'system',
+        message: TERMINAL_OUTPUT_RESYNC_NOTICE,
+        raw: '',
+        unitId: currentUnitId.current,
+      })
+    }
+    droppedBytes.current = 0
+    dropNoticeAt.current = now
+    return [...capped.lines, notice, ...extra]
+  }
+
   function appendSystem(text: string, level: LogLevel = 'INFO') {
     lineId.current += 1
     const line: LogLine = {
@@ -484,7 +540,7 @@ export function TerminalView({
       raw: text,
       unitId: currentUnitId.current,
     }
-    setLines((prev) => [...prev, line].slice(-MAX_TERMINAL_LINES))
+    setLines((prev) => capLines([...prev, line]))
   }
 
   function appendOutput(text: string, stderr: boolean) {
@@ -508,7 +564,7 @@ export function TerminalView({
         unitId: currentUnitId.current,
       }
     })
-    setLines((prev) => [...prev, ...additions].slice(-MAX_TERMINAL_LINES))
+    setLines((prev) => capLines([...prev, ...additions]))
   }
 
   /**
@@ -531,7 +587,7 @@ export function TerminalView({
       unitId: id,
       unitCommand: command,
     }
-    setLines((prev) => [...prev, marker].slice(-MAX_TERMINAL_LINES))
+    setLines((prev) => capLines([...prev, marker]))
     return id
   }
 
@@ -596,7 +652,7 @@ export function TerminalView({
           unitId: currentUnitId.current,
         })
       }
-      return next.slice(-MAX_TERMINAL_LINES)
+      return capLines(next)
     })
   }
 

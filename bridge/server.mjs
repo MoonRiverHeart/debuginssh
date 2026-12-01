@@ -36,6 +36,16 @@ const sessions = new Map()
 const shells = new Map()
 const localShells = new Map()
 const telnetChannels = new Map()
+/* Native terminal flow control (app/MECHANICS.md §25):
+   OutputQueue::enqueue (0x28374d0) grows one batch while it stays below
+   0x4001 bytes, refuses a ninth batch for one tab (cmp rbx, 7) and a 128th
+   batch for the whole queue (cmp [rsp+0x10], 0x7f). A tab therefore has
+   at most 8 × 16 KiB = 128 KiB of undisplayed output. The saturated-queue
+   warning is throttled to once every 30 s (0x212fa50, cmp rax, 0x1d). */
+const TERMINAL_OUTPUT_BATCH_BYTES = 16 * 1024
+const TERMINAL_OUTPUT_MAX_BATCHES_PER_TAB = 8
+const MAX_SHELL_BYTES = TERMINAL_OUTPUT_BATCH_BYTES * TERMINAL_OUTPUT_MAX_BATCHES_PER_TAB
+const TERMINAL_OUTPUT_WARN_MS = 30_000
 const MAX_SHELL_LINES = 5000
 const SHELL_POLL_MS = 20_000
 
@@ -368,6 +378,74 @@ function notifyShell(shell) {
   for (const wake of waiters) wake()
 }
 
+function shellDropNotice(bytes) {
+  return `[FileTerm: local terminal output dropped ${bytes} bytes while the renderer was busy]`
+}
+
+const TERMINAL_OUTPUT_RESYNC_NOTICE =
+  '[FileTerm: dropped output may include alternate screen transitions; terminal state may be inconsistent \u2014 run `reset` or Ctrl+L to resync]'
+
+const ALT_SCREEN_TRANSITION = /\x1b\[\?(?:1049|1047|47)[hl]/
+
+/* Keep the newest output within the native 128 KiB tab budget. When lines are
+   discarded, remember how many bytes went and append the original's notice;
+   the notice itself is throttled to 30 s, and an alternate-screen switch in the
+   dropped range adds the resync hint. The marker is appended after the newest
+   line so a poll that is already in flight still delivers it. */
+function capShell(shell) {
+  shell.pendingNotices ??= []
+  let bytes = 0
+  let start = shell.lines.length
+  for (let index = shell.lines.length - 1; index >= 0; index -= 1) {
+    const size = shell.lines[index].length + 1
+    if (bytes + size > MAX_SHELL_BYTES) break
+    bytes += size
+    start = index
+  }
+  start = Math.max(start, shell.lines.length - MAX_SHELL_LINES)
+  /* One line larger than the budget is still kept, so the terminal never goes
+     blank because of one oversized paste. */
+  if (start >= shell.lines.length && shell.lines.length > 0) {
+    start = shell.lines.length - 1
+  }
+  if (start <= 0) return
+  const dropped = shell.lines.splice(0, start)
+  shell.base += start
+  let droppedBytes = 0
+  let alternate = false
+  for (const line of dropped) {
+    droppedBytes += line.length + 1
+    if (!alternate && ALT_SCREEN_TRANSITION.test(line.toString('latin1'))) alternate = true
+  }
+  shell.droppedBytes = (shell.droppedBytes || 0) + droppedBytes
+  if (alternate) shell.alternateDropped = true
+  const now = Date.now()
+  const due = now - (shell.lastDropWarn || 0) >= TERMINAL_OUTPUT_WARN_MS
+  if (!due && !alternate) {
+    /* Still accumulating into a notice the renderer has not seen yet: keep
+       its byte count current instead of losing the total. */
+    if (shell.pendingNotices.length) {
+      shell.pendingNotices[0] = shellDropNotice(shell.droppedBytes)
+    }
+    return
+  }
+  /* Notices are delivered with the next snapshot instead of being stored in
+     `lines`: a fast burst would push a stored notice past the 128 KiB window
+     before the renderer polls, losing exactly the message that explains the
+     gap. Replacing the pending list keeps the newest total. */
+  const notices = [shellDropNotice(shell.droppedBytes)]
+  if (alternate || shell.alternateDropped) notices.push(TERMINAL_OUTPUT_RESYNC_NOTICE)
+  shell.pendingNotices = notices
+  if (due) {
+    console.warn(
+      `terminal output queue saturated id=${shell.id} dropped=${shell.droppedBytes} bytes`,
+    )
+  }
+  shell.droppedBytes = 0
+  shell.alternateDropped = false
+  shell.lastDropWarn = now
+}
+
 function feedShell(shell, chunk) {
   if (!chunk || !chunk.length) return
   shell.rev += 1
@@ -382,33 +460,22 @@ function feedShell(shell, chunk) {
     newline = buffer.indexOf(0x0a)
   }
   shell.partial = Buffer.from(buffer)
-  if (shell.lines.length > MAX_SHELL_LINES) {
-    const drop = shell.lines.length - MAX_SHELL_LINES
-    shell.lines.splice(0, drop)
-    shell.base += drop
-  }
+  capShell(shell)
   notifyShell(shell)
 }
 
 function shellSnapshot(shell, seq) {
-  if (seq < shell.base) {
-    return {
-      seq: shell.seq,
-      rev: shell.rev,
-      lines: shell.lines.map((line) => decodeOutputBytes(line)),
-      tail: shellTail(shell),
-      closed: shell.closed,
-      reset: true,
-    }
-  }
-  const start = seq - shell.base
+  const reset = seq < shell.base
+  const start = reset ? 0 : seq - shell.base
+  const lines = shell.lines.slice(start).map((line) => decodeOutputBytes(line))
+  const notices = shell.pendingNotices.splice(0)
   return {
     seq: shell.seq,
     rev: shell.rev,
-    lines: shell.lines.slice(start).map((line) => decodeOutputBytes(line)),
+    lines: [...lines, ...notices],
     tail: shellTail(shell),
     closed: shell.closed,
-    reset: false,
+    reset,
   }
 }
 
@@ -467,6 +534,10 @@ function openShell(id, cols, rows) {
           closed: false,
           error: null,
           waiters: [],
+          droppedBytes: 0,
+          alternateDropped: false,
+          lastDropWarn: 0,
+          pendingNotices: [],
         }
         shells.set(id, shell)
         stream.on('data', (chunk) => feedShell(shell, chunk))
@@ -479,6 +550,7 @@ function openShell(id, cols, rows) {
             shell.lines.push(Buffer.from(shell.partial))
             shell.seq += 1
             shell.partial = Buffer.alloc(0)
+            capShell(shell)
           }
           shell.closed = true
           notifyShell(shell)
@@ -744,6 +816,10 @@ function openLocalShell(id, cols, rows) {
       error: null,
       waiters: [],
       shell: path.basename(spec.command),
+      droppedBytes: 0,
+      alternateDropped: false,
+      lastDropWarn: 0,
+      pendingNotices: [],
     }
     localShells.set(id, shell)
     proc.stdout.on('data', (chunk) => feedShell(shell, chunk))
@@ -908,6 +984,10 @@ function openTelnet(id, host, port, cols, rows) {
       waiters: [],
       banner: '',
       started,
+      droppedBytes: 0,
+      alternateDropped: false,
+      lastDropWarn: 0,
+      pendingNotices: [],
       stream: {
         write: (data) => {
           if (channel.closed) return

@@ -2100,3 +2100,119 @@ checks. The result uses the same saved-result map and Markdown panel.
   `ai-beautify-dialog2.png`, `connect-failure-ai.png`,
   `terminal-background.png`, `transfer-git.png`,
   `telnet-ssh-detect.png`.
+
+## 25. 终端输出流控：16 KiB 批次、8 批/标签、30 秒告警（0x28374d0）
+
+本次反编译的是重建版“交互终端”背后的原生输出队列。原程序的 PTY 输出不会
+无限堆在内存里：`OutputQueue::enqueue` 给每个标签维护若干批次，队满时丢弃
+最旧的待显示输出，并在终端里追加一条说明。重建版此前只按 5000 行静默截断，
+既没有原生上限，也没有告诉用户丢了什么；本次把这条规则补上。
+
+### 25.1 本次读取的函数
+
+| 地址 | 符号 | 作用 |
+|---|---|---|
+| `0x28374d0` | `<OutputQueue>::enqueue` | 按标签合并批次，检查 16 KiB / 8 批 / 127 批上限，返回是否接收 |
+| `0x2130210` | `<TerminalOutputSubscription>::enqueue` | 调用上面的队列；失败时写 “window display queue saturated window=” 告警 |
+| `0x212fa50` | `<TerminalOutputSubscription>::should_warn` | 告警节流：距上次超过 29 秒才再次返回 true |
+| `0x1a09760` | `append_local_output_chunk` | 把丢弃字节数格式化成终端里的提示；必要时追加 alternate-screen 提示 |
+| `0x1a09a20` | `queue_local_terminal_output` | 解析 OSC/转义序列后把输出块 `try_send` 到有界通道；通道满时记 WARN |
+| `0x1a06bd0` | `run_pty_loop` | 本机 PTY 循环：`recv_timeout` 为 50 ms，窗口尺寸变化时才 resize |
+
+### 25.2 一个批次最多 16 KiB（`0x28374d0`）
+
+同一标签已有批次时，先取该批次当前长度，再加上新数据长度：
+
+```asm
+0x2837732  mov  rsi, [r13+0x28]   ; 当前批次长度
+0x2837736  mov  rax, [rsp]        ; 新数据长度
+0x283773a  add  rax, rsi
+0x283773d  cmp  rax, 0x4001
+0x2837743  jae  0x2837783         ; ≥ 16385 → 不开新批次，走“已满”分支
+```
+
+因此单个批次最多 **16 384 字节（0x4000）**；再多的数据必须放进另一个批次。
+
+### 25.3 每个标签最多 8 批，整个队列最多 127 批
+
+当没有可追加的批次时，函数统计该标签已有的批次数；超过 7 就拒绝：
+
+```asm
+0x283788e  cmp  qword ptr [rsp+0x10], 0x7f   ; 整个队列的批次数
+0x2837894  ja   0x28378b8                   ; > 127 → 饱和
+0x2837896  cmp  rbx, 7                       ; 该标签已有的批次数
+0x283789a  ja   0x28378b8                   ; > 7 → 饱和
+0x2837c44  mov  al, 1                        ; 接受
+0x2837c46  ...                               ; 返回 bool
+```
+
+由此得到两个上限：
+
+- **每标签**：8 批 × 16 KiB = **131 072 字节**待显示输出；
+- **全部标签**：127 批 × 16 KiB = **2 080 768 字节**。
+
+`enqueue` 返回 `true` 表示已接收；返回 `false` 时
+`TerminalOutputSubscription::enqueue` 会写一条
+“window display queue saturated window=…” 的 WARN。
+
+### 25.4 告警节流：30 秒（`0x212fa50`）
+
+`should_warn` 读取上次告警的时间戳，与当前时间比较：
+
+```asm
+0x212fb1b  call [0x35abab0]     ; Instant::elapsed
+0x212fb24  cmp  rax, 0x1d       ; 29 秒
+0x212fb28  jbe  0x212faa1       ; ≤ 29 s → 不再告警
+```
+
+也就是 **至少间隔 30 秒**才允许下一次告警（`0x1d` = 29 秒，严格大于才通过）。
+
+### 25.5 丢包提示的原文（`0x1a09760`）
+
+`append_local_output_chunk` 在发现 `LocalOutputChunk` 带丢弃计数（结构体
+`+0x18`）时，用 `0x3d0de8` 的格式串生成一行：
+
+```text
+\r\n[FileTerm: local terminal output dropped % bytes while the renderer was busy]\r\n
+```
+
+如果该块的 alternate-screen 标志（`+0x20`）为真，再追加 `0x13fcf90` 处
+143 字节（`0x8f`）的提示：
+
+```text
+\r\n[FileTerm: dropped output may include alternate screen transitions; terminal state may be inconsistent — run `reset` or Ctrl+L to resync]\r\n
+```
+
+`queue_local_terminal_output`（`0x1a09a20`）用有界通道的 `try_send` 投递
+输出块；投递失败时只记 WARN，不阻塞 PTY 读取。`run_pty_loop`（`0x1a06bd0`）
+的命令轮询超时为 `0x2faf080` 纳秒 = **50 ms**，窗口尺寸未变化时不重复 resize。
+
+### 25.6 重建版怎么用
+
+| 位置 | 改动 |
+|---|---|
+| `src/mechanics.ts` | 新增 `TERMINAL_OUTPUT_BATCH_BYTES=16384`、`TERMINAL_OUTPUT_MAX_BATCHES_PER_TAB=8`、`TERMINAL_OUTPUT_BUDGET_BYTES=131072`、`TERMINAL_OUTPUT_MAX_BATCHES=127`、`TERMINAL_OUTPUT_WARN_INTERVAL_MS=30000`；`terminalOutputDropNotice()`、`TERMINAL_OUTPUT_RESYNC_NOTICE`、`utf8ByteLength()`、`hasAlternateScreenTransition()`、`capTerminalOutput()` |
+| `src/components/Terminal.tsx` | 日志不再是 `slice(-4000)` 静默截断：`capTerminalOutput` 按 128 KiB 预算保留最新输出，丢弃时最多每 30 秒追加原生丢弃提示；丢弃区间含 `ESC [?1049/?1047/?47` 时追加 resync 提示。4000 行只作为 React 列表安全上限 |
+| `bridge/server.mjs` | `feedShell` 使用同一 128 KiB 预算（另保留 5000 行安全上限），按原生文案生成提示；提示不存进 `lines`，而是随下一次 `shellSnapshot` 交付，避免快速输出把提示本身挤出窗口；丢弃告警 30 秒一条 |
+| `src-tauri/src/ssh.rs` | `ShellBuffer` 增加 `dropped_bytes` / `alternate_dropped` / `last_drop_warn` / `pending_notices`；`cap_shell_output()` 与 Node 桥接层同规则，SSH、本机 PTY、Telnet 三条读取路径共用 |
+
+### 25.7 验证
+
+- `npm test`：45/45 通过，新增 6 条终端流控测试（预算常量、UTF-8 字节数、
+  保留最新行、alternate-screen 识别、提示原文、超长单行不被清空）。
+- 端到端：在本机 sshd 上打开真实 PTY，执行
+  `printf '\033[?1049h'; seq 1 60000; printf '\033[?1049l'`，1.5 秒后再读：
+  终端收到 `[FileTerm: local terminal output dropped … bytes while the renderer
+  was busy]`（本次约 31.8 万字节）和 resync 提示；保留输出约 30 KB（5000 行安全上限先
+  触发），说明字节预算与行数保护都在工作。本机 PTY（`local/shell/*`）用同一
+  段桥接代码做了同样的 60000 行测试，同样收到两条提示。
+- `npm run build`：tsc + Vite 通过。
+
+### 25.8 仍然没有恢复的
+
+- 原程序还有“127 批全局队列”和“渲染器 ack 后释放批次”的机制；网页桥接层
+  每个标签只有一个读取游标，没有跨标签的全局队列，所以 127 批上限只记录在
+  `TERMINAL_OUTPUT_MAX_BATCHES` 里，没有对应的全局调度器。
+- 原生丢弃提示是“每个丢弃块一条”；重建版为避免刷屏，把提示更新为累计字节数
+  并最多 30 秒一条。文案、字节计数和 alternate-screen 条件与原生一致，频率
+  是重建版的呈现选择。

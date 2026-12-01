@@ -912,3 +912,136 @@ export function removeCommandFolder<
       .map((folder) => (folder.parentId === id ? { ...folder, parentId } : folder)),
   }
 }
+
+/* ── Terminal output flow control (0x28374d0 / 0x212fa50 / 0x1a09760) ────── */
+
+/**
+ * `OutputQueue::enqueue` at 0x28374d0 grows the batch for a tab while its
+ * length stays below 0x4001 bytes, so one batch holds at most 16 KiB:
+ *   0x2837732  mov  rsi, [r13+0x28]   ; current batch length
+ *   0x2837736  mov  rax, [rsp]        ; incoming length
+ *   0x283773a  add  rax, rsi
+ *   0x283773d  cmp  rax, 0x4001
+ *   0x2837743  jae  saturated         ; 16 KiB + 1 → start another batch
+ */
+export const TERMINAL_OUTPUT_BATCH_BYTES = 16_384
+/**
+ * The same function refuses a ninth batch for one tab:
+ *   0x2837896  cmp rbx, 7             ; existing batches for this tab
+ *   0x283789a  ja  saturated
+ * so a tab may hold at most 8 × 16 KiB = 128 KiB of undisplayed output.
+ */
+export const TERMINAL_OUTPUT_MAX_BATCHES_PER_TAB = 8
+export const TERMINAL_OUTPUT_BUDGET_BYTES =
+  TERMINAL_OUTPUT_BATCH_BYTES * TERMINAL_OUTPUT_MAX_BATCHES_PER_TAB
+/**
+ * The whole display queue is capped at 127 batches:
+ *   0x283788e  cmp qword [rsp+0x10], 0x7f
+ *   0x2837894  ja  saturated
+ */
+export const TERMINAL_OUTPUT_MAX_BATCHES = 127
+
+/**
+ * `TerminalOutputSubscription::should_warn` at 0x212fa50 returns true only
+ * when the previous warning is older than 29 s (`cmp rax, 0x1d` at 0x212fb24),
+ * i.e. the saturated-queue warning is logged at most once every 30 seconds.
+ */
+export const TERMINAL_OUTPUT_WARN_INTERVAL_MS = 30_000
+
+/**
+ * Exact drop notice built by `append_local_output_chunk` (0x1a09760), whose
+ * format string is at 0x3d0de8:
+ *   "[FileTerm: local terminal output dropped % bytes while the renderer was busy]"
+ * The original wraps it in CRLF.
+ */
+export const TERMINAL_OUTPUT_DROP_PREFIX = '[FileTerm: local terminal output dropped '
+
+export function terminalOutputDropNotice(droppedBytes: number): string {
+  const bytes = Math.max(0, Math.floor(Number.isFinite(droppedBytes) ? droppedBytes : 0))
+  return `${TERMINAL_OUTPUT_DROP_PREFIX}${bytes} bytes while the renderer was busy]`
+}
+
+/**
+ * The 143-byte follow-up at 0x13fcf90, appended when the dropped chunk had the
+ * alt-screen flag set (byte +0x20 of LocalOutputChunk):
+ *   "[FileTerm: dropped output may include alternate screen transitions;
+ *     terminal state may be inconsistent — run `reset` or Ctrl+L to resync]"
+ */
+export const TERMINAL_OUTPUT_RESYNC_NOTICE =
+  '[FileTerm: dropped output may include alternate screen transitions; terminal state may be inconsistent — run `reset` or Ctrl+L to resync]'
+
+/** UTF-8 length, matching the byte counts the native queue uses (`len`). */
+export function utf8ByteLength(value: string): number {
+  let bytes = 0
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4
+      index += 1
+    } else bytes += 3
+  }
+  return bytes
+}
+
+/** True when a chunk can switch the alternate screen (ESC [?1049 / ?47 / ?1047). */
+export function hasAlternateScreenTransition(value: string | Uint8Array): boolean {
+  let text: string
+  if (typeof value === 'string') text = value
+  else {
+    text = ''
+    for (const byte of value) text += String.fromCharCode(byte)
+  }
+  return /\x1b\[\?(?:1049|1047|47)[hl]/.test(text)
+}
+
+export interface TerminalOutputCap<T> {
+  /** Newest lines that fit in the byte budget. */
+  lines: T[]
+  droppedLines: number
+  droppedBytes: number
+  alternateScreen: boolean
+}
+
+/**
+ * Mirrors the per-tab part of `OutputQueue::enqueue` (0x28374d0): keep at most
+ * eight 16 KiB batches by discarding the oldest lines once the text budget is
+ * exceeded. The caller decides how to surface `droppedBytes`; the native
+ * renderer appends `terminalOutputDropNotice()` and, when the dropped bytes
+ * contained an alt-screen switch, `TERMINAL_OUTPUT_RESYNC_NOTICE`.
+ */
+export function capTerminalOutput<T>(
+  lines: readonly T[],
+  textOf: (line: T) => string,
+  budget = TERMINAL_OUTPUT_BUDGET_BYTES,
+  maxLines = 4000,
+): TerminalOutputCap<T> {
+  let bytes = 0
+  let start = lines.length
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const size = utf8ByteLength(textOf(lines[index])) + 1
+    if (bytes + size > budget) break
+    bytes += size
+    start = index
+  }
+  /* The renderer also keeps at most 4000 rows so a flood of one-byte lines
+     cannot turn the log into an unbounded React list; the byte budget remains
+     the native limit and normally binds first. */
+  start = Math.max(start, lines.length - Math.max(0, Math.floor(maxLines)))
+  /* A single line can exceed the budget (a pasted JSON blob, for example);
+     keep it instead of returning an empty terminal. */
+  if (start >= lines.length && lines.length > 0) start = lines.length - 1
+  if (start <= 0) {
+    return { lines: [...lines], droppedLines: 0, droppedBytes: 0, alternateScreen: false }
+  }
+  const dropped = lines.slice(0, start)
+  let droppedBytes = 0
+  let alternateScreen = false
+  for (const line of dropped) {
+    const text = textOf(line)
+    droppedBytes += utf8ByteLength(text) + 1
+    if (!alternateScreen && hasAlternateScreenTransition(text)) alternateScreen = true
+  }
+  return { lines: lines.slice(start), droppedLines: dropped.length, droppedBytes, alternateScreen }
+}
