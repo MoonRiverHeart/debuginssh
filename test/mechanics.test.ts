@@ -7,6 +7,11 @@ const {
   logCategoryMask,
   migrateLogCategories,
   normalizeLogCategories,
+  normalizeTerminalRenderer,
+  normalizeUpdateChannel,
+  DEFAULT_TERMINAL_RENDERER,
+  TERMINAL_RENDERER_FALLBACK,
+  DEFAULT_UPDATE_CHANNEL,
   commandTemplateParameterCount,
   renderCommandTemplate,
   removeCommandFolder,
@@ -158,4 +163,27 @@ test('one oversized line is kept instead of emptying the terminal', () => {
   const capped = capTerminalOutput([huge], (value) => value)
   assert.deepEqual(capped.lines, [huge])
   assert.equal(capped.droppedBytes, 0)
+})
+
+test('terminalRenderer keeps webgl and rewrites everything else to dom', () => {
+  /* app_get_ui_preferences 0x19da6ce builds "webgl"; normalize 0x19e3ed7
+     accepts it, and 0x19e3f15 rewrites every other value to "dom". */
+  assert.equal(DEFAULT_TERMINAL_RENDERER, 'webgl')
+  assert.equal(TERMINAL_RENDERER_FALLBACK, 'dom')
+  assert.equal(normalizeTerminalRenderer('webgl'), 'webgl')
+  assert.equal(normalizeTerminalRenderer('dom'), 'dom')
+  assert.equal(normalizeTerminalRenderer('canvas'), 'dom')
+  assert.equal(normalizeTerminalRenderer('WebGL'), 'dom')
+  assert.equal(normalizeTerminalRenderer(undefined), 'dom')
+})
+
+test('updateChannel keeps stable and rewrites everything else to beta', () => {
+  /* default "beta" at 0x19da781; normalize 0x19e42d8 accepts "stable"
+     (0x19e42f2) and 0x19e4338 rewrites anything else to "beta". */
+  assert.equal(DEFAULT_UPDATE_CHANNEL, 'beta')
+  assert.equal(normalizeUpdateChannel('beta'), 'beta')
+  assert.equal(normalizeUpdateChannel('stable'), 'stable')
+  assert.equal(normalizeUpdateChannel('nightly'), 'beta')
+  assert.equal(normalizeUpdateChannel(''), 'beta')
+  assert.equal(normalizeUpdateChannel(undefined), 'beta')
 })

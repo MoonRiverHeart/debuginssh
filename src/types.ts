@@ -59,6 +59,9 @@ export interface LogLine {
   message: string
   detail?: string
   raw: string
+  /** The line before escape-sequence cleanup, used to replay full-screen
+      programs such as top (issue #36). */
+  ansi?: string
   /** Command unit this line belongs to (issue #12). */
   unitId?: string
   /** Set only on the marker line that starts a unit. */

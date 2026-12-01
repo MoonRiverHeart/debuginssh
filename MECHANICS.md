@@ -35,6 +35,31 @@ below. The monitoring and font-weight functions were read in this pass with
 `native_function_disassemble` / `native_bytes_show`. Addresses are virtual
 addresses in the unrelocated PIE image.
 
+### This pass (terminalRenderer and updateChannel)
+
+This pass re-opened the original `/bin/fileterm` with `core_target_open`, located
+the preference names with `native_strings_find` (`terminalRenderer` at
+`0x3f3c20`; `updateChannel` at `0x403494`, inside the `UiPreferences` key table
+that starts at `0x402e60`), followed the references into the `UiPreferences`
+serializer (`0x198a390`) and the two preference readers
+(`app_get_ui_preferences` `0x19da500`, `normalize_ui_preferences` `0x19e3d90`),
+and read each one with `native_function_pseudocode`, waiting for every result.
+Two preference fields the earlier passes had not covered are now documented and
+implemented:
+
+- **`terminalRenderer`** (`UiPreferences +0x30`): default **`webgl`**, accepted
+  values exactly **`webgl`** / **`dom`**, anything else rewritten to **`dom`**.
+- **`updateChannel`** (`UiPreferences +0x5a8`): default **`beta`**, accepted
+  values exactly **`beta`** / **`stable`**, anything else rewritten to
+  **`beta`**.
+
+The pass also found that **`filePanelRememberRatio`** (`+0x765`) is serialized
+as a **bool**, not a number. The exact instructions, field offsets and the
+rebuild changes are in §26; the settings are in `src/mechanics.ts`,
+`src/components/Settings.tsx`, `src/components/Terminal.tsx` and
+`src/components/TopBar.tsx`, and `npm test` (47/47) plus `npm run build` pass
+afterwards.
+
 ### Latest pass (overview section model)
 
 The newest decompilation pass decoded the overview page's section model, which
@@ -140,6 +165,13 @@ stylesheet reads, and the scope constants were wrong. Details in §14.
 | `0x19e7090` | `commands::transfer_conflict_policy` | parses `conflictPolicy`; absent → variant 2 |
 | `0x1a048a0` | `transfers::prepare_conflict_task` | variant 2 produces no conflict task (skip) |
 | `0x19e3d90` | `normalize_ui_preferences` | zoom 80–200, theme/tab/shell fallbacks, 63 saved themes |
+| `0x198a390` | `UiPreferences::serialize` | field order; `terminalRenderer` key and value offset; `filePanelRememberRatio` is a bool |
+| `0x3f3c20` | `"terminalRenderer"` key string | 16-byte key read by the serializer at `0x198a4ad` |
+| `0x19da6ce` | `app_get_ui_preferences` | default `terminalRenderer` = `webgl` |
+| `0x19e3ed7` / `0x19e3f15` | `normalize_ui_preferences` | accept `webgl`, rewrite every other value to `dom` |
+| `0x19da781` | `app_get_ui_preferences` | default `updateChannel` = `beta` |
+| `0x19e42d8` / `0x19e42f2` / `0x19e4338` | `normalize_ui_preferences` | accept `beta`/`stable`, rewrite every other value to `beta` |
+| `0x198b6b9` | `UiPreferences::serialize` | `filePanelRememberRatio` (`+0x765`) goes through `serialize_entryeb` (bool) |
 | `0x19da500` | `app_get_ui_preferences` | default preferences: 100 % zoom, `fileterm-dark`, `classic`, `single-row` |
 | `0x20b4320` | `<LogLevel>::parse` | exactly TRACE/DEBUG/INFO/WARN/ERROR, case-insensitive |
 | `0x19ed670` | `app_get_command_send_preferences` | no-file default: scope `current`, rememberSelections false; invalid stored scope falls back to `current` |
@@ -500,6 +532,13 @@ CSS font weight applied to the terminal text (`--term-weight`).
   unknown variants fall back to **`classic`**.
 - Tab-bar layout accepts `single-row` (10) and `host-groups` (11); anything
   else falls back to **`single-row`**.
+- `terminalRenderer` (`+0x30`) accepts exactly **`webgl`** and **`dom`**;
+  the fresh default is **`webgl`**, but an unknown/missing value is rewritten
+  to **`dom`** (see §26). The comparison is exact and case-sensitive.
+- `updateChannel` (`+0x5a8`) accepts exactly **`beta`** and **`stable`**;
+  the default and the fallback are both **`beta`** (see §26).
+- `filePanelRememberRatio` (`+0x765`) is a **bool** (default true), not a
+  ratio number: the serializer at `0x198b6b9` calls `serialize_entryeb`.
 - The prefs file name is **`ui-preferences.json`** (19 bytes, `0x13`).
 
 ### Saved custom themes
@@ -2216,3 +2255,175 @@ checks. The result uses the same saved-result map and Markdown panel.
 - 原生丢弃提示是“每个丢弃块一条”；重建版为避免刷屏，把提示更新为累计字节数
   并最多 30 秒一条。文案、字节计数和 alternate-screen 条件与原生一致，频率
   是重建版的呈现选择。
+
+---
+
+## 26. 终端渲染器与更新通道（UiPreferences +0x30 / +0x5a8）
+
+本节记录本次反编译新增的两个 `UiPreferences` 字段。两者都是字符串、都走
+`normalize_ui_preferences`（`0x19e3d90`）的“精确匹配 + 回退”逻辑，但默认值和
+回退值并不相同：渲染器默认 `webgl`、回退 `dom`；更新通道默认和回退都是
+`beta`。
+
+### 26.1 本次读取的函数与指令
+
+| 地址 | 符号 / 角色 | 读到了什么 |
+|---|---|---|
+| `0x19da500` | `app_get_ui_preferences` | 新配置的默认值：`terminalRenderer = "webgl"`、`updateChannel = "beta"` |
+| `0x19da6ce` | 同上，内联常量 | `mov dword ptr [rax], 0x67626577` → 小端 `"webg"`，随后写入 `'l'` |
+| `0x19da781` | 同上，内联常量 | `mov dword ptr [rax], 0x61746562` → `"beta"` |
+| `0x198a390` | `UiPreferences::serialize` | 字段顺序；`0x198a480/0x198a484` 读 `+0x38/+0x40`，`0x198a4ad` 写键名 |
+| `0x198b563` / `0x198b56a` | 同上 | 读取 `updateChannel` 的指针/长度 `+0x5b0/+0x5b8` |
+| `0x198b571` | 同上 | `lea rsi, [0x403494]` → 13 字节键名 `"updateChannel"` |
+| `0x3f3c20` | `"terminalRenderer"` | 16 字节的序列化键 |
+| `0x19e3ed7` | `normalize_ui_preferences` | `mov ecx, 0x67626577` → 比较 `"webg"` |
+| `0x19e3f15` | `normalize_ui_preferences` | `mov word ptr [rax], 0x6f64` + `'m'` → 回退 `"dom"` |
+| `0x19e42d8` | `normalize_ui_preferences` | 读取 `updateChannel` 的指针/长度 `+0x5b0/+0x5b8` |
+| `0x19e42f2` | `normalize_ui_preferences` | `mov ecx, 0x62617473` → 比较 `"stab"`（`"stable"`） |
+| `0x19e4338` | `normalize_ui_preferences` | `mov dword ptr [rax], 0x61746562` → 回退 `"beta"` |
+| `0x198b6b9` | `UiPreferences::serialize` | `filePanelRememberRatio`（`+0x765`）走 `serialize_entryeb`，即 **bool** |
+
+### 26.2 `terminalRenderer`（`+0x30`）
+
+`UiPreferences` 的前三个字段是三个 `String`。序列化器开头的读取顺序是：
+
+```text
+0x198a3cc  mov r15, [rbx+8]       ; theme 的指针
+0x198a3d0  mov r12, [rbx+0x10]    ; theme 的长度
+0x198a3d4  lea rdx, [0x4033bd]    ; "theme"（5 字节）
+0x198a416  mov r15, [rbx+0x20]    ; locale 的指针
+0x198a41e  lea rdx, [0x403404]    ; "locale"（6 字节）
+0x198a480  mov r15, [rbx+0x38]    ; terminalRenderer 的指针
+0x198a484  mov r12, [rbx+0x40]    ; terminalRenderer 的长度
+0x198a4ad  lea rdx, [0x3f3c20]    ; "terminalRenderer"（0x10 = 16 字节）
+```
+
+所以字段顺序是 **`theme` (+0x00) → `locale` (+0x18) → `terminalRenderer`
+(+0x30)**，紧接着才是序列化器在 `0x198a4ef` 读取的
+`terminalFontWeight`（`+0x75c`）。
+
+`app_get_ui_preferences` 为新配置构造的值是 5 字节 `webgl`：
+
+```text
+0x19da6ce  mov dword ptr [rax], 0x67626577   ; "webg"
+           (随后的字节写入)                   ; 'l'  → "webgl"
+```
+
+`normalize_ui_preferences` 的规则只有两条：
+
+```text
+0x19e3ed7  mov ecx, 0x67626577
+           cmp/xor ...                       ; 长度 5 且等于 "webgl" → 保留
+0x19e3f15  mov word ptr [rax], 0x6f64
+           mov byte ptr [rax+2], 0x6d        ; 其他任何值 → "dom"
+```
+
+因此：
+
+- 合法值：**`webgl`**、**`dom`**（大小写敏感、精确匹配）。
+- 新配置默认：**`webgl`**。
+- 非法值、缺失值：**`dom`**。注意回退值不是默认值，这是原版有意的不对称。
+- 保存时 `app_set_ui_preferences`（`0x19db300`）会先归一化再写
+  `ui-preferences.json`，所以磁盘上最终只会有这两个值之一。
+
+**重建版怎么用：**
+
+| 位置 | 改动 |
+|---|---|
+| `src/mechanics.ts` | `TERMINAL_RENDERERS`、`DEFAULT_TERMINAL_RENDERER='webgl'`、`TERMINAL_RENDERER_FALLBACK='dom'`、`normalizeTerminalRenderer()` |
+| `src/components/Settings.tsx` | “终端渲染器”一节，两个瓷贴 WebGL / DOM，显示当前值、默认值和回退值 |
+| `src/components/Terminal.tsx` | `.log-scroll` 增加 `data-renderer={renderer}` |
+| `src/styles.css` | `[data-renderer='webgl']` 使用 `translateZ(0)` + `will-change: transform` 建立 GPU 合成层；`[data-renderer='dom']` 恢复普通文档流 |
+| `src/App.tsx` | 读取/归一化/持久化 `terminalRenderer`，同时写到 `<html data-renderer>` |
+
+网页版的终端是 DOM 日志，不是原版的 WebGL 字形图集，所以这里的映射是
+**GPU 合成 vs 普通 DOM 渲染**，而不是重写一个 WebGL 终端；字段名、默认值、
+合法值和回退规则与原生一致。
+
+### 26.3 `updateChannel`（`+0x5a8`）
+
+`app_get_ui_preferences` 在 `0x19da781` 构造 4 字节 `beta`：
+
+```text
+0x19da781  mov dword ptr [rax], 0x61746562   ; "beta"
+```
+
+序列化器在 `0x198b563` / `0x198b56a` 读取 `+0x5b0`（指针）和 `+0x5b8`（长度），
+并在 `0x198b571` 用 `0x403494` 的 13 字节键名 `"updateChannel"` 写出该字段，
+所以 `+0x5a8` 就是 `updateChannel` 的 `String`。
+
+`normalize_ui_preferences` 从 `+0x5b0/+0x5b8` 读取该字段（`0x19e42d8`），长度
+为 6 时比较 `stable` 的前四个字节（`0x19e42f2` 的 `0x62617473` = `"stab"`），
+其余情况在 `0x19e4338` 写回 4 字节 `beta`。因此：
+
+- 合法值：**`beta`**、**`stable`**（精确匹配）。
+- 新配置默认：**`beta`**。
+- 非法值、缺失值：**`beta`**。
+
+**重建版怎么用：**
+
+| 位置 | 改动 |
+|---|---|
+| `src/mechanics.ts` | `UPDATE_CHANNELS`、`DEFAULT_UPDATE_CHANNEL='beta'`、`normalizeUpdateChannel()` |
+| `src/components/Settings.tsx` | “诊断与更新”里的“更新通道”一行，Beta / Stable 两个瓷贴 |
+| `src/components/TopBar.tsx` | “帮助 → 检查更新”的提示带上当前通道，例如 `已是最新版本 · v1.1.1（Beta 通道）` |
+| `src/config.ts` | `terminalRenderer` / `updateChannel` 进入个人配置的导出/导入，非法值按原生规则归一 |
+
+网页版没有原生更新器，所以通道目前只影响“检查更新”的结果文案和持久化；它不会
+下载或替换任何文件，这一点在界面文案里也写明了。
+
+### 26.4 `filePanelRememberRatio` 是 bool
+
+`UiPreferences::serialize` 在 `0x198b6b9` 处理 `+0x765` 时调用的是
+`serialize_entryeb`（`e` = 字段名，`b` = bool），键名是 22 字节的
+`filePanelRememberRatio`（`0x40350a`）。默认值 `1` 表示“记住文件面板比例”
+**开启**，不是比例数值。之前的表格把它记成 `1` 没有错，但不能把它当成分割比例
+来读取或写回。
+
+### 26.5 验证
+
+- 单元测试：`npm test` **47/47** 通过；新增两条：
+  - `terminalRenderer keeps webgl and rewrites everything else to dom`
+    （含 `canvas`、`WebGL`、`undefined` → `dom`）；
+  - `updateChannel keeps stable and rewrites everything else to beta`
+    （含 `nightly`、空串、`undefined` → `beta`）。
+- 构建：`npm run build`（`tsc -b && vite build`）通过，
+  产物 `dist/assets/index-CueiPa4A.js`、`index-BOt2NOg.css`。
+- 浏览器验证（本地 `dist`，1280×720）：
+  - 预置 `debuginssh.v3.terminalRenderer = "canvas"` 与
+    `debuginssh.v3.updateChannel = "nightly"` 后加载，重新加载后渲染器显示
+    **当前 dom**、更新通道显示 **当前 beta**，即两条原生归一化规则都在
+    `App` 启动时生效。
+  - 在“终端渲染器”里直接点击 **WebGL** 后，`<html data-renderer>` 变为
+    `webgl`，`localStorage` 写入 `"webgl"`；点击 **Stable** 后更新通道显示
+    `当前 stable`、`localStorage` 写入 `"stable"`。
+  - 帮助 → 检查更新提示为
+    `已是最新版本 · v1.1.1（Stable 通道）`，说明 `updateChannel` 也进入了
+    实际交互，而不只是设置页里的一个开关。
+- 序列化核对：`0x198a390` 的字段读取偏移、`0x3f3c20` 的键名、
+  `0x198b6b9` 的 bool 序列化均已按上面的指令逐条核对。
+
+### 26.6 仍然没有恢复的
+
+- 原版 `webgl` 渲染器内部的着色器、字形图集和上下文丢失恢复逻辑没有反编译；
+  网页版只复现“选择哪个渲染器”以及 DOM 回退，不复现原生 WebGL 字形管线。
+- `appIcon`、`updateChannel`、`terminalRenderer` 在设置界面之外的其它读取点
+  （例如窗口图标、原生更新器）没有逐一追踪；本次只覆盖了
+  `app_get_ui_preferences` / `normalize_ui_preferences` / 序列化器这条主链路。
+
+## 27. v1.2.0 修复记录（#36–#45）
+
+| Issue | 根因 | 重建方案 | 证据 |
+| --- | --- | --- | --- |
+| #36 | `top` 每次重绘都追加，日志模型不是屏幕模型 | 保留 ANSI 原始行，`TerminalScreen` 重放光标定位/清屏/滚动，只显示最终画面；导出同样取最终屏幕 | `src/term.ts` `TerminalScreen`；`test/term.test.ts` 两帧重绘测试 |
+| #37 | 远端 locale 非 UTF-8 时 GNU `ls` 输出 `$'\346…'` | `decodeShellEscapes()` 解码 ANSI-C 八/十六进制串及相邻引号 | `src/term.ts`；issue 原字符串测试 |
+| #38 | PTY 回显与单元标题重复 | 提交后只丢弃第一条“提示符 + 命令”回显，短前缀需含 `➜ $ # > @` 等提示符标记 | `isCommandEcho`、`appendShellChunk`；单元测试 |
+| #39 | Windows 无控制台进程 spawn `cmd` 新建控制台 | Rust 与本地服务统一 `CREATE_NO_WINDOW`；Node 用 `windowsHide` | `HideConsole` in `ssh.rs` / `local-service` |
+| #40 | 运行中记录被当成已有结果 | 菜单只认 `done/error`，运行中显示禁用的“正在分析…”和“查看进度” | `latestDoneAi` |
+| #41 | 缺少跨单元总览 | 工具栏下横向时间线，节点可展开并定位单元 | `.unit-timeline` |
+| #42 | 顶栏没有 Tauri 拖动区；关闭只切换网页状态 | `data-tauri-drag-region` + `window_minimize/toggle_maximize/close`；关闭先询问最小化或退出 | `src-tauri/src/main.rs`、`App.tsx` |
+| #43 | 固定 SW 缓存引用旧哈希资源；v2 存储键未迁移 | 构建时唯一缓存名、导航网络优先/404 回退、保留上一代缓存并在 controllerchange 刷新一次；`migrateLegacyStorage()` | `public/sw.js`、`vite.config.ts`、`src/storage.ts` |
+| #44 | `target=_blank` 在桌面 WebView 不保证打开系统浏览器 | `openExternal()` → Tauri `open_external`；网页 `window.open` | `src/api.ts`、`TopBar.tsx` |
+| #45 | 美化重新生成整份 Markdown，出现在单元下方且可能改写原文 | 提示词只排版、逐行保留；白名单清洗 HTML/样式；原文顺序校验失败则回退原文；在原文位置显示 | `src/beautify.ts`、`unit-beautified` |
+
+验证：`npm test` **53/53** 通过；`npm run build` 通过。Windows 弹窗、Tauri 原生拖动/关闭和 PWA 覆盖安装需要真实的 Windows/Tauri/PWA 环境，当前 Linux 沙箱只做了代码与构建层验证，发布后由 Windows/Linux CI 安装包继续覆盖。

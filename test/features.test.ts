@@ -38,6 +38,7 @@ const {
 } = await import('../src/features.ts')
 
 const { defaultOverviewPreferences, migrateOverviewPreferences } = await import('../src/mechanics.ts')
+const { sanitizeBeautifiedHtml, validateBeautifiedHtml } = await import('../src/beautify.ts')
 
 function line(id, message, extra = {}) {
   return {
@@ -247,7 +248,8 @@ test('an SSH greeting on a Telnet port is recognised (#28)', () => {
 
 test('beautify and failure prompts carry the request and the facts (#32/#35)', () => {
   const beautify = buildAiBeautifyPrompt('df -h', 'Filesystem Size Used', 'web-1', '用表格汇总')
-  assert.match(beautify, /Markdown/)
+  assert.match(beautify, /HTML/)
+  assert.match(beautify, /不改变内容|逐行保留原文/)
   assert.match(beautify, /用表格汇总/)
   assert.match(beautify, /df -h/)
   assert.match(beautify, /web-1/)
@@ -281,4 +283,70 @@ test('saved AI records are validated, capped and look-up-stable (#31)', () => {
   assert.equal(records[key].unitKey, 'u1')
   assert.equal(records[key].text, '# ok')
   assert.deepEqual(normalizeAiRecords(null), {})
+})
+
+test('beautified HTML is presentational only and keeps the original text (#45)', () => {
+  const safe = sanitizeBeautifiedHtml(
+    '<div class="bh-line" onclick="alert(1)" style="color:#f66; background:url(javascript:alert(1))">' +
+      '<span>hello</span><script>alert(2)</script><a href="javascript:alert(3)">x</a></div>',
+  )
+  assert.doesNotMatch(safe.html, /onclick|script|javascript:|url\(/i)
+  assert.match(safe.html, /bh-line/)
+  assert.match(safe.html, /color: #f66/)
+  assert.match(safe.text, /hello/)
+  assert.doesNotMatch(safe.text, /alert/)
+
+  const kept = validateBeautifiedHtml('<div class="bh-ok"><span>df -h</span><br>Filesystem</div>', 'df -h\nFilesystem')
+  assert.equal(kept.ok, true)
+  assert.match(kept.html, /bh-ok/)
+
+  const rewritten = validateBeautifiedHtml('<div>完全不同的摘要</div>', 'df -h\nFilesystem')
+  assert.equal(rewritten.ok, false)
+  assert.match(rewritten.reason, /原文/)
+})
+
+test('a full-screen unit copies only its final screen (#36)', () => {
+  const unit = buildLogUnits([
+    { ...line('m', 'top'), source: 'prompt', unitId: 'top', unitCommand: 'top', unitExit: 0 },
+    { ...line('a', 'top - 10:00:00'), unitId: 'top', ansi: '\u001b[H\u001b[2Jtop - 10:00:00' },
+    { ...line('b', 'load average: 0.10'), unitId: 'top', ansi: 'load average: 0.10' },
+    { ...line('c', 'top - 10:00:01'), unitId: 'top', ansi: '\u001b[H\u001b[2Jtop - 10:00:01' },
+    { ...line('d', 'load average: 0.20'), unitId: 'top', ansi: 'load average: 0.20' },
+  ])[0]
+  const text = unitPlainText(unit)
+  assert.match(text, /top - 10:00:01/)
+  assert.match(text, /load average: 0\.20/)
+  assert.doesNotMatch(text, /0\.10/)
+})
+
+test('legacy v2 settings are copied forward without overwriting v3 (#43)', async () => {
+  const store = new Map([
+    ['debuginssh.v2.theme', '"light"'],
+    ['debuginssh.v2.fontSize', '16'],
+    ['debuginssh.v3.fontSize', '13'],
+  ])
+  const mock = {
+    get length() {
+      return store.size
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value)
+    },
+  }
+  const previous = (globalThis as { localStorage?: unknown }).localStorage
+  ;(globalThis as { localStorage?: unknown }).localStorage = mock
+  try {
+    const { migrateLegacyStorage } = await import('../src/storage.ts')
+    migrateLegacyStorage()
+    assert.equal(store.get('debuginssh.v3.theme'), '"light"')
+    assert.equal(store.get('debuginssh.v3.fontSize'), '13')
+  } finally {
+    ;(globalThis as { localStorage?: unknown }).localStorage = previous
+  }
 })

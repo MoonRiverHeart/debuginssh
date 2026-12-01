@@ -279,6 +279,72 @@ fn telnet_state(state: State<'_, ssh::AppState>, id: String) -> Result<SessionSt
     Ok(SessionState { connected, shell: true })
 }
 
+
+#[tauri::command]
+fn window_minimize(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.minimize().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn window_toggle_maximize(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.is_maximized().unwrap_or(false) {
+        window.unmaximize().map_err(|error| error.to_string())
+    } else {
+        window.maximize().map_err(|error| error.to_string())
+    }
+}
+
+#[tauri::command]
+fn window_close(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.close().map_err(|error| error.to_string())
+}
+
+/// Open an http(s) URL in the person's normal browser (#44). Tauri's webview
+/// does not follow target="_blank" links on every platform, so the GitHub link
+/// asks the Rust side explicitly.
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("只允许打开 http(s) 链接".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("start")
+            .arg("")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|error| format!("无法打开浏览器：{error}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| format!("无法打开浏览器：{error}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| format!("无法打开浏览器：{error}"))?;
+    }
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(ssh::AppState::default())
@@ -314,7 +380,11 @@ fn main() {
             mkdir_remote,
             delete_local,
             delete_remote,
-            ai_analyze
+            ai_analyze,
+            window_minimize,
+            window_toggle_maximize,
+            window_close,
+            open_external
         ])
         .run(tauri::generate_context!())
         .expect("error while running DebugInSSH");

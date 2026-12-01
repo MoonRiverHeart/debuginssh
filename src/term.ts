@@ -293,6 +293,425 @@ export function renderTerminalLine(raw: string): string {
   return renderTerminalChunk(raw).text
 }
 
+/* ── Full-screen programs (issue #36) ─────────────────────────────────────
+ *
+ * The log view is line-oriented, but top/less/vi paint a screen: they move the
+ * cursor with CSI H/A/B, erase rows with CSI J/K and then overwrite the same
+ * cells. Appending every row would show one copy of top per refresh. This
+ * small screen model replays those edits so the unit can show one live screen.
+ */
+const SCREEN_ADDRESSING = /\u001b\[[0-9;]*[Hf]|\u001b\[\?(?:1049|1047|47)[hl]/
+
+/** True when this output paints by moving the cursor rather than appending. */
+export function hasScreenAddressing(text: string): boolean {
+  return SCREEN_ADDRESSING.test(text)
+}
+
+/** One terminal screen, replayable from a stream of complete rows. */
+export class TerminalScreen {
+  private width: number
+  private height: number
+  private cells: string[][]
+  private row = 0
+  private col = 0
+  private saved = { row: 0, col: 0 }
+
+  constructor(width = 120, height = 32) {
+    this.width = Math.max(20, Math.min(400, width))
+    this.height = Math.max(6, Math.min(200, height))
+    this.cells = Array.from({ length: this.height }, () => [] as string[])
+  }
+
+  private blank(): string[] {
+    return []
+  }
+
+  private line() {
+    if (this.row < 0) this.row = 0
+    if (this.row >= this.height) this.scrollUp(this.row - this.height + 1)
+    while (this.cells.length < this.height) this.cells.push(this.blank())
+    return this.cells[this.row]
+  }
+
+  private scrollUp(count: number) {
+    const n = Math.max(1, Math.min(this.height, count))
+    this.cells.splice(0, n)
+    while (this.cells.length < this.height) this.cells.push(this.blank())
+    this.row = this.height - 1
+  }
+
+  private scrollDown(count: number) {
+    const n = Math.max(1, Math.min(this.height, count))
+    this.cells.splice(this.height - n, n)
+    for (let i = 0; i < n; i += 1) this.cells.unshift(this.blank())
+    this.row = 0
+  }
+
+  private lineFeed() {
+    this.row += 1
+    if (this.row >= this.height) this.scrollUp(1)
+  }
+
+  private writeChar(char: string) {
+    const code = char.codePointAt(0) ?? 0
+    if (isCombining(code)) {
+      const line = this.line()
+      const target = Math.max(0, this.col - 1)
+      while (line.length <= target) line.push(' ')
+      line[target] = (line[target] ?? '') + char
+      return
+    }
+    if (this.col >= this.width) {
+      this.col = 0
+      this.lineFeed()
+    }
+    const line = this.line()
+    while (line.length <= this.col) line.push(' ')
+    // Overwriting half of a wide character clears the other half.
+    if (line[this.col] === '' && this.col > 0) line[this.col - 1] = ' '
+    if (line[this.col] !== '' && line[this.col + 1] === '') line[this.col + 1] = ' '
+    line[this.col] = char
+    if (isWide(code)) {
+      while (line.length <= this.col + 1) line.push(' ')
+      line[this.col + 1] = ''
+      this.col += 2
+    } else {
+      this.col += 1
+    }
+  }
+
+  private eraseLine(mode: number) {
+    const line = this.line()
+    if (mode === 0) {
+      line.length = Math.min(line.length, this.col)
+    } else if (mode === 1) {
+      for (let i = 0; i <= this.col && i < line.length; i += 1) line[i] = ' '
+    } else {
+      line.length = 0
+      this.col = 0
+    }
+  }
+
+  private eraseDisplay(mode: number) {
+    if (mode === 2 || mode === 3) {
+      for (let r = 0; r < this.height; r += 1) this.cells[r] = []
+      this.row = 0
+      this.col = 0
+      return
+    }
+    if (mode === 0) {
+      const line = this.line()
+      line.length = Math.min(line.length, this.col)
+      for (let r = this.row + 1; r < this.height; r += 1) this.cells[r] = []
+    } else if (mode === 1) {
+      for (let r = 0; r < this.row; r += 1) this.cells[r] = []
+      this.eraseLine(1)
+    }
+  }
+
+  private applyCsi(rawParams: string, final: string) {
+    const params = parseParams(rawParams)
+    const first = params[0]
+    const count = (fallback: number) => (Number.isFinite(first) && first > 0 ? first : fallback)
+    switch (final) {
+      case 'H':
+      case 'f': {
+        const row = (Number.isFinite(first) && first > 0 ? first : 1) - 1
+        const column = params.length > 1 ? params[1] : 1
+        this.row = Math.max(0, Math.min(this.height - 1, row))
+        this.col = Math.max(0, Math.min(this.width - 1, (Number.isFinite(column) && column > 0 ? column : 1) - 1))
+        break
+      }
+      case 'A':
+        this.row = Math.max(0, this.row - count(1))
+        break
+      case 'B':
+        this.row = Math.min(this.height - 1, this.row + count(1))
+        break
+      case 'C':
+        this.col = Math.min(this.width - 1, this.col + count(1))
+        break
+      case 'D':
+        this.col = Math.max(0, this.col - count(1))
+        break
+      case 'E':
+        this.row = Math.min(this.height - 1, this.row + count(1))
+        this.col = 0
+        break
+      case 'F':
+        this.row = Math.max(0, this.row - count(1))
+        this.col = 0
+        break
+      case 'G':
+      case '`':
+        this.col = Math.max(0, Math.min(this.width - 1, count(1) - 1))
+        break
+      case 'd':
+        this.row = Math.max(0, Math.min(this.height - 1, count(1) - 1))
+        break
+      case 'K':
+        this.eraseLine(Number.isFinite(first) ? first : 0)
+        break
+      case 'J':
+        this.eraseDisplay(Number.isFinite(first) ? first : 0)
+        break
+      case 'P': {
+        const line = this.line()
+        if (this.col < line.length) line.splice(this.col, count(1))
+        break
+      }
+      case '@': {
+        const line = this.line()
+        while (line.length < this.col) line.push(' ')
+        line.splice(this.col, 0, ...Array<string>(count(1)).fill(' '))
+        break
+      }
+      case 'X': {
+        const line = this.line()
+        for (let i = this.col; i < this.col + count(1) && i < line.length; i += 1) line[i] = ' '
+        break
+      }
+      case 'S':
+        this.scrollUp(count(1))
+        break
+      case 'T':
+        this.scrollDown(count(1))
+        break
+      default:
+        break
+    }
+  }
+
+  /** Feed one complete output row; the row's trailing newline is implied. */
+  feedLine(input: string) {
+    this.feedText(input)
+    this.lineFeed()
+    this.col = 0
+  }
+
+  /** Feed text without a trailing newline (the live tail). */
+  feedTail(input: string) {
+    this.feedText(input)
+  }
+
+  private feedText(input: string) {
+    let i = 0
+    while (i < input.length) {
+      const code = input.charCodeAt(i)
+      if (code === 0x1b) {
+        const rest = input.slice(i)
+        const csi = /^\u001b\[([0-9:;<=>?]*)([ -/]*)([@-~])/.exec(rest)
+        if (csi) {
+          const params = csi[1]
+          if (params.startsWith('?')) {
+            // Alternate-screen switches clear the visible screen.
+            if (/^\?(?:1049|1047|47)[hl]$/.test(`${params}${csi[3]}`)) {
+              for (let r = 0; r < this.height; r += 1) this.cells[r] = []
+              this.row = 0
+              this.col = 0
+            }
+          } else {
+            this.applyCsi(params, csi[3])
+          }
+          i += csi[0].length
+          continue
+        }
+        if (/^\u001b\[([0-9:;<=>?]*)([ -/]*)$/.test(rest)) return
+        if (rest.startsWith('\u001b]')) {
+          const bell = rest.indexOf('\u0007', 2)
+          const st = rest.indexOf('\u001b\\', 2)
+          const end = bell >= 0 && (st < 0 || bell < st) ? bell + 1 : st >= 0 ? st + 2 : -1
+          if (end < 0) return
+          i += end
+          continue
+        }
+        if (/^\u001b[PX^_]/.test(rest)) {
+          const st = rest.indexOf('\u001b\\', 2)
+          if (st < 0) return
+          i += st + 2
+          continue
+        }
+        if (/^\u001b[()*+\-./]/.test(rest)) {
+          if (rest.length < 3) return
+          i += 3
+          continue
+        }
+        if (rest.length >= 2) {
+          // ESC 7 / ESC 8 save and restore the cursor.
+          if (rest[1] === '7') this.saved = { row: this.row, col: this.col }
+          else if (rest[1] === '8') {
+            this.row = Math.min(this.height - 1, this.saved.row)
+            this.col = Math.min(this.width - 1, this.saved.col)
+          }
+          i += 2
+          continue
+        }
+        return
+      }
+      if (code === 0x0d) {
+        this.col = 0
+        i += 1
+        continue
+      }
+      if (code === 0x0a) {
+        this.lineFeed()
+        this.col = 0
+        i += 1
+        continue
+      }
+      if (code === 0x08) {
+        this.col = Math.max(0, this.col - 1)
+        i += 1
+        continue
+      }
+      if (code === 0x09) {
+        const next = (Math.floor(this.col / 8) + 1) * 8
+        while (this.col < next && this.col < this.width) this.writeChar(' ')
+        i += 1
+        continue
+      }
+      if (code < 0x20 || code === 0x7f) {
+        i += 1
+        continue
+      }
+      const char = String.fromCodePoint(input.codePointAt(i) ?? code)
+      this.writeChar(char)
+      i += char.length
+    }
+  }
+
+  /** The visible rows, trailing spaces and empty rows removed. */
+  snapshot(): string {
+    const rows = this.cells.map((cells) => cells.join('').replace(/[ \t]+$/, ''))
+    while (rows.length && rows[rows.length - 1] === '') rows.pop()
+    return rows.join('\n')
+  }
+
+  /** The screen with the live tail painted, without committing the tail. */
+  render(tail = ''): string {
+    if (!tail) return this.snapshot()
+    const copy = new TerminalScreen(this.width, this.height)
+    copy.cells = this.cells.map((line) => [...line])
+    copy.row = this.row
+    copy.col = this.col
+    copy.saved = { ...this.saved }
+    copy.feedTail(tail)
+    return copy.snapshot()
+  }
+}
+
+/* ── Shell-escaped file names (issue #37) ─────────────────────────────────
+ *
+ * GNU ls prints non-ASCII names as shell escapes when it cannot tell that the
+ * output is a UTF-8 terminal: 文档 becomes $'\346\226\207\346\241\243'. The
+ * command really produced that text, so the display turns the quoted run back
+ * into the name a person can read.
+ */
+export function decodeShellEscapes(text: string): string {
+  if (!text.includes("$'")) return text
+  return text.replace(/(?:'(?:[^']*)'|\$'(?:[^'\\]|\\.)*')+/g, (run) => {
+    if (!run.includes("$'")) return run
+    const bytes: number[] = []
+    const encoder = new TextEncoder()
+    let i = 0
+    while (i < run.length) {
+      if (run.startsWith("$'", i)) {
+        const end = findQuoteEnd(run, i + 2)
+        if (end < 0) return run
+        const parsed = decodeAnsiC(run.slice(i + 2, end), encoder)
+        if (!parsed) return run
+        bytes.push(...parsed)
+        i = end + 1
+        continue
+      }
+      if (run[i] === "'") {
+        const end = run.indexOf("'", i + 1)
+        if (end < 0) return run
+        bytes.push(...encoder.encode(run.slice(i + 1, end)))
+        i = end + 1
+        continue
+      }
+      return run
+    }
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(bytes))
+    } catch {
+      return run
+    }
+  })
+}
+
+function findQuoteEnd(text: string, from: number): number {
+  let i = from
+  while (i < text.length) {
+    if (text[i] === '\\') {
+      i += 2
+      continue
+    }
+    if (text[i] === "'") return i
+    i += 1
+  }
+  return -1
+}
+
+function decodeAnsiC(body: string, encoder: TextEncoder): number[] | null {
+  const bytes: number[] = []
+  let i = 0
+  while (i < body.length) {
+    const char = body[i]
+    if (char !== '\\') {
+      bytes.push(...encoder.encode(char))
+      i += 1
+      continue
+    }
+    const next = body[i + 1]
+    if (next === undefined) return null
+    if (/[0-7]/.test(next)) {
+      const match = /^[0-7]{1,3}/.exec(body.slice(i + 1))
+      if (!match) return null
+      bytes.push(Number.parseInt(match[0], 8) & 0xff)
+      i += 1 + match[0].length
+      continue
+    }
+    if (next === 'x') {
+      const match = /^[0-9a-fA-F]{1,2}/.exec(body.slice(i + 2))
+      if (!match) return null
+      bytes.push(Number.parseInt(match[0], 16))
+      i += 2 + match[0].length
+      continue
+    }
+    if (next === 'u' || next === 'U') {
+      const length = next === 'u' ? 4 : 8
+      const match = new RegExp(`^[0-9a-fA-F]{1,${length}}`).exec(body.slice(i + 2))
+      if (!match) return null
+      bytes.push(...encoder.encode(String.fromCodePoint(Number.parseInt(match[0], 16))))
+      i += 2 + match[0].length
+      continue
+    }
+    const simple: Record<string, string> = {
+      n: '\n',
+      t: '\t',
+      r: '\r',
+      a: '\u0007',
+      b: '\b',
+      f: '\f',
+      v: '\v',
+      '\\': '\\',
+      "'": "'",
+      '"': '"',
+      '?': '?',
+    }
+    if (next in simple) {
+      bytes.push(...encoder.encode(simple[next]))
+      i += 2
+      continue
+    }
+    bytes.push(...encoder.encode(next))
+    i += 2
+  }
+  return bytes
+}
+
 /**
  * Windows' extended-length paths (`\\?\C:\Users\…`, `\\?\UNC\server\share`)
  * are valid for file APIs but unreadable in the interface. This keeps the

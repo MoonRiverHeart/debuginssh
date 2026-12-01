@@ -1908,6 +1908,20 @@ a {
   padding: 12px 0 18px;
 }
 
+/* terminalRenderer (UiPreferences +0x30, default webgl, fallback dom).
+   The native app picks a WebGL or DOM glyph renderer; this rebuild is a DOM
+   log, so webgl maps to a GPU-composited scroll layer and dom to plain flow. */
+.log-scroll[data-renderer='webgl'] {
+  transform: translateZ(0);
+  will-change: transform;
+  backface-visibility: hidden;
+}
+
+.log-scroll[data-renderer='dom'] {
+  transform: none;
+  will-change: auto;
+}
+
 .log-line {
   display: grid;
   grid-template-columns: 102px 62px 88px minmax(0, 1fr);
@@ -9049,4 +9063,364 @@ input[type='range'] {
 
 .git-bar .git-commit + .git-refresh {
   margin-left: 0;
+}
+
+/* ── Full-screen terminal programs (#36) ─────────────────────────────────── */
+.unit-screen-wrap {
+  margin: 6px 10px 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border-soft));
+  border-radius: 7px;
+  background: #0b0d10;
+  overflow: hidden;
+}
+
+:root[data-theme='light'] .unit-screen-wrap {
+  background: #f7f9fb;
+}
+
+.unit-screen-note {
+  padding: 4px 9px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-soft) 70%, transparent);
+  color: var(--text-3);
+  font-size: 10.5px;
+  letter-spacing: 0.01em;
+}
+
+.unit-screen {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 62vh;
+  overflow: auto;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: calc(var(--term-font, 12.5px) - 0.5px);
+  line-height: 1.16;
+  white-space: pre;
+  tab-size: 8;
+}
+
+/* ── Command timeline (#41) ───────────────────────────────────────────────── */
+.unit-timeline {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 18px 6px;
+  border-bottom: 1px solid var(--border-soft);
+  background: color-mix(in srgb, var(--panel) 30%, transparent);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.unit-timeline-caption {
+  flex: none;
+  color: var(--text-4);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.unit-timeline-rail {
+  display: flex;
+  align-items: center;
+  min-width: max-content;
+}
+
+.unit-timeline-node {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 230px;
+  padding: 2px 10px 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+}
+
+.unit-timeline-node + .unit-timeline-node::before {
+  content: '';
+  position: absolute;
+  left: -10px;
+  top: 50%;
+  width: 10px;
+  height: 1px;
+  background: var(--border-strong);
+}
+
+.unit-timeline-index {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--text-3);
+  font-size: 9px;
+  font-family: var(--font-mono);
+  transition: transform 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.unit-timeline-node:hover .unit-timeline-index,
+.unit-timeline-node:focus-visible .unit-timeline-index {
+  transform: scale(1.14);
+  border-color: var(--accent);
+  color: var(--accent-2);
+}
+
+.unit-timeline-node.done .unit-timeline-index {
+  border-color: color-mix(in srgb, var(--success) 55%, var(--border));
+  color: var(--success);
+}
+
+.unit-timeline-node.failed .unit-timeline-index {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+  color: var(--danger);
+}
+
+.unit-timeline-node.running .unit-timeline-index {
+  border-color: var(--accent);
+  color: var(--accent-2);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.unit-timeline-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  text-align: left;
+  line-height: 1.25;
+}
+
+.unit-timeline-copy b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.unit-timeline-copy small {
+  color: var(--text-4);
+  font-size: 9px;
+  font-family: var(--font-mono);
+}
+
+/* ── In-place AI beautification (#45) ─────────────────────────────────────── */
+.unit-beautified {
+  margin: 6px 10px 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 4%, var(--panel));
+  overflow: hidden;
+}
+
+.beautified-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 16%, var(--border-soft));
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel));
+  color: var(--accent-2);
+  font-size: 10.5px;
+}
+
+.beautified-bar b {
+  font-weight: 600;
+}
+
+.beautified-bar > span {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-3);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.beautified-bar .text-btn {
+  flex: none;
+  font-size: 10px;
+}
+
+.beautified-html {
+  padding: 9px 12px 11px;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.beautified-html .bh-card {
+  margin: 5px 0;
+  padding: 7px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--panel-strong) 55%, transparent);
+  transition: border-color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
+}
+
+.beautified-html .bh-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+}
+
+.beautified-html .bh-line {
+  display: block;
+  padding: 1px 3px;
+  border-radius: 3px;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.beautified-html .bh-line:hover {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+
+.beautified-html .bh-error {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 7%, transparent);
+}
+
+.beautified-html .bh-warn {
+  color: var(--warning, #e7b85b);
+  background: color-mix(in srgb, var(--warning, #e7b85b) 7%, transparent);
+}
+
+.beautified-html .bh-ok {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 7%, transparent);
+}
+
+.beautified-html .bh-key {
+  color: var(--accent-2);
+}
+
+.beautified-html .bh-value {
+  color: var(--text);
+  font-family: var(--font-mono);
+}
+
+.beautified-html .bh-command {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  background: var(--panel-strong);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.beautified-html table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 6px 0;
+  font-size: 11.5px;
+}
+
+.beautified-html th,
+.beautified-html td {
+  padding: 4px 7px;
+  border: 1px solid var(--border-soft);
+  text-align: left;
+  vertical-align: top;
+}
+
+.beautified-html th {
+  background: color-mix(in srgb, var(--panel-strong) 70%, transparent);
+  font-weight: 600;
+}
+
+.beautified-html tr:hover td {
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+}
+
+.beautified-html code,
+.beautified-html pre {
+  font-family: var(--font-mono);
+}
+
+.beautified-html pre {
+  margin: 6px 0;
+  padding: 8px 9px;
+  border-radius: 5px;
+  background: #0b0d10;
+  overflow: auto;
+}
+
+:root[data-theme='light'] .beautified-html pre {
+  background: #f3f5f8;
+}
+
+.beautified-fallback {
+  padding: 8px 12px 11px;
+}
+
+.beautified-note {
+  margin-bottom: 6px;
+  color: var(--warning, #e7b85b);
+  font-size: 10.5px;
+}
+
+.beautified-fallback pre {
+  margin: 0;
+  max-height: 50vh;
+  overflow: auto;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.ai-menu button:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+@media (max-width: 760px) {
+  .unit-timeline {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .unit-timeline-caption {
+    display: none;
+  }
+
+  .beautified-bar > span {
+    display: none;
+  }
+}
+
+/* Close prompt (#42): ask whether to minimize or quit, instead of guessing. */
+.window-prompt-overlay {
+  z-index: 500;
+}
+
+.window-prompt {
+  width: min(460px, 92vw);
+}
+
+.window-prompt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+  justify-content: center;
+  margin-top: 22px;
+}
+
+.window-prompt-note {
+  display: block;
+  margin-top: 14px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  line-height: 1.5;
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { prettyPath, renderTerminalChunk, renderTerminalLine } from '../src/term.ts'
+import { isCommandEcho } from '../src/features.ts'
+import { decodeShellEscapes, hasScreenAddressing, prettyPath, renderTerminalChunk, renderTerminalLine, TerminalScreen } from '../src/term.ts'
 
 test('drops SGR colour runs, including truecolor and colon syntax', () => {
   const input = '\u001b[38;2;0;201;131m DESKTOP \u001b[0m\u001b[1;38:5:196mFAIL\u001b[0m'
@@ -65,4 +66,35 @@ test('a real oh-my-zsh prompt redraw keeps only the final prompt', () => {
     ' '.repeat(120) +
     '\r  \r\u001b]2;xiaoshunzhi@host:~\u0007\u001b]1;~\u0007\r\u001b[0m\u001b[27m\u001b[24m\u001b[J\u001b[01;32m➜  \u001b[36m~\u001b[00m \u001b[K\u001b[?1h\u001b=\u001b[?2004h'
   assert.equal(renderTerminalLine(redraw), '➜  ~')
+})
+
+test('full-screen output replays to one final screen, not every repaint (#36)', () => {
+  assert.equal(hasScreenAddressing('plain log line'), false)
+  assert.equal(hasScreenAddressing('\u001b[H\u001b[2Jtop'), true)
+  assert.equal(hasScreenAddressing('\u001b[?1049hless'), true)
+  const screen = new TerminalScreen(80, 8)
+  screen.feedLine('\u001b[H\u001b[2Jtop - 10:00:00')
+  screen.feedLine('load average: 0.10')
+  screen.feedLine('\u001b[H\u001b[2Jtop - 10:00:01')
+  screen.feedLine('load average: 0.20')
+  assert.equal(screen.snapshot(), 'top - 10:00:01\nload average: 0.20')
+  assert.match(screen.render('\u001b[3;1Hprocesses: 42'), /processes: 42/)
+  assert.doesNotMatch(screen.snapshot(), /processes/)
+})
+
+test('GNU ls shell-escaped Chinese names are decoded for display (#37)', () => {
+  const doc = "'dsh-badge-'$'\\346\\226\\207\\346\\241\\243''.md'"
+  assert.equal(decodeShellEscapes(doc), 'dsh-badge-文档.md')
+  assert.equal(decodeShellEscapes("''$'\\345\\205\\245\\351\\227\\250'"), '入门')
+  assert.equal(decodeShellEscapes('plain ASCII name.txt'), 'plain ASCII name.txt')
+  assert.equal(decodeShellEscapes("$'\\346\\226\\207'"), '文')
+})
+
+test('only the echoed command line is recognised, never real output (#38)', () => {
+  assert.equal(isCommandEcho('➜  ~ pwd', 'pwd'), true)
+  assert.equal(isCommandEcho('user@host:~$ ls -la', 'ls -la'), true)
+  assert.equal(isCommandEcho('C:\\Users\\me> dir', 'dir'), true)
+  assert.equal(isCommandEcho('/home/me', 'pwd'), false)
+  assert.equal(isCommandEcho('a log line that mentions pwd', 'pwd'), false)
+  assert.equal(isCommandEcho('pwd', 'pwd'), true)
 })

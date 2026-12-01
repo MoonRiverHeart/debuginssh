@@ -64,9 +64,15 @@ import {
   TERMINAL_FONT_MIN,
   TERMINAL_FONT_WEIGHT_DEFAULT,
   TERMINAL_FONT_WEIGHTS,
+  TERMINAL_RENDERERS,
+  TERMINAL_RENDERER_FALLBACK,
+  DEFAULT_UPDATE_CHANNEL,
+  UPDATE_CHANNELS,
   toggleOverviewSection,
   type MonitoringSettings,
   type OverviewPreferences,
+  type TerminalRenderer,
+  type UpdateChannel,
 } from '../mechanics'
 import { loadState, saveState } from '../storage'
 import {
@@ -89,6 +95,14 @@ import { readBackgroundImage } from '../background'
 
 const FONT_PRESETS = [12, 13, 14, 15, 16]
 const FONT_WEIGHT_LABELS: Record<number, string> = { 400: '常规', 500: '中等', 600: '半粗' }
+const TERMINAL_RENDERER_LABELS: Record<TerminalRenderer, { title: string; note: string }> = {
+  webgl: { title: 'WebGL', note: 'GPU 合成（原版默认）' },
+  dom: { title: 'DOM', note: '普通文档（回退值）' },
+}
+const UPDATE_CHANNEL_LABELS: Record<UpdateChannel, { title: string; note: string }> = {
+  beta: { title: 'Beta', note: '原版默认' },
+  stable: { title: 'Stable', note: '稳定版' },
+}
 const MONITORING_INTERVAL_PRESETS = [1, 2, 5, 10]
 const INTERVAL_PRESETS = [15, 30, 60, 120]
 const MISS_PRESETS = [2, 3, 5, 8]
@@ -193,6 +207,10 @@ export function Settings({
   onFontSize,
   fontWeight,
   onFontWeight,
+  terminalRenderer,
+  onTerminalRenderer,
+  updateChannel,
+  onUpdateChannel,
   overview,
   onOverviewChange,
   monitoring,
@@ -222,6 +240,10 @@ export function Settings({
   onFontSize: (n: number) => void
   fontWeight: number
   onFontWeight: (n: number) => void
+  terminalRenderer: TerminalRenderer
+  onTerminalRenderer: (value: TerminalRenderer) => void
+  updateChannel: UpdateChannel
+  onUpdateChannel: (value: UpdateChannel) => void
   overview: OverviewPreferences
   onOverviewChange: (next: OverviewPreferences) => void
   monitoring: MonitoringSettings
@@ -678,6 +700,32 @@ export function Settings({
             </div>
             <div className="setting-note">
               原版只接受 400 / 500 / 600，保存的其他值会归一为 {TERMINAL_FONT_WEIGHT_DEFAULT}（常规）。
+            </div>
+          </section>
+
+          <section className="setting-group">
+            <div className="setting-group-head">
+              <h3>终端渲染器</h3>
+              <span>当前 {terminalRenderer}</span>
+            </div>
+            <div className="choice-grid two">
+              {TERMINAL_RENDERERS.map((renderer) => (
+                <button
+                  type="button"
+                  key={renderer}
+                  data-testid={`terminal-renderer-${renderer}`}
+                  className={`choice-tile compact ${terminalRenderer === renderer ? 'on' : ''}`}
+                  aria-pressed={terminalRenderer === renderer}
+                  onClick={() => onTerminalRenderer(renderer)}
+                >
+                  {TERMINAL_RENDERER_LABELS[renderer].title}
+                  <small>{TERMINAL_RENDERER_LABELS[renderer].note}</small>
+                </button>
+              ))}
+            </div>
+            <div className="setting-note">
+              原版 terminalRenderer（UiPreferences +0x30）默认 webgl；保存的值不是 webgl 时归一为 {TERMINAL_RENDERER_FALLBACK}。
+              网页版把 webgl 映射为 GPU 合成的日志滚动层，dom 使用普通文档渲染。
             </div>
           </section>
 
@@ -1404,6 +1452,27 @@ export function Settings({
                 >
                   关闭
                 </button>
+              </div>
+            </div>
+            <div className="setting-inline">
+              <div className="setting-inline-label">
+                <span>更新通道</span>
+                <small>updateChannel（UiPreferences +0x5a8），原版默认 {DEFAULT_UPDATE_CHANNEL}，其他值归一为 {DEFAULT_UPDATE_CHANNEL} · 当前 {updateChannel}</small>
+              </div>
+              <div className="choice-grid two inline-choices">
+                {UPDATE_CHANNELS.map((channel) => (
+                  <button
+                    type="button"
+                    key={channel}
+                    data-testid={`update-channel-${channel}`}
+                    className={`choice-tile compact ${updateChannel === channel ? 'on' : ''}`}
+                    aria-pressed={updateChannel === channel}
+                    onClick={() => onUpdateChannel(channel)}
+                  >
+                    {UPDATE_CHANNEL_LABELS[channel].title}
+                    <small>{UPDATE_CHANNEL_LABELS[channel].note}</small>
+                  </button>
+                ))}
               </div>
             </div>
             <div className="setting-inline">

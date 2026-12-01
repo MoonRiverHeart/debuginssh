@@ -413,6 +413,46 @@ export const DEFAULT_TAB_BAR_LAYOUT = 'single-row'
 export const SAVED_THEMES_LIMIT = 63
 export const SAVED_THEME_NAME_MAX = 128
 
+/* ── Terminal renderer (UiPreferences +0x30) ──────────────────────────────── */
+
+/**
+ * `terminalRenderer` is the third string field of UiPreferences: the serializer
+ * at 0x198a390 reads its pointer/length from +0x38/+0x40 and writes the key
+ * "terminalRenderer" (0x3f3c20, 16 bytes) at 0x198a4ad. `app_get_ui_preferences`
+ * (0x19da500) builds the 5-byte value "webgl" at 0x19da6ce, so a fresh profile
+ * starts on WebGL. `normalize_ui_preferences` (0x19e3d90) compares exactly
+ * "webgl" (immediate 0x67626577 at 0x19e3ed7, then 'l') and otherwise rewrites
+ * the field to the 3-byte "dom" at 0x19e3f15 — the fallback is DOM, not WebGL.
+ */
+export const TERMINAL_RENDERERS = ['webgl', 'dom'] as const
+export type TerminalRenderer = (typeof TERMINAL_RENDERERS)[number]
+export const DEFAULT_TERMINAL_RENDERER: TerminalRenderer = 'webgl'
+export const TERMINAL_RENDERER_FALLBACK: TerminalRenderer = 'dom'
+
+/** Native behaviour: keep webgl, rewrite every other value (including a
+ * missing one) to `dom`. The comparison is exact and case-sensitive. */
+export function normalizeTerminalRenderer(value: unknown): TerminalRenderer {
+  return value === 'webgl' ? 'webgl' : TERMINAL_RENDERER_FALLBACK
+}
+
+/* ── Update channel (UiPreferences +0x5a8) ────────────────────────────────── */
+
+/**
+ * The 4-byte default built at 0x19da781 is "beta" (0x61746562), stored in the
+ * String field at +0x5a8. `normalize_ui_preferences` (0x19e3d90) reads the
+ * field at 0x19e42d8, accepts exactly "beta" or "stable" (the "stab" immediate
+ * 0x62617473 is at 0x19e42f2), and rewrites anything else to "beta" at
+ * 0x19e4338. So the original's default update channel is Beta.
+ */
+export const UPDATE_CHANNELS = ['beta', 'stable'] as const
+export type UpdateChannel = (typeof UPDATE_CHANNELS)[number]
+export const DEFAULT_UPDATE_CHANNEL: UpdateChannel = 'beta'
+
+/** Native behaviour: keep stable, rewrite every other value to beta. */
+export function normalizeUpdateChannel(value: unknown): UpdateChannel {
+  return value === 'stable' ? 'stable' : DEFAULT_UPDATE_CHANNEL
+}
+
 /* ── Overview sections (UiPreferences +0x720 and +0x766..+0x769) ───────────── */
 
 /**

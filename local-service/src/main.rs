@@ -22,6 +22,33 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+/* Issue #39: the release binary has no console, so child processes must not
+   allocate one (Windows otherwise flashes an empty terminal per spawn). */
+#[cfg(windows)]
+trait HideConsole {
+    fn hide_console(&mut self) -> &mut Self;
+}
+
+#[cfg(windows)]
+impl HideConsole for Command {
+    fn hide_console(&mut self) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        self.creation_flags(0x0800_0000)
+    }
+}
+
+#[cfg(not(windows))]
+trait HideConsole {
+    fn hide_console(&mut self) -> &mut Self;
+}
+
+#[cfg(not(windows))]
+impl HideConsole for Command {
+    fn hide_console(&mut self) -> &mut Self {
+        self
+    }
+}
+
 static DIST: Dir<'_> = include_dir!("../dist");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PORT: u16 = 17822;
@@ -585,15 +612,15 @@ fn open_browser(url: &str) {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn()?;
+                .hide_console().spawn()?;
         }
         #[cfg(target_os = "macos")]
         {
-            Command::new("open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            Command::new("open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).hide_console().spawn()?;
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).hide_console().spawn()?;
         }
         Ok(())
     })();
@@ -702,12 +729,12 @@ fn register_all() -> Result<(), String> {
             .args(["default", "debuginssh-handler.desktop", "x-scheme-handler/debuginssh"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .hide_console().status();
         let _ = Command::new("update-desktop-database")
             .arg(protocol_file().parent().unwrap_or(Path::new(".")))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .hide_console().status();
     }
     #[cfg(target_os = "windows")]
     {
@@ -725,17 +752,17 @@ fn register_all() -> Result<(), String> {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .hide_console().status();
         let _ = Command::new("reg")
             .args(["add", "HKCU\\Software\\Classes\\debuginssh", "/ve", "/t", "REG_SZ", "/d", "URL:DebugInSSH Protocol", "/f"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .hide_console().status();
         let _ = Command::new("reg")
             .args(["add", "HKCU\\Software\\Classes\\debuginssh", "/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .hide_console().status();
         let _ = Command::new("reg")
             .args([
                 "add",
@@ -749,7 +776,7 @@ fn register_all() -> Result<(), String> {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .hide_console().status();
     }
     #[cfg(target_os = "macos")]
     {
@@ -767,12 +794,12 @@ fn uninstall_local() {
             .args(["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "DebugInSSH", "/f"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .hide_console().status();
         let _ = Command::new("reg")
             .args(["delete", "HKCU\\Software\\Classes\\debuginssh", "/f"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .hide_console().status();
     }
     log("uninstalled autostart and protocol handler");
 }

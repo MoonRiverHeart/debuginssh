@@ -1,7 +1,7 @@
 {
   "name": "debuginssh",
   "private": true,
-  "version": "1.1.1",
+  "version": "1.2.0",
   "type": "module",
   "description": "DebugInSSH — a focused SSH workspace for connections, terminal logs, commands and file transfer.",
   "scripts": {

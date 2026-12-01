@@ -1,3 +1,4 @@
+import { hasScreenAddressing, TerminalScreen } from './term.ts'
 import type {
   AiAnalysisSettings,
   BackgroundSettings,
@@ -176,8 +177,31 @@ export function groupLogLines(lines: readonly LogLine[]): boolean[] {
   })
 }
 
+/* Issue #38: the PTY echoes the submitted command, and the unit header already
+   shows that command. The first completed line after a submission is therefore
+   the prompt + echo and is dropped. A prompt may be `➜ ~ `, `user@host:~$ ` or
+   `C:\\Users\\me> `, so the test accepts a short prompt-like prefix. */
+export function isCommandEcho(text: string, command: string): boolean {
+  const value = text.trim()
+  if (!value || !command) return false
+  if (value === command) return true
+  if (!value.endsWith(command)) return false
+  const prefix = value.slice(0, -command.length).trim()
+  if (!prefix || prefix.length > 120) return false
+  return /[➜❯λ$#%>]|@/.test(prefix)
+}
+
 export function unitPlainText(unit: LogUnit, withHeader = true): string {
-  const body = unit.lines.map((line) => (line.detail ? `${line.raw}\n${line.detail}` : line.raw)).join('\n')
+  /* A full-screen program (top/less/vi) has one final screen, not a pile of
+     every repaint; export and copy should hand back that screen (#36). */
+  let body: string
+  if (unit.lines.some((line) => line.ansi && hasScreenAddressing(line.ansi))) {
+    const screen = new TerminalScreen(120, 40)
+    for (const line of unit.lines) if (line.ansi !== undefined) screen.feedLine(line.ansi)
+    body = screen.snapshot()
+  } else {
+    body = unit.lines.map((line) => (line.detail ? `${line.raw}\n${line.detail}` : line.raw)).join('\n')
+  }
   if (!withHeader) return body
   const header = unit.command ? `$ ${unit.command}` : `# ${unit.time} 会话`
   return body ? `${header}\n${body}` : header
@@ -371,15 +395,16 @@ export function connectionPortLabel(type: ConnectionType, port: unknown): string
 /* ── Saved AI results and Markdown beautify (issues #30–#32, #35) ───────── */
 
 export const AI_BEAUTIFY_REQUEST_DEFAULT =
-  '用表格汇总关键数据，标出错误和警告，保留原文的每一条信息，命令用代码块。'
+  '只调整呈现方式，内容一字不改：错误标红、警告标黄、成功标绿，关键数字和命令用等宽字体，可以加轻微悬停效果。'
 
 export const AI_BEAUTIFY_PROMPT = [
-  '你是资深终端排版编辑。请把下面的终端输出整理成一份美观、易读的 Markdown 报告。',
+  '你是终端排版师。请只改变下面终端输出的呈现方式，不要改变内容。',
   '硬性要求：',
-  '1. 尽量保留原文的全部信息与顺序，不要编造、不要删掉日志行；长输出放进带语言标记的代码块。',
-  '2. 使用 Markdown 标题分段，至少要有一个表格来汇总关键数据、错误或指标。',
-  '3. 用 ❌、⚠️、✅ 标出错误、警告和成功；关键数字、路径、命令用行内代码 `...`。',
-  '4. 只输出 Markdown，不要输出 HTML，也不要解释你在做什么。',
+  '1. 逐行保留原文：不新增总结、分析、建议、标题或原文没有的文字；不删行、不改字、不合并事实。',
+  '2. 只输出一段安全的 HTML 片段，不要 ``` 代码围栏，不要 <script>、<style>、<iframe>、事件属性或链接。',
+  '3. 可以用 div/span/table/code/mark 和内联 style 的颜色、字体、背景、边框、圆角、悬停过渡做出美观效果。',
+  '4. 推荐 class：bh-card、bh-line、bh-error、bh-warn、bh-ok、bh-key、bh-value、bh-command；每一行原文都必须出现。',
+  '5. 不要输出任何解释。',
   '',
   '用户额外要求：',
 ]

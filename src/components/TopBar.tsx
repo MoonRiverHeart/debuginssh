@@ -31,7 +31,10 @@ import {
 } from 'lucide-react'
 import type { PageId } from '../types'
 import { APP_VERSION } from '../version'
+import { loadState } from '../storage'
+import { DEFAULT_UPDATE_CHANNEL, normalizeUpdateChannel } from '../mechanics'
 import type { BridgeState } from './BridgeDialog'
+import { GITHUB_URL, openExternal } from '../api'
 import { MenuCheck } from './ui'
 
 type OpenKey = 'file' | 'view' | 'window' | 'help' | 'tools' | 'sheet' | null
@@ -138,15 +141,15 @@ export function TopBar(props: TopBarProps) {
         <Menu size={17} />
       </button>
 
-      <div className="top-brand">
-        <span className="brand-logo" aria-hidden>
+      <div className="top-brand" data-tauri-drag-region>
+        <span className="brand-logo" aria-hidden data-tauri-drag-region>
           <Terminal size={15} strokeWidth={2.2} />
         </span>
-        <span className="brand-name">DebugInSSH</span>
-        <span className="brand-version">v{APP_VERSION}</span>
+        <span className="brand-name" data-tauri-drag-region>DebugInSSH</span>
+        <span className="brand-version" data-tauri-drag-region>v{APP_VERSION}</span>
       </div>
 
-      <span className="titlebar-sep nav-sep" aria-hidden />
+      <span className="titlebar-sep nav-sep" aria-hidden data-tauri-drag-region />
 
       <nav className="topnav" aria-label="主导航">
         {navButton('home', '概览', LayoutGrid)}
@@ -194,7 +197,7 @@ export function TopBar(props: TopBarProps) {
         {navButton('settings', '设置', Settings)}
       </nav>
 
-      <span className="titlebar-sep nav-sep" aria-hidden />
+      <span className="titlebar-sep nav-sep" aria-hidden data-tauri-drag-region />
 
       <div className="menu-root">
         <button
@@ -278,13 +281,22 @@ export function TopBar(props: TopBarProps) {
         {open === 'help' ? (
           <div className="menu-dropdown">
             {item('使用说明', <HelpCircle size={14} />, () => props.onToast('用顶部导航切换页面，标签页里打开终端和文件传输'))}
-            {item('检查更新', <RefreshCw size={14} />, () => props.onToast(`已是最新版本 · v${APP_VERSION}`))}
+            {item('检查更新', <RefreshCw size={14} />, () => {
+              /* The original's updateChannel (+0x5a8) defaults to beta; the
+                 channel is part of the update check answer. */
+              const channel = normalizeUpdateChannel(loadState('updateChannel', DEFAULT_UPDATE_CHANNEL))
+              props.onToast(`已是最新版本 · v${APP_VERSION}（${channel === 'beta' ? 'Beta' : 'Stable'} 通道）`)
+            })}
             <a
               className="menu-item"
-              href="https://github.com/MoonRiverHeart/debuginssh"
+              href={GITHUB_URL}
               target="_blank"
               rel="noreferrer"
-              onClick={close}
+              onClick={(event) => {
+                event.preventDefault()
+                close()
+                void openExternal(GITHUB_URL)
+              }}
             >
               <span style={{ width: 16, color: 'var(--text-3)', display: 'grid', placeItems: 'center' }}>
                 <Github size={14} />
@@ -296,7 +308,7 @@ export function TopBar(props: TopBarProps) {
         ) : null}
       </div>
 
-      <div className="titlebar-drag" />
+      <div className="titlebar-drag" data-tauri-drag-region />
 
       {props.bridge ? (
         <button
@@ -334,11 +346,11 @@ export function TopBar(props: TopBarProps) {
           <button type="button" className="nav-backdrop" aria-label="关闭导航" onClick={close} />
           <div className="topnav-sheet" role="dialog" aria-label="导航">
             <div className="sheet-brand">
-              <span className="brand-logo" aria-hidden>
+              <span className="brand-logo" aria-hidden data-tauri-drag-region>
                 <Terminal size={16} strokeWidth={2.2} />
               </span>
-              <span className="brand-name">DebugInSSH</span>
-              <span className="brand-version">v{APP_VERSION}</span>
+              <span className="brand-name" data-tauri-drag-region>DebugInSSH</span>
+              <span className="brand-version" data-tauri-drag-region>v{APP_VERSION}</span>
             </div>
             <nav className="sheet-nav" aria-label="主导航">
               <button
@@ -390,7 +402,17 @@ export function TopBar(props: TopBarProps) {
                   <PlugZap size={16} /> <span>{props.bridge === 'online' ? '本地服务已连接' : '启动本地服务'}</span>
                 </button>
               ) : null}
-              <a className="side-link" href="https://github.com/MoonRiverHeart/debuginssh" target="_blank" rel="noreferrer">
+              <a
+                className="side-link"
+                href={GITHUB_URL}
+                target="_blank"
+                rel="noreferrer"
+                onClick={(event) => {
+                  event.preventDefault()
+                  close()
+                  void openExternal(GITHUB_URL)
+                }}
+              >
                 <Github size={16} /> <span>GitHub</span>
               </a>
               <button type="button" className="side-version" onClick={() => props.onToast(`已是最新版本 · v${APP_VERSION}`)}>

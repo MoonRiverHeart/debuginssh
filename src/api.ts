@@ -52,6 +52,36 @@ export interface AiAnalyzeResult {
 export const isDesktop =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
+export const GITHUB_URL = 'https://github.com/MoonRiverHeart/debuginssh'
+
+/** Open a link outside the app (#44). Tauri needs the Rust side on Windows. */
+export async function openExternal(url: string): Promise<void> {
+  if (isDesktop) {
+    await invoke('open_external', { url })
+    return
+  }
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+/** Native window controls (#42); returns false in a browser tab. */
+export async function minimizeWindow(): Promise<boolean> {
+  if (!isDesktop) return false
+  await invoke('window_minimize')
+  return true
+}
+
+export async function toggleMaximizeWindow(): Promise<boolean> {
+  if (!isDesktop) return false
+  await invoke('window_toggle_maximize')
+  return true
+}
+
+export async function closeWindow(): Promise<boolean> {
+  if (!isDesktop) return false
+  await invoke('window_close')
+  return true
+}
+
 type Invoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>
 
 /**

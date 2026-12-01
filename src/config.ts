@@ -3,6 +3,8 @@ import {
   defaultLogCategories,
   defaultOverviewPreferences,
   normalizeLogCategories,
+  normalizeTerminalRenderer,
+  normalizeUpdateChannel,
   type OverviewPreferences,
 } from './mechanics'
 import {
@@ -31,6 +33,8 @@ export const CONFIG_FILE_PREFIX = 'debuginssh.v3.'
 
 export const PERSONAL_CONFIG_KEYS = [
   'theme',
+  'terminalRenderer',
+  'updateChannel',
   'connections',
   'history',
   'historyPinned',
@@ -97,6 +101,8 @@ function overview(): OverviewPreferences {
 export function personalConfigDefaults(): Record<PersonalConfigKey, unknown> {
   return {
     theme: 'dark',
+    terminalRenderer: 'webgl',
+    updateChannel: 'beta',
     connections: [],
     history: [],
     historyPinned: false,
@@ -168,6 +174,12 @@ function normalizeValue(key: PersonalConfigKey, value: unknown): unknown | undef
       return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : undefined
     case 'theme':
       return value === 'light' || value === 'dark' ? value : undefined
+    case 'terminalRenderer':
+      /* Native normalizer: webgl stays webgl, anything else becomes dom. */
+      return typeof value === 'string' ? normalizeTerminalRenderer(value) : undefined
+    case 'updateChannel':
+      /* Native normalizer: stable stays stable, anything else becomes beta. */
+      return typeof value === 'string' ? normalizeUpdateChannel(value) : undefined
     case 'overviewPreferences':
     case 'background':
     case 'aiAnalysis':

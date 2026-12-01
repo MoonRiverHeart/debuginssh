@@ -39,10 +39,11 @@ import {
   TERMINAL_OUTPUT_WARN_INTERVAL_MS,
   capTerminalOutput,
   terminalOutputDropNotice,
+  type TerminalRenderer,
 } from '../mechanics'
 import { CommandText, RichText } from '../format'
 import { aiSupported, backend, errorText, localShellSupported, shellSupported, telnetSupported, type AuthInput, type ConnectInfo } from '../api'
-import { renderTerminalLine } from '../term'
+import { decodeShellEscapes, hasScreenAddressing, renderTerminalLine, TerminalScreen } from '../term'
 import { loadState, saveState } from '../storage'
 import {
   AI_BEAUTIFY_REQUEST_DEFAULT,
@@ -52,6 +53,7 @@ import {
   buildAiPrompt,
   buildAiPromptFromText,
   buildLogUnits,
+  isCommandEcho,
   createStagedEntry,
   filterLogUnits,
   filterStagedEntries,
@@ -71,6 +73,7 @@ import {
   type SavedAiAnalysis,
 } from '../features'
 import { MarkdownView } from '../markdown'
+import { validateBeautifiedHtml } from '../beautify'
 
 const ALL_LEVELS: LogLevel[] = [...LOG_LEVELS]
 
@@ -84,7 +87,20 @@ const WINDOWS_COMMAND_MISS =
    a line buffer, so the log shows the prompt once instead of gluing every
    redraw together, and drops colour/title escapes. */
 function cleanShellText(text: string): string {
-  return renderTerminalLine(text)
+  return decodeShellEscapes(renderTerminalLine(text))
+}
+
+/* Replay a full-screen program's rows into its final visible screen (#36). */
+function replayUnitScreen(unit: LogUnit, cols: number): string | null {
+  if (!unit.lines.some((line) => line.ansi && hasScreenAddressing(line.ansi))) return null
+  const screen = new TerminalScreen(Math.max(80, cols), 40)
+  let painted = false
+  for (const line of unit.lines) {
+    if (line.ansi === undefined) continue
+    screen.feedLine(line.ansi)
+    painted = true
+  }
+  return painted ? screen.snapshot() : null
 }
 
 const SHELL_LIVE_ID = 'shell-live'
@@ -258,6 +274,7 @@ export function TerminalView({
   onStagingChange,
   errorSound,
   ai,
+  renderer,
   onToast,
   onReconnect,
   onAuthFailed,
@@ -279,6 +296,7 @@ export function TerminalView({
   onStagingChange: (next: StagedEntry[]) => void
   errorSound: boolean
   ai: AiAnalysisSettings
+  renderer: TerminalRenderer
   onToast: (text: string) => void
   onReconnect?: () => void
   onAuthFailed?: () => void
@@ -323,6 +341,8 @@ export function TerminalView({
   const ptySize = useRef({ cols: 120, rows: 32 })
   const telnetSshWarning = useRef(false)
   const currentUnitId = useRef('session')
+  const pendingEcho = useRef<string | null>(null)
+  const pendingEchoAt = useRef(0)
   const unitSeq = useRef(0)
   const lastErrorId = useRef<string | null>(null)
   const audioRef = useRef<AudioContext | null>(null)
@@ -604,7 +624,29 @@ export function TerminalView({
      and only becomes final when the newline arrives. */
   function appendShellChunk(lines: string[], tail: string) {
     const stamp = clock()
-    const additions: LogLine[] = lines.map((rawLine) => {
+    /* Drop the echoed command only in the first completed line after it was
+       submitted; the unit header is the canonical copy (#38). */
+    let visibleLines = lines
+    const echo = pendingEcho.current
+    if (echo) {
+      let settled = false
+      visibleLines = []
+      for (const rawLine of lines) {
+        const text = cleanShellText(rawLine).trim()
+        if (!settled && (!text || isCommandEcho(text, echo))) {
+          if (text) settled = true
+          continue
+        }
+        if (!settled) {
+          settled = true
+          pendingEcho.current = null
+        }
+        visibleLines.push(rawLine)
+      }
+      if (settled) pendingEcho.current = null
+      else if (Date.now() - pendingEchoAt.current > 5000) pendingEcho.current = null
+    }
+    const additions: LogLine[] = visibleLines.map((rawLine) => {
       lineId.current += 1
       const text = cleanShellText(rawLine)
       return {
@@ -614,6 +656,7 @@ export function TerminalView({
         source: 'shell',
         message: text || ' ',
         raw: text,
+        ansi: rawLine,
         unitId: currentUnitId.current,
       }
     })
@@ -649,6 +692,7 @@ export function TerminalView({
           source: 'shell',
           message: live,
           raw: live,
+          ansi: tail,
           unitId: currentUnitId.current,
         })
       }
@@ -1002,6 +1046,8 @@ export function TerminalView({
       setSuggestDismissed(true)
       setShowTemplates(false)
       const unitId = command ? beginUnit(command) : ''
+      pendingEcho.current = command || null
+      pendingEchoAt.current = Date.now()
       try {
         await writeChannel(`${command}\r`)
         if (unitId) window.setTimeout(() => finishUnit(unitId, 0), 600)
@@ -1154,6 +1200,13 @@ export function TerminalView({
   }
 
   /** Latest saved result for one unit in one mode. */
+  /** A finished (or failed) result; a running one must not be offered as
+      "查看结果" before it exists (issue #40). */
+  function latestDoneAi(base: string, mode: AiAnalysisMode): [string, LiveAiResult] | null {
+    const entry = latestAi(base, mode)
+    return entry && entry[1].status !== 'running' ? entry : null
+  }
+
   function latestAi(base: string, mode: AiAnalysisMode): [string, LiveAiResult] | null {
     let best: [string, LiveAiResult] | null = null
     for (const [key, value] of Object.entries(aiResults)) {
@@ -1336,6 +1389,22 @@ export function TerminalView({
       'analyze',
       base,
     )
+  }
+
+  /** Timeline node: expand its unit and bring it into view (#41). */
+  function focusUnit(id: string) {
+    setAiMenuUnit(null)
+    setCollapsedUnits((prev) => {
+      const next = new Set(prev)
+      next.delete(id)
+      return next
+    })
+    window.setTimeout(() => {
+      const node = Array.from(document.querySelectorAll<HTMLElement>('[data-unit-id]')).find(
+        (element) => element.dataset.unitId === id,
+      )
+      node?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 40)
   }
 
   function commitFilter(value = query) {
@@ -1906,10 +1975,34 @@ export function TerminalView({
         </button>
       </div>
 
+      {visibleUnits.length > 1 ? (
+        <div className="unit-timeline" aria-label="命令时间线" data-testid="unit-timeline">
+          <span className="unit-timeline-caption">命令时间线</span>
+          <div className="unit-timeline-rail">
+            {visibleUnits.map((unit, index) => (
+              <button
+                type="button"
+                key={unit.id}
+                className={`unit-timeline-node ${unit.status}`}
+                title={`${unit.time} · ${unit.command || '会话开始'}`}
+                onClick={() => focusUnit(unit.id)}
+              >
+                <span className="unit-timeline-index">{index + 1}</span>
+                <span className="unit-timeline-copy">
+                  <b>{unit.command || '会话开始'}</b>
+                  <small>{unit.time}</small>
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
       <div className={`terminal-main ${showHistory && historyPinned ? 'with-pinned' : ''}`}>
         {showHistory && historyPinned ? historyPanel : null}
         <div
           className="log-scroll"
+          data-renderer={renderer}
           ref={scrollRef}
           onScroll={(e) => {
             const el = e.currentTarget
@@ -1928,16 +2021,30 @@ export function TerminalView({
                 : beautifyEntry?.[1].status === 'running'
                   ? beautifyEntry
                   : null
-            const activeEntry =
-              [analysisEntry, beautifyEntry]
-                .filter((entry): entry is [string, LiveAiResult] => Boolean(entry))
-                .find(([key]) => openAnalysis.has(key)) ?? runningEntry
+            /* #45: a finished beautify result is applied in place, not shown as
+               a second report underneath the text. */
+            const beautifyKey =
+              beautifyEntry &&
+              beautifyEntry[1].status === 'done' &&
+              openAnalysis.has(beautifyEntry[0])
+                ? beautifyEntry[0]
+                : null
+            const beautified = beautifyKey
+              ? validateBeautifiedHtml(beautifyEntry![1].text, unitPlainText(unit, false))
+              : null
+            const activeEntry = beautifyKey
+              ? null
+              : [analysisEntry, beautifyEntry]
+                  .filter((entry): entry is [string, LiveAiResult] => Boolean(entry))
+                  .find(([key]) => openAnalysis.has(key)) ?? runningEntry
             const meta = groupLogLines(unit.lines)
+            const screenText = replayUnitScreen(unit, ptySize.current.cols)
             return (
               <section
                 key={unit.id}
                 className={`term-unit unit-${unit.status} level-${unit.level.toLowerCase()}`}
                 data-testid="term-unit"
+                data-unit-id={unit.id}
               >
                 <header
                   className="term-unit-head"
@@ -2035,7 +2142,59 @@ export function TerminalView({
                 </header>
                 {!collapsed ? (
                   <div className="term-unit-body">
-                    {unit.lines.map((line, index) => {
+                    {beautifyKey ? (
+                      <div className="unit-beautified" data-testid="unit-beautified">
+                        <div className="beautified-bar">
+                          <Wand2 size={12} />
+                          <b>美化视图</b>
+                          <span>只改变呈现方式，内容保持不变</span>
+                          <button
+                            type="button"
+                            className="text-btn"
+                            onClick={() => {
+                              setBeautifyDialog({
+                                unit,
+                                request: beautifyEntry![1].prompt || AI_BEAUTIFY_REQUEST_DEFAULT,
+                              })
+                            }}
+                          >
+                            重新美化
+                          </button>
+                          <button
+                            type="button"
+                            className="text-btn"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(beautifyEntry![1].text).catch(() => undefined)
+                              onToast('美化结果已复制')
+                            }}
+                          >
+                            复制
+                          </button>
+                          <button type="button" className="text-btn" onClick={() => closeResult(beautifyKey)}>
+                            查看原文
+                          </button>
+                        </div>
+                        {beautified?.ok ? (
+                          <div
+                            className="beautified-html"
+                            data-testid="beautified-html"
+                            dangerouslySetInnerHTML={{ __html: beautified.html }}
+                          />
+                        ) : (
+                          <div className="beautified-fallback">
+                            <div className="beautified-note">
+                              {beautified?.reason || 'AI 没有返回可安全显示的排版结果。'}
+                            </div>
+                            <pre>{unitPlainText(unit, false) || '（没有内容）'}</pre>
+                          </div>
+                        )}
+                      </div>
+                    ) : screenText !== null ? (
+                      <div className="unit-screen-wrap" data-testid="unit-screen">
+                        <div className="unit-screen-note">全屏程序 · 已按最终画面刷新，不再追加重复行</div>
+                        <pre className="unit-screen">{screenText || '（程序没有留下可显示的内容）'}</pre>
+                      </div>
+                    ) : unit.lines.map((line, index) => {
                       const isOpen = expanded.has(line.id)
                       const showMeta = meta[index]
                       return (
@@ -2107,7 +2266,7 @@ export function TerminalView({
                         </div>
                       )
                     })}
-                    {unit.lines.length === 0 ? (
+                    {screenText === null && unit.lines.length === 0 ? (
                       <div className="unit-empty">没有匹配这一过滤条件的输出</div>
                     ) : null}
                     {activeEntry ? (
@@ -2577,45 +2736,75 @@ export function TerminalView({
       </div>
         {aiMenuUnit && aiMenuPos
         ? createPortal(
-            <div
-              className="ai-menu"
-              role="menu"
-              ref={setAiMenuRef}
-              style={{ position: 'fixed', left: aiMenuPos.left, top: aiMenuPos.top }}
-            >
-              <div className="ai-menu-head">
-                <Bot size={12} /> DSH 无头模式
-              </div>
-              <button type="button" role="menuitem" onClick={() => analyzeUnit(aiMenuUnit)}>
-                <Bot size={13} />
-                {latestAi(unitBase(aiMenuUnit), 'analyze') ? '查看分析结果' : '分析这段输出'}
-              </button>
-              {latestAi(unitBase(aiMenuUnit), 'analyze') ? (
-                <button type="button" role="menuitem" onClick={() => analyzeUnit(aiMenuUnit, true)}>
-                  <RotateCw size={13} /> 重新分析
-                </button>
-              ) : null}
-              <button type="button" role="menuitem" onClick={() => openBeautify(aiMenuUnit)}>
-                <Wand2 size={13} />
-                {latestAi(unitBase(aiMenuUnit), 'beautify') ? '查看美化结果' : '美化排版…'}
-              </button>
-              {latestAi(unitBase(aiMenuUnit), 'beautify') ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    const saved = latestAi(unitBase(aiMenuUnit), 'beautify')
-                    setBeautifyDialog({
-                      unit: aiMenuUnit,
-                      request: saved?.[1].prompt || AI_BEAUTIFY_REQUEST_DEFAULT,
-                    })
-                    setAiMenuUnit(null)
-                  }}
+            (() => {
+              const base = unitBase(aiMenuUnit)
+              const analysis = latestDoneAi(base, 'analyze')
+              const beautify = latestDoneAi(base, 'beautify')
+              const analysisRunning = latestAi(base, 'analyze')?.[1].status === 'running'
+              const beautifyRunning = latestAi(base, 'beautify')?.[1].status === 'running'
+              return (
+                <div
+                  className="ai-menu"
+                  role="menu"
+                  ref={setAiMenuRef}
+                  style={{ position: 'fixed', left: aiMenuPos.left, top: aiMenuPos.top }}
                 >
-                  <Wand2 size={13} /> 重新美化…
-                </button>
-              ) : null}
-            </div>,
+                  <div className="ai-menu-head">
+                    <Bot size={12} /> DSH 无头模式
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={analysisRunning}
+                    onClick={() => analyzeUnit(aiMenuUnit)}
+                  >
+                    <Bot size={13} />
+                    {analysisRunning ? '正在分析…' : analysis ? '查看分析结果' : '分析这段输出'}
+                  </button>
+                  {analysisRunning ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        const running = latestAi(base, 'analyze')
+                        if (running) openResult(running[0])
+                        setAiMenuUnit(null)
+                      }}
+                    >
+                      <RotateCw size={13} /> 查看分析进度
+                    </button>
+                  ) : analysis ? (
+                    <button type="button" role="menuitem" onClick={() => analyzeUnit(aiMenuUnit, true)}>
+                      <RotateCw size={13} /> 重新分析
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={beautifyRunning}
+                    onClick={() => openBeautify(aiMenuUnit)}
+                  >
+                    <Wand2 size={13} />
+                    {beautifyRunning ? '正在美化…' : beautify ? '查看美化结果' : '美化排版…'}
+                  </button>
+                  {beautify ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setBeautifyDialog({
+                          unit: aiMenuUnit,
+                          request: beautify[1].prompt || AI_BEAUTIFY_REQUEST_DEFAULT,
+                        })
+                        setAiMenuUnit(null)
+                      }}
+                    >
+                      <Wand2 size={13} /> 重新美化…
+                    </button>
+                  ) : null}
+                </div>
+              )
+            })(),
             document.body,
           )
         : null}

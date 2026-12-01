@@ -1,13 +1,21 @@
 /* DebugInSSH offline shell.
- * The app is a static single-page build, so a small cache-first worker is enough.
- * Navigation falls back to the cached index when the network is unavailable.
+ *
+ * Cache names are stamped at build time, so a new deployment never reuses the
+ * previous build's HTML with assets that no longer exist (issue #43). The
+ * navigation request is network-first and falls back to the cached shell, and
+ * one previous cache generation is kept so a tab that is still open during an
+ * update can finish loading its old chunks.
  */
-const VERSION = 'debuginssh-v1'
+const PREFIX = 'debuginssh-'
+const VERSION = `${PREFIX}__BUILD_ID__`
 const CORE = ['./', './index.html', './manifest.webmanifest']
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(VERSION).then((cache) => cache.addAll(CORE)).then(() => self.skipWaiting()),
+    caches
+      .open(VERSION)
+      .then((cache) => cache.addAll(CORE))
+      .then(() => self.skipWaiting()),
   )
 })
 
@@ -15,9 +23,17 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== VERSION).map((key) => caches.delete(key))))
+      .then(async (keys) => {
+        const ours = keys.filter((key) => key.startsWith(PREFIX)).sort().reverse()
+        // Keep this build and the immediately previous one; drop older ones.
+        await Promise.all(ours.slice(2).map((key) => caches.delete(key)))
+      })
       .then(() => self.clients.claim()),
   )
+})
+
+self.addEventListener('message', (event) => {
+  if (event.data === 'SKIP_WAITING') self.skipWaiting()
 })
 
 self.addEventListener('fetch', (event) => {
@@ -31,26 +47,41 @@ self.addEventListener('fetch', (event) => {
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
-        .then((response) => {
-          const copy = response.clone()
-          caches.open(VERSION).then((cache) => cache.put(request, copy)).catch(() => undefined)
+        .then(async (response) => {
+          if (response.ok) {
+            const copy = response.clone()
+            caches.open(VERSION).then((cache) => cache.put('./index.html', copy)).catch(() => undefined)
+            return response
+          }
+          // A static host answers unknown paths (including old PWA start URLs)
+          // with its own 404 page; the app's shell is the useful answer.
+          if (response.status === 404) {
+            const cached = await caches.match('./index.html')
+            if (cached) return cached
+          }
           return response
         })
-        .catch(() => caches.match(request).then((cached) => cached || caches.match('./index.html'))),
+        .catch(async () => {
+          const cached = (await caches.match(request)) || (await caches.match('./index.html'))
+          return cached || Response.error()
+        }),
     )
     return
   }
 
   event.respondWith(
     caches.match(request).then((cached) => {
-      if (cached) return cached
-      return fetch(request).then((response) => {
-        if (response.ok) {
-          const copy = response.clone()
-          caches.open(VERSION).then((cache) => cache.put(request, copy)).catch(() => undefined)
-        }
-        return response
-      })
+      const network = fetch(request)
+        .then((response) => {
+          if (response.ok) {
+            const copy = response.clone()
+            caches.open(VERSION).then((cache) => cache.put(request, copy)).catch(() => undefined)
+          }
+          return response
+        })
+        .catch(() => cached || Response.error())
+      // Stale-while-revalidate: an offline or slow asset still loads at once.
+      return cached || network
     }),
   )
 })

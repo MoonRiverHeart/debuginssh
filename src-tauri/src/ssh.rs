@@ -11,6 +11,33 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
+/* Issue #39: a release build has no console, so every child process must be
+   created without one or Windows flashes an empty console window. */
+#[cfg(windows)]
+trait HideConsole {
+    fn hide_console(&mut self) -> &mut Self;
+}
+
+#[cfg(windows)]
+impl HideConsole for std::process::Command {
+    fn hide_console(&mut self) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        self.creation_flags(0x0800_0000)
+    }
+}
+
+#[cfg(not(windows))]
+trait HideConsole {
+    fn hide_console(&mut self) -> &mut Self;
+}
+
+#[cfg(not(windows))]
+impl HideConsole for std::process::Command {
+    fn hide_console(&mut self) -> &mut Self {
+        self
+    }
+}
+
 const SHELL_LINES: usize = 5000;
 const SHELL_PARTIAL: usize = 262_144;
 
@@ -1280,9 +1307,14 @@ pub fn exec_local(command: &str) -> Result<ExecResult, String> {
     let output = std::process::Command::new("cmd")
         .arg("/C")
         .arg(command)
+        .hide_console()
         .output();
     #[cfg(not(windows))]
-    let output = std::process::Command::new("sh").arg("-c").arg(command).output();
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .hide_console()
+        .output();
     let output = output.map_err(|e| describe(e, "无法启动本机 Shell"))?;
     Ok(ExecResult {
         stdout: decode_output(&output.stdout),
@@ -1315,6 +1347,7 @@ pub fn analyze_with_dsh(text: &str, command: &str, timeout_secs: u64) -> Result<
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .hide_console()
         .spawn()
         .map_err(|error| describe(error, "无法启动 AI 分析命令"))?;
     #[cfg(not(windows))]
@@ -1324,6 +1357,7 @@ pub fn analyze_with_dsh(text: &str, command: &str, timeout_secs: u64) -> Result<
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .hide_console()
         .spawn()
         .map_err(|error| describe(error, "无法启动 AI 分析命令"))?;
 

@@ -8,12 +8,16 @@ import {
   clampTerminalFontWeight,
   defaultMonitoringSettings,
   defaultOverviewPreferences,
+  DEFAULT_TERMINAL_RENDERER,
+  DEFAULT_UPDATE_CHANNEL,
   IDLE_LOCK_DEFAULT_MINUTES,
   normalizeCommandHistory,
   normalizeIdleLockMinutes,
   normalizeMonitoringInterval,
   normalizeMonitoringMetrics,
   normalizeOverviewPreferences,
+  normalizeTerminalRenderer,
+  normalizeUpdateChannel,
   commandTemplateParameterCount,
   migrateOverviewPreferences,
   OVERVIEW_DEFAULTS_VERSION,
@@ -21,6 +25,8 @@ import {
   TERMINAL_FONT_WEIGHT_DEFAULT,
   type MonitoringSettings,
   type OverviewPreferences,
+  type TerminalRenderer,
+  type UpdateChannel,
 } from './mechanics'
 import {
   COMMAND_FOLDER_RECORDS,
@@ -28,7 +34,7 @@ import {
   hydrateCommandFolders,
   hydrateCommandTemplates,
 } from './data'
-import { backend, canConnect, isDesktop, probeBridge, bridgeAddress, bridgeInfo, type AuthInput } from './api'
+import { backend, canConnect, closeWindow, isDesktop, minimizeWindow, probeBridge, bridgeAddress, bridgeInfo, toggleMaximizeWindow, type AuthInput } from './api'
 import {
   clampLineHeight,
   normalizeAiSettings,
@@ -88,6 +94,8 @@ export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => loadState('theme', 'dark' as const))
   const [page, setPage] = useState<PageId>(initialPage)
   const [closed, setClosed] = useState(false)
+  const [closedMode, setClosedMode] = useState<'closed' | 'minimized'>('closed')
+  const [closePrompt, setClosePrompt] = useState(false)
   const [tabs, setTabs] = useState<Tab[]>([{ id: 'home-1', kind: 'home', title: '新建标签' }])
   const [activeId, setActiveId] = useState('home-1')
   const [connections, setConnections] = useState<Connection[]>(() => loadState('connections', []))
@@ -116,6 +124,15 @@ export default function App() {
   )
   const [fontWeight, setFontWeight] = useState<number>(() =>
     clampTerminalFontWeight(loadState('termFontWeight', TERMINAL_FONT_WEIGHT_DEFAULT)),
+  )
+  /* terminalRenderer (+0x30) and updateChannel (+0x5a8) are native
+     UiPreferences fields; both are normalised exactly as normalize_ui_preferences
+     does (webgl|dom with a dom fallback, beta|stable with a beta fallback). */
+  const [terminalRenderer, setTerminalRenderer] = useState<TerminalRenderer>(() =>
+    normalizeTerminalRenderer(loadState('terminalRenderer', DEFAULT_TERMINAL_RENDERER)),
+  )
+  const [updateChannel, setUpdateChannel] = useState<UpdateChannel>(() =>
+    normalizeUpdateChannel(loadState('updateChannel', DEFAULT_UPDATE_CHANNEL)),
   )
   const [overview, setOverview] = useState<OverviewPreferences>(() =>
     migrateOverviewPreferences(
@@ -257,6 +274,15 @@ export default function App() {
   useEffect(() => {
     saveState('termFontWeight', fontWeight)
   }, [fontWeight])
+
+  useEffect(() => {
+    saveState('terminalRenderer', terminalRenderer)
+    document.documentElement.dataset.renderer = terminalRenderer
+  }, [terminalRenderer])
+
+  useEffect(() => {
+    saveState('updateChannel', updateChannel)
+  }, [updateChannel])
 
   /* Both values come from the original's UiPreferences: terminalFontSize
      (renderer store, 8–28, default 12) and terminalFontWeight (u16 at +0x75c,
@@ -697,7 +723,8 @@ export default function App() {
         e.preventDefault()
         navigate('commands')
       } else if (e.key === 'Escape') {
-        if (settingsOpen) setSettingsOpen(false)
+        if (closePrompt) setClosePrompt(false)
+        else if (settingsOpen) setSettingsOpen(false)
         else if (editingConnection !== undefined) setEditingConnection(undefined)
         else if (editingCommand !== undefined) setEditingCommand(undefined)
       } else if (typing) {
@@ -706,7 +733,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [activeId, addTab, closeTab, editingCommand, editingConnection, navigate, settingsOpen])
+  }, [activeId, addTab, closeTab, closePrompt, editingCommand, editingConnection, navigate, settingsOpen])
 
   const installApp = useCallback(async () => {
     const prompt = installPrompt as (Event & { prompt?: () => Promise<void>; userChoice?: Promise<unknown> }) | null
@@ -833,6 +860,7 @@ export default function App() {
         onStagingChange={setStaging}
         errorSound={errorSound}
         ai={ai}
+        renderer={terminalRenderer}
         onToast={showToast}
         onReconnect={() => void reconnectTab(tab.id)}
         onAuthFailed={() => {
@@ -854,8 +882,12 @@ export default function App() {
             <div className="brand-logo" style={{ width: 44, height: 44, borderRadius: 12, margin: '0 auto 16px' }}>
               <Terminal size={24} />
             </div>
-            <h2>窗口已关闭</h2>
-            <p>工作区仍在后台保留。重新打开后会回到刚才的工作区。</p>
+            <h2>{closedMode === 'minimized' ? '窗口已最小化' : '工作区已关闭'}</h2>
+            <p>
+              {closedMode === 'minimized'
+                ? '工作区仍在后台保留。重新打开后会回到刚才的会话。'
+                : '工作区内容仍保留在本机。重新打开后会回到刚才的会话。'}
+            </p>
             <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 22 }}>
               <button type="button" className="btn btn-primary" onClick={() => setClosed(false)}>
                 <RotateCw size={15} /> 重新打开
@@ -895,12 +927,25 @@ export default function App() {
         onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
         onAddTab={addTab}
         onCloseTab={() => closeTab(activeId)}
-        onMinimize={() => showToast('请使用窗口标题栏的最小化按钮')}
-        onMaximize={() => {
-          if (document.fullscreenElement) document.exitFullscreen().catch(() => undefined)
-          else document.documentElement.requestFullscreen().catch(() => showToast('浏览器不允许自动全屏'))
+        onMinimize={() => {
+          void minimizeWindow()
+            .then((native) => {
+              if (native) return
+              setClosedMode('minimized')
+              setClosed(true)
+            })
+            .catch(() => showToast('当前环境无法最小化窗口'))
         }}
-        onClose={() => setClosed(true)}
+        onMaximize={() => {
+          void toggleMaximizeWindow()
+            .then((native) => {
+              if (native) return
+              if (document.fullscreenElement) document.exitFullscreen().catch(() => undefined)
+              else document.documentElement.requestFullscreen().catch(() => showToast('浏览器不允许自动全屏'))
+            })
+            .catch(() => showToast('当前环境无法最大化窗口'))
+        }}
+        onClose={() => setClosePrompt(true)}
         onInstall={installApp}
         onImportConnections={() => connectionsFileRef.current?.click()}
         onExportConnections={exportConnections}
@@ -1009,6 +1054,10 @@ export default function App() {
           onFontSize={(n) => setFontSize(clampTerminalFont(n))}
           fontWeight={fontWeight}
           onFontWeight={(n) => setFontWeight(clampTerminalFontWeight(n))}
+          terminalRenderer={terminalRenderer}
+          onTerminalRenderer={(value) => setTerminalRenderer(normalizeTerminalRenderer(value))}
+          updateChannel={updateChannel}
+          onUpdateChannel={(value) => setUpdateChannel(normalizeUpdateChannel(value))}
           overview={overview}
           onOverviewChange={setOverview}
           monitoring={monitoring}
@@ -1076,6 +1125,64 @@ export default function App() {
                 锁定设置
               </button>
             </div>
+          </div>
+        </div>
+      ) : null}
+
+      {closePrompt ? (
+        <div
+          className="overlay window-prompt-overlay"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setClosePrompt(false)
+          }}
+        >
+          <div className="closed-card window-prompt" role="dialog" aria-modal="true" aria-label="关闭窗口">
+            <h2>要最小化，还是退出？</h2>
+            <p>
+              最小化会保留所有 SSH 会话和标签页；退出会结束桌面程序（工作区内容仍保存在本机）。
+            </p>
+            <div className="window-prompt-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setClosePrompt(false)
+                  void minimizeWindow()
+                    .then((native) => {
+                      if (native) return
+                      setClosedMode('minimized')
+                      setClosed(true)
+                    })
+                    .catch(() => showToast('当前环境无法最小化窗口'))
+                }}
+              >
+                最小化到后台
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  setClosePrompt(false)
+                  void closeWindow()
+                    .then((native) => {
+                      if (native) return
+                      setClosedMode('closed')
+                      setClosed(true)
+                    })
+                    .catch(() => showToast('当前环境无法关闭窗口'))
+                }}
+              >
+                退出程序
+              </button>
+              <button type="button" className="btn btn-ghost" onClick={() => setClosePrompt(false)}>
+                取消
+              </button>
+            </div>
+            <small className="window-prompt-note">
+              {isDesktop
+                ? '桌面版会直接最小化或关闭窗口。'
+                : '网页版无法关闭浏览器标签页，退出后会停在工作区关闭页。'}
+            </small>
           </div>
         </div>
       ) : null}
