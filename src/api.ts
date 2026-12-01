@@ -64,6 +64,16 @@ export async function openExternal(url: string): Promise<void> {
 }
 
 /** Native window controls (#42); returns false in a browser tab. */
+export async function startWindowDrag(): Promise<boolean> {
+  if (!isDesktop) return false
+  try {
+    await invoke('window_start_drag')
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function minimizeWindow(): Promise<boolean> {
   if (!isDesktop) return false
   await invoke('window_minimize')

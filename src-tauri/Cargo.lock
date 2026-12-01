@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "debuginssh"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "encoding_rs",
  "portable-pty",

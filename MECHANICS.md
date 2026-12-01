@@ -2428,5 +2428,7 @@ checks. The result uses the same saved-result map and Markdown panel.
 | #46 | 搜索直接删掉不匹配行，没有上下文/开关 | `filterTerminalLines()` 先找命中单元，再由「仅匹配行」决定保留整个单元或只留命中行 | `src/features.ts`、`.filter-only` |
 | #47 | 中文还原后列宽变短，`ls` 多列错位 | 解码后按原转义串长度补空格，保持显示列宽 | `decodeShellEscapes()`、`displayWidth()` |
 | #48 | 屏幕重放把 `clear`/提示符误判成全屏程序 | `looksLikeFullScreen()` 需要备用屏幕或“已知命令 + 清屏帧”；空快照回退普通行 | `src/term.ts`、`Test 4 cases` |
+| #42 | 桌面窗口仍有系统标题栏，HTML 拖动属性不生效 | `decorations:false` + `window_start_drag` 原生命令；关闭先询问最小化/退出 | `src-tauri/tauri.conf.json`、`main.rs`、`TopBar.tsx` |
+| #49 | 记住密码的勾选值没有传到 `savePassword()` | 凭据提交回调接收 `remember` 并写入本机加密存储，重启后自动读取 | `src/App.tsx`、`src/secrets.ts` |
 
 验证：`npm test` **55/55** 通过；`npm run build` 通过。Windows 弹窗、Tauri 原生拖动/关闭和 PWA 覆盖安装需要真实的 Windows/Tauri/PWA 环境，当前 Linux 沙箱只做了代码与构建层验证，发布后由 Windows/Linux CI 安装包继续覆盖。

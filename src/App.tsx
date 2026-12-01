@@ -1022,12 +1022,19 @@ export default function App() {
             credential.resolve(null)
             setCredential(null)
           }}
-          onSubmit={(auth, keyPath) => {
+          onSubmit={(auth, keyPath, remember) => {
             if (keyPath && credential.connection.auth === 'key' && keyPath !== credential.connection.keyPath) {
               const id = credential.connection.id
               setConnections((prev) =>
                 prev.map((c) => (c.id === id ? { ...c, keyPath } : c)),
               )
+            }
+            /* #49: the checkbox was collected by the dialog but never used. */
+            if (remember && auth.kind === 'password') {
+              void savePassword(credential.connection.id, auth.password).then((ok) => {
+                setSavedPasswordTotal(savedPasswordCount())
+                showToast(ok ? '密码已加密保存在本机，下次连接自动使用' : '本机存储不可用，密码没有保存')
+              })
             }
             credential.resolve(auth)
             setCredential(null)

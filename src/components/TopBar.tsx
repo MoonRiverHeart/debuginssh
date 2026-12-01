@@ -34,7 +34,7 @@ import { APP_VERSION } from '../version'
 import { loadState } from '../storage'
 import { DEFAULT_UPDATE_CHANNEL, normalizeUpdateChannel } from '../mechanics'
 import type { BridgeState } from './BridgeDialog'
-import { GITHUB_URL, openExternal } from '../api'
+import { GITHUB_URL, openExternal, startWindowDrag } from '../api'
 import { MenuCheck } from './ui'
 
 type OpenKey = 'file' | 'view' | 'window' | 'help' | 'tools' | 'sheet' | null
@@ -141,7 +141,13 @@ export function TopBar(props: TopBarProps) {
         <Menu size={17} />
       </button>
 
-      <div className="top-brand" data-tauri-drag-region>
+      <div
+        className="top-brand"
+        data-tauri-drag-region
+        onMouseDown={(event) => {
+          if (event.button === 0) void startWindowDrag()
+        }}
+      >
         <span className="brand-logo" aria-hidden data-tauri-drag-region>
           <Terminal size={15} strokeWidth={2.2} />
         </span>
@@ -308,7 +314,13 @@ export function TopBar(props: TopBarProps) {
         ) : null}
       </div>
 
-      <div className="titlebar-drag" data-tauri-drag-region />
+      <div
+        className="titlebar-drag"
+        data-tauri-drag-region
+        onMouseDown={(event) => {
+          if (event.button === 0) void startWindowDrag()
+        }}
+      />
 
       {props.bridge ? (
         <button

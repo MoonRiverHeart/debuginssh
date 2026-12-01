@@ -281,6 +281,11 @@ fn telnet_state(state: State<'_, ssh::AppState>, id: String) -> Result<SessionSt
 
 
 #[tauri::command]
+fn window_start_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.start_dragging().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn window_minimize(window: tauri::WebviewWindow) -> Result<(), String> {
     window.minimize().map_err(|error| error.to_string())
 }
@@ -381,6 +386,7 @@ fn main() {
             delete_local,
             delete_remote,
             ai_analyze,
+            window_start_drag,
             window_minimize,
             window_toggle_maximize,
             window_close,
