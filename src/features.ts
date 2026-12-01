@@ -177,6 +177,53 @@ export function groupLogLines(lines: readonly LogLine[]): boolean[] {
   })
 }
 
+/* ── Terminal text search (#46) ──────────────────────────────────────────── */
+
+export interface TerminalLineFilter {
+  query: string
+  regex: RegExp | null
+  levels: ReadonlySet<LogLevel>
+  /** true = show only matching rows; false = keep the whole matching unit. */
+  onlyMatching: boolean
+}
+
+function lineSearchText(line: LogLine): string {
+  return `${line.message} ${line.source} ${line.raw} ${line.detail ?? ''}`
+}
+
+/**
+ * Search is unit-aware: a query first decides which command units contain a
+ * match, then either keeps every row of those units (default, so the matched
+ * line has context) or keeps only the matching rows (#46, opt-in). Command
+ * markers always survive because they are the unit headers.
+ */
+export function filterTerminalLines(
+  lines: readonly LogLine[],
+  { query, regex, levels, onlyMatching }: TerminalLineFilter,
+): LogLine[] {
+  const needle = query.trim()
+  if (!needle) return lines.filter((line) => line.unitCommand !== undefined || levels.has(line.level))
+  const matches = (line: LogLine) => Boolean(regex && regex.test(lineSearchText(line)))
+  if (onlyMatching) {
+    return lines.filter(
+      (line) => line.unitCommand !== undefined || (levels.has(line.level) && matches(line)),
+    )
+  }
+  const units = new Set<string>()
+  for (const line of lines) {
+    if (line.unitCommand !== undefined) {
+      if (matches(line)) units.add(line.unitId || 'session')
+      continue
+    }
+    if (levels.has(line.level) && matches(line)) units.add(line.unitId || 'session')
+  }
+  return lines.filter((line) => {
+    if (line.unitCommand !== undefined) return true
+    if (!levels.has(line.level)) return false
+    return units.has(line.unitId || 'session')
+  })
+}
+
 /* Issue #38: the PTY echoes the submitted command, and the unit header already
    shows that command. The first completed line after a submission is therefore
    the prompt + echo and is dropped. A prompt may be `➜ ~ `, `user@host:~$ ` or

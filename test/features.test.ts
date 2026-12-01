@@ -13,6 +13,7 @@ const {
   buildAiPromptFromText,
   aiAnalysisKey,
   buildLogUnits,
+  filterTerminalLines,
   clampBackgroundBlur,
   connectionAuthMode,
   clampBackgroundOpacity,
@@ -349,4 +350,24 @@ test('legacy v2 settings are copied forward without overwriting v3 (#43)', async
   } finally {
     ;(globalThis as { localStorage?: unknown }).localStorage = previous
   }
+})
+
+test('text search can keep a whole matching unit or only its matching rows (#46)', () => {
+  const rows = [
+    { ...line('a1', 'df -h'), source: 'prompt', unitId: 'u1', unitCommand: 'df -h' },
+    line('a2', 'Filesystem Size', { unitId: 'u1' }),
+    line('a3', 'ERROR disk full', { unitId: 'u1', level: 'ERROR' }),
+    { ...line('b1', 'uptime'), source: 'prompt', unitId: 'u2', unitCommand: 'uptime' },
+    line('b2', 'load average: 0.10', { unitId: 'u2' }),
+  ]
+  const levels = new Set(['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR'])
+  const regex = /error/i
+  const body = (entries) => entries.filter((entry) => entry.unitCommand === undefined).map((entry) => entry.id)
+  const context = filterTerminalLines(rows, { query: 'error', regex, levels, onlyMatching: false })
+  /* The hit keeps its own unit intact, but the unrelated unit is filtered. */
+  assert.deepEqual(body(context), ['a2', 'a3'])
+  const only = filterTerminalLines(rows, { query: 'error', regex, levels, onlyMatching: true })
+  assert.deepEqual(body(only), ['a3'])
+  const commandHit = filterTerminalLines(rows, { query: 'uptime', regex: /uptime/i, levels, onlyMatching: false })
+  assert.deepEqual(body(commandHit), ['b2'])
 })

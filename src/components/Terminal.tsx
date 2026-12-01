@@ -53,6 +53,7 @@ import {
   buildAiPrompt,
   buildAiPromptFromText,
   buildLogUnits,
+  filterTerminalLines,
   isCommandEcho,
   createStagedEntry,
   filterLogUnits,
@@ -305,6 +306,11 @@ export function TerminalView({
   const [info, setInfo] = useState<ConnectInfo | null>(null)
   const [query, setQuery] = useState('')
   const [mode, setMode] = useState<'text' | 'regex'>('text')
+  /* #46: by default a hit keeps its whole command unit for context; the toggle
+     hides every non-matching row inside the units that do have a hit. */
+  const [onlyMatching, setOnlyMatching] = useState<boolean>(() =>
+    loadState('filterOnlyMatching', false),
+  )
   const [levels, setLevels] = useState<Set<LogLevel>>(new Set(ALL_LEVELS))
   const [levelsOpen, setLevelsOpen] = useState(false)
   const [showHistory, setShowHistory] = useState(false)
@@ -408,6 +414,10 @@ export function TerminalView({
     saveState('filterHistory', filterHistory)
   }, [filterHistory])
 
+  useEffect(() => {
+    saveState('filterOnlyMatching', onlyMatching)
+  }, [onlyMatching])
+
   /* A quiet beep on a fresh ERROR line. Off by default (issue #17); the
      oscillator is created only when the setting is on, and a 2 s throttle
      keeps a burst of errors from turning into an alarm. */
@@ -466,15 +476,8 @@ export function TerminalView({
         re = null
       }
     }
-    return lines.filter((l) => {
-      /* Command markers are boundaries, not log rows: keep them even when the
-         current text filter only matches the output below them. */
-      if (l.unitCommand !== undefined) return true
-      if (!levels.has(l.level)) return false
-      if (!query) return true
-      return re ? re.test(`${l.message} ${l.source} ${l.raw} ${l.detail ?? ''}`) : false
-    })
-  }, [lines, levels, mode, query, regexError])
+    return filterTerminalLines(lines, { query, regex: re, levels, onlyMatching })
+  }, [lines, levels, mode, onlyMatching, query, regexError])
 
   const units = useMemo(() => buildLogUnits(filtered), [filtered])
   /* A unit survives the log filter when it still has rows, or when the log
@@ -1834,6 +1837,17 @@ export function TerminalView({
             正则
           </button>
         </div>
+        <button
+          type="button"
+          className={`filter-only ${onlyMatching ? 'on' : ''}`}
+          aria-pressed={onlyMatching}
+          aria-label="只显示匹配行"
+          title="开启后，只在有匹配的命令单元里保留匹配行，隐藏该单元中不匹配的行"
+          onClick={() => setOnlyMatching((value) => !value)}
+        >
+          <ListFilter size={13} />
+          仅匹配行
+        </button>
         <div className="filter-level-wrap">
           <button
           ref={levelButtonRef}

@@ -9424,3 +9424,31 @@ input[type='range'] {
   font-size: 10.5px;
   line-height: 1.5;
 }
+
+/* Opt-in intra-unit search filtering (#46). */
+.filter-only {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--panel) 60%, transparent);
+  color: var(--text-3);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.filter-only:hover {
+  color: var(--text-2);
+  border-color: var(--border-strong);
+}
+
+.filter-only.on {
+  color: var(--accent-2);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+}

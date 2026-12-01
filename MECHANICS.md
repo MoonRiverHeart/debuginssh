@@ -2425,5 +2425,6 @@ checks. The result uses the same saved-result map and Markdown panel.
 | #43 | 固定 SW 缓存引用旧哈希资源；v2 存储键未迁移 | 构建时唯一缓存名、导航网络优先/404 回退、保留上一代缓存并在 controllerchange 刷新一次；`migrateLegacyStorage()` | `public/sw.js`、`vite.config.ts`、`src/storage.ts` |
 | #44 | `target=_blank` 在桌面 WebView 不保证打开系统浏览器 | `openExternal()` → Tauri `open_external`；网页 `window.open` | `src/api.ts`、`TopBar.tsx` |
 | #45 | 美化重新生成整份 Markdown，出现在单元下方且可能改写原文 | 提示词只排版、逐行保留；白名单清洗 HTML/样式；原文顺序校验失败则回退原文；在原文位置显示 | `src/beautify.ts`、`unit-beautified` |
+| #46 | 搜索直接删掉不匹配行，没有上下文/开关 | `filterTerminalLines()` 先找命中单元，再由「仅匹配行」决定保留整个单元或只留命中行 | `src/features.ts`、`.filter-only` |
 
-验证：`npm test` **53/53** 通过；`npm run build` 通过。Windows 弹窗、Tauri 原生拖动/关闭和 PWA 覆盖安装需要真实的 Windows/Tauri/PWA 环境，当前 Linux 沙箱只做了代码与构建层验证，发布后由 Windows/Linux CI 安装包继续覆盖。
+验证：`npm test` **54/54** 通过；`npm run build` 通过。Windows 弹窗、Tauri 原生拖动/关闭和 PWA 覆盖安装需要真实的 Windows/Tauri/PWA 环境，当前 Linux 沙箱只做了代码与构建层验证，发布后由 Windows/Linux CI 安装包继续覆盖。

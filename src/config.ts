@@ -67,6 +67,7 @@ export const PERSONAL_CONFIG_KEYS = [
   'aiAnalysis',
   'staging',
   'filterHistory',
+  'filterOnlyMatching',
   'overviewDefaultsVersion',
   'configVersion',
 ] as const
@@ -135,6 +136,7 @@ export function personalConfigDefaults(): Record<PersonalConfigKey, unknown> {
     aiAnalysis: DEFAULT_AI,
     staging: [],
     filterHistory: [],
+    filterOnlyMatching: false,
     /* 0 lets App run the one-time recent-only migration for an old profile. */
     overviewDefaultsVersion: 0,
     configVersion: CONFIG_VERSION,
@@ -166,6 +168,8 @@ function normalizeValue(key: PersonalConfigKey, value: unknown): unknown | undef
     case 'history':
     case 'staging':
       return Array.isArray(value) ? value : undefined
+    case 'filterOnlyMatching':
+      return typeof value === 'boolean' ? value : undefined
     case 'filterHistory':
       return Array.isArray(value)
         ? value.filter((item): item is string => typeof item === 'string').slice(0, FILTER_HISTORY_LIMIT)

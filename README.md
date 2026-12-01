@@ -88,6 +88,9 @@ npx @tauri-apps/cli@^2 build
 
 ## 发布状态
 
+- **v1.2.1 已发布**：<https://github.com/MoonRiverHeart/debuginssh/releases/tag/v1.2.1>
+  - 新增：#46 终端文本搜索增加「仅匹配行」可选项。默认保留命中命令单元的上下文；开启后只显示命中行，隐藏同一单元中不匹配的行。选择会保存在本机并随个人配置导出/导入。
+  - Windows / Linux 安装包、网页版 zip 与两个平台的本地服务包随标签构建。
 - **v1.2.0 已发布**：<https://github.com/MoonRiverHeart/debuginssh/releases/tag/v1.2.0>
   - 修复：#36 `top`、`less`、`vi` 这类全屏程序按最终画面刷新，不再把每次重绘追加成新日志；
     #37 GNU `ls` 在非 UTF-8 环境输出的 `$'\346\226\207'` 文件名会在显示时还原为中文；
