@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { isCommandEcho } from '../src/features.ts'
-import { decodeShellEscapes, hasScreenAddressing, prettyPath, renderTerminalChunk, renderTerminalLine, TerminalScreen } from '../src/term.ts'
+import { decodeShellEscapes, displayWidth, hasScreenAddressing, looksLikeFullScreen, prettyPath, renderTerminalChunk, renderTerminalLine, TerminalScreen } from '../src/term.ts'
 
 test('drops SGR colour runs, including truecolor and colon syntax', () => {
   const input = '\u001b[38;2;0;201;131m DESKTOP \u001b[0m\u001b[1;38:5:196mFAIL\u001b[0m'
@@ -84,10 +84,15 @@ test('full-screen output replays to one final screen, not every repaint (#36)', 
 
 test('GNU ls shell-escaped Chinese names are decoded for display (#37)', () => {
   const doc = "'dsh-badge-'$'\\346\\226\\207\\346\\241\\243''.md'"
-  assert.equal(decodeShellEscapes(doc), 'dsh-badge-文档.md')
-  assert.equal(decodeShellEscapes("''$'\\345\\205\\245\\351\\227\\250'"), '入门')
+  assert.equal(decodeShellEscapes(doc).trimEnd(), 'dsh-badge-文档.md')
+  assert.equal(decodeShellEscapes("''$'\\345\\205\\245\\351\\227\\250'").trimEnd(), '入门')
   assert.equal(decodeShellEscapes('plain ASCII name.txt'), 'plain ASCII name.txt')
-  assert.equal(decodeShellEscapes("$'\\346\\226\\207'"), '文')
+  assert.equal(decodeShellEscapes("$'\\346\\226\\207'").trimEnd(), '文')
+  /* The escaped spelling is wider than the decoded name; padding keeps the
+     columns that follow aligned (#47). */
+  const padded = decodeShellEscapes(doc)
+  assert.equal(displayWidth(padded), doc.length)
+  assert.ok(padded.endsWith(' '.repeat(doc.length - displayWidth('dsh-badge-文档.md'))))
 })
 
 test('only the echoed command line is recognised, never real output (#38)', () => {
@@ -97,4 +102,12 @@ test('only the echoed command line is recognised, never real output (#38)', () =
   assert.equal(isCommandEcho('/home/me', 'pwd'), false)
   assert.equal(isCommandEcho('a log line that mentions pwd', 'pwd'), false)
   assert.equal(isCommandEcho('pwd', 'pwd'), true)
+})
+
+test('a lone clear or cursor-home is not treated as a full-screen program (#48)', () => {
+  assert.equal(looksLikeFullScreen('clear', ['\u001b[H\u001b[2J']), false)
+  assert.equal(looksLikeFullScreen('pwd', ['\u001b[H', '/home/me']), false)
+  assert.equal(looksLikeFullScreen('top', ['\u001b[H\u001b[2Jtop - 10:00:00', 'load 0.1']), true)
+  assert.equal(looksLikeFullScreen('less file', ['\u001b[?1049h', 'content', '\u001b[?1049l']), true)
+  assert.equal(looksLikeFullScreen('clear', ['\u001b[H\u001b[2J', '\u001b[H\u001b[2J']), false)
 })

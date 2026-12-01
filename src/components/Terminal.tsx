@@ -43,7 +43,7 @@ import {
 } from '../mechanics'
 import { CommandText, RichText } from '../format'
 import { aiSupported, backend, errorText, localShellSupported, shellSupported, telnetSupported, type AuthInput, type ConnectInfo } from '../api'
-import { decodeShellEscapes, hasScreenAddressing, renderTerminalLine, TerminalScreen } from '../term'
+import { decodeShellEscapes, looksLikeFullScreen, renderTerminalLine, TerminalScreen } from '../term'
 import { loadState, saveState } from '../storage'
 import {
   AI_BEAUTIFY_REQUEST_DEFAULT,
@@ -91,17 +91,20 @@ function cleanShellText(text: string): string {
   return decodeShellEscapes(renderTerminalLine(text))
 }
 
-/* Replay a full-screen program's rows into its final visible screen (#36). */
+/* Replay a full-screen program's rows into its final visible screen (#36).
+   A lone CSI H is not enough: `clear` and some shell prompts use it too, and
+   replaying those would hide ordinary local-terminal output (#48). Alt-screen
+   is conclusive; otherwise the command must be a known screen program and the
+   output must contain a clear-screen frame. */
 function replayUnitScreen(unit: LogUnit, cols: number): string | null {
-  if (!unit.lines.some((line) => line.ansi && hasScreenAddressing(line.ansi))) return null
+  const ansi = unit.lines.map((line) => line.ansi).filter((line): line is string => line !== undefined)
+  if (!looksLikeFullScreen(unit.command, ansi)) return null
   const screen = new TerminalScreen(Math.max(80, cols), 40)
-  let painted = false
-  for (const line of unit.lines) {
-    if (line.ansi === undefined) continue
-    screen.feedLine(line.ansi)
-    painted = true
-  }
-  return painted ? screen.snapshot() : null
+  for (const line of ansi) screen.feedLine(line)
+  const text = screen.snapshot()
+  /* If the replay produced nothing, keep the ordinary rows instead of an
+     empty body — a wrong screen guess must never look like a dead terminal. */
+  return text.trim() ? text : null
 }
 
 const SHELL_LIVE_ID = 'shell-live'
@@ -488,6 +491,7 @@ export function TerminalView({
     return units.filter(
       (unit) =>
         unit.lines.length > 0 ||
+        Boolean(unit.command) ||
         Boolean(needle && unit.command && unit.command.toLowerCase().includes(needle)),
     )
   }, [query, units])
@@ -2281,7 +2285,9 @@ export function TerminalView({
                       )
                     })}
                     {screenText === null && unit.lines.length === 0 ? (
-                      <div className="unit-empty">没有匹配这一过滤条件的输出</div>
+                      <div className="unit-empty">
+                        {unit.command && !query ? '命令已执行，没有输出。' : '没有匹配这一过滤条件的输出'}
+                      </div>
                     ) : null}
                     {activeEntry ? (
                       <AnalysisPanel

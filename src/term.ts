@@ -42,6 +42,17 @@ function isWide(code: number): boolean {
   )
 }
 
+/** Terminal cells occupied by a string (CJK wide = 2, combining = 0). */
+export function displayWidth(text: string): number {
+  let width = 0
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+    if (isCombining(code)) continue
+    width += isWide(code) ? 2 : 1
+  }
+  return width
+}
+
 function isCombining(code: number): boolean {
   return (
     (code >= 0x0300 && code <= 0x036f) ||
@@ -305,6 +316,24 @@ const SCREEN_ADDRESSING = /\u001b\[[0-9;]*[Hf]|\u001b\[\?(?:1049|1047|47)[hl]/
 /** True when this output paints by moving the cursor rather than appending. */
 export function hasScreenAddressing(text: string): boolean {
   return SCREEN_ADDRESSING.test(text)
+}
+
+const ALT_SCREEN = /\u001b\[\?(?:1049|1047|47)[hl]/
+const KNOWN_SCREEN =
+  /(^|[\s|;&])(top|htop|atop|less|more|vi|vim|nvim|nano|pico|watch|man|mc|tmux|screen|emacs)(\s|$)/
+
+/**
+ * Decide whether a unit really painted a full-screen program (#36/#48).
+ * Alt-screen is conclusive. A lone CSI H is not: `clear`, shell prompt redraws
+ * and some Windows shells use it, and replaying those would hide normal output.
+ * Otherwise the command must be a known screen program and a clear-screen frame
+ * must be present.
+ */
+export function looksLikeFullScreen(command: string, ansiLines: readonly string[]): boolean {
+  if (!ansiLines.some((line) => hasScreenAddressing(line))) return false
+  if (ansiLines.some((line) => ALT_SCREEN.test(line))) return true
+  const clears = ansiLines.reduce((count, line) => count + (line.includes('\u001b[2J') ? 1 : 0), 0)
+  return KNOWN_SCREEN.test(command) && clears >= 1
 }
 
 /** One terminal screen, replayable from a stream of complete rows. */
@@ -634,7 +663,11 @@ export function decodeShellEscapes(text: string): string {
       return run
     }
     try {
-      return new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(bytes))
+      const decoded = new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(bytes))
+      /* The surrounding `ls` columns were padded for the escaped spelling, so
+         keep the same number of cells after decoding (#47). */
+      const padding = Math.max(0, run.length - displayWidth(decoded))
+      return padding ? decoded + ' '.repeat(padding) : decoded
     } catch {
       return run
     }
